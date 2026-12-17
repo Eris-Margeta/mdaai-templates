@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "catalogVersion": "0.2.0",
+  "catalogVersion": "0.2.1",
   "repository": "Eris-Margeta/mdaai-templates",
   "templates": [
     {
       "id": "mdaai-1",
-      "title": "MDAAI 1.0 \u2014 first-generation family",
+      "title": "MDAAI 1.0 — first-generation family",
       "description": "Work Orders, lifecycle protocols, checkpoints, schemas and blank project scaffolds.",
       "templateVersion": "1.0.1",
       "protocol": {
@@ -707,15 +707,15 @@
     },
     {
       "id": "omnicle-1",
-      "title": "Omnicle 0.1 \u2014 company operating model",
+      "title": "Omnicle 0.1 — company operating model",
       "description": "White-label operating model for a whole company run by one orchestrating agent session, workers and judges: owner orders, standing rules, cards, landing, guards, data safety, plus client/project/people scaffolds and a geodesy industry profile.",
-      "templateVersion": "0.1.0",
+      "templateVersion": "0.1.1",
       "protocol": {
         "identity": "Independent named template Omnicle 0.1; uses the standalone MDAAI protocol; company-scope, not single-repository scope"
       },
       "source": {
         "repository": "Eris-Margeta/omnicle-template",
-        "revision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6"
+        "revision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee"
       },
       "status": "review-before-adoption",
       "complete": false,
@@ -738,7 +738,7 @@
           "path": "templates/omnicle-1/CONTRIBUTING.md",
           "sha256": "0c177543bbe16f4abddc66def149927c10147c01bd27386ee1da0289f9d7e585",
           "size": 355,
-          "role": "optional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/LICENSE",
@@ -748,20 +748,26 @@
         },
         {
           "path": "templates/omnicle-1/NOTICE",
-          "sha256": "7c4687138237eb1109c4ae0610b140c8089bcead631fdc1de622d31f91af9d0a",
-          "size": 354,
+          "sha256": "61e484afacac4eefff7b67b880157f15ad89490d5958293c9650464b3619d8ed",
+          "size": 275,
           "role": "required"
         },
         {
           "path": "templates/omnicle-1/README.md",
-          "sha256": "6741c811d56359b59dc7329f2d67eb86f34c999f067fac3386f360da50b8066e",
-          "size": 3223,
+          "sha256": "9a33282938483b94bb36f69faa3f67e0f8034e11b9634c02e1bc959df75e1c2a",
+          "size": 3888,
           "role": "required"
         },
         {
           "path": "templates/omnicle-1/STRUCTURE.md",
           "sha256": "33b8bc9e85bbac9ec73804aabc430f9f69685d193499f285fab8965c9259e5d9",
           "size": 3339,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/TEMPLATE-IDENTITY.json",
+          "sha256": "d948aa4bcf8af505e9de5be198a43d7528034ced84b5cc82511dfad34a2319f5",
+          "size": 117,
           "role": "required"
         },
         {
@@ -826,8 +832,8 @@
         },
         {
           "path": "templates/omnicle-1/company/SERVICES.md",
-          "sha256": "10831b0ba187225f4409bfcdc31dcbddeb88979b28f13b1352397c15e2f885dd",
-          "size": 287,
+          "sha256": "c13ce094e8efd4ff4c3578a955c15dfac2f64547e6f1b78e9642f35470516d6b",
+          "size": 298,
           "role": "required"
         },
         {
@@ -894,85 +900,85 @@
           "path": "templates/omnicle-1/profiles/geodesy/DATA-SAFETY.md",
           "sha256": "6c18d37d5391a74c2a944796194ce73dc9e54f0cbdb9570bddf8b6ceac9e48c4",
           "size": 1476,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/FORMATS.md",
           "sha256": "8261ecebce33130428be2751f47e646d074ca578f0de74c3c3c52983bfb53040",
           "size": 1281,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/GLOSSARY.md",
-          "sha256": "f6f4b200a61acaebca112258ce9fc18f24d65d8e99b4f187957240e58eb2efe0",
-          "size": 4259,
-          "role": "conditional"
+          "sha256": "750e3a9e0a84547c55ab0f9242fbb79321a15b928558a50aa1286174dca20e55",
+          "size": 4294,
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/LIFECYCLE.md",
           "sha256": "18138237f11c069537299f78e8c8e17900b2b3547a289a806d8a64204fb0e89d",
           "size": 2608,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/README.md",
-          "sha256": "a2923c18df61f2a837f5c54219275c7f988f58f4896c8a10a08bd53645bccff3",
-          "size": 2205,
-          "role": "conditional"
+          "sha256": "ccc5b7583414a5d4ff20d171d159a9ca30458949cb58d37acfc8f1ed28e63b3c",
+          "size": 2310,
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/RED-LINES.md",
           "sha256": "d8fb08b040eccca1ba74e818215e4b55ccbc7ca263b5feebc44e70f253bb8fae",
           "size": 793,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/STANDING.add.md",
           "sha256": "dc7c68bff79a49e8d2c6b94fe37527a547c3572d8b830359397df3771d81f903",
           "size": 770,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/overlay/company/SERVICES.geodesy.md",
           "sha256": "af6b02b327fb001c9f74a457fbff4d53b91233af91892f25cd04a837e5b2a98f",
           "size": 1245,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/overlay/knowledge/STANDARDS.geodesy.md",
           "sha256": "f7e901694b79e0aa758f242794f6d74668b5f72bcd45b1d13b715f1175a5b467",
           "size": 681,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/AGENTS.md",
           "sha256": "2fd76f4b79100c3db55e53a8252fb941724b2e7983bb7ebfde18cf01827cb038",
           "size": 631,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/SURVEY.md",
           "sha256": "37b3df596386baf23d2c379cc4dd31116062c754812172531760d3a6bd262d98",
           "size": 800,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/data/processed/STEPS.md",
           "sha256": "39332b99e60722709b7f82c2827124b0c8ebae5d4808bc2d9d478c8c05ebfba2",
           "size": 217,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/field/FIELD-LOG.template.md",
           "sha256": "e685ed32bdaf3bfbc067257ac2153eb8341cb341224401054a5e8a964d47d4be",
           "size": 497,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/qa/ACCURACY-REPORT.template.md",
           "sha256": "5111fc5d15ef683d9264cf34932127bc22796c037ccb7e165ae12efa20b971c8",
           "size": 737,
-          "role": "conditional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/projects/_template/DELIVERABLES.md",
@@ -1054,8 +1060,8 @@
         },
         {
           "path": "templates/omnicle-1/state/cards/_template.md",
-          "sha256": "40775960c367720432b19f62f9d12c7c7780fb76a7f2b0e88324f9acab08b467",
-          "size": 487,
+          "sha256": "88a0262a127e3cf064a58f9312c0de7e9ae15f529d8dd6288690fe08c1f004a7",
+          "size": 543,
           "role": "required"
         },
         {
@@ -1080,6 +1086,12 @@
           "path": "templates/omnicle-1/state/main/QUEUE.md",
           "sha256": "b4a045a16627f53b70808af32cdf865bcc3279d63a8fa94f1349450e8534e1d8",
           "size": 251,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/main/README.md",
+          "sha256": "f8e689ae44a7fa03a31515080143a6784aaf6ca62ca7e9d46fdd822a968dc71d",
+          "size": 365,
           "role": "required"
         },
         {
@@ -1182,7 +1194,7 @@
           "path": "templates/omnicle-1/tools/guards/test-guards.sh",
           "sha256": "ebca62d2c1dc9d315d4ee844b53fa6fc5c0ba2e3dbe7e9e583b10c6a7b6c62d0",
           "size": 2370,
-          "role": "optional"
+          "role": "required"
         },
         {
           "path": "templates/omnicle-1/tools/privacy-scan.sh",

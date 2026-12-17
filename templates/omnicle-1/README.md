@@ -38,7 +38,12 @@ Clients and projects are added later, one copy of `clients/_template/` or `proje
 | `{{TRACKER}}` | where issues are filed |
 | `{{CARD_PREFIX}}` | short uppercase prefix for card ids |
 | `{{TIER_*}}` | names of the model tiers your agent tool offers (in `LIMITS.md`) |
-| `{{YEAR}}`, `{{TEMPLATE_PUBLISHER}}` | copyright line in `NOTICE` |
+| `{{LEGAL_NAME}}`, `{{REGISTRATION_ID}}`, `{{PROFILE}}`, `{{LICENSED_ROLES}}` | company identity and licensed roles (`company/PROFILE.md`) |
+| `{{RETENTION_RAW}}`, `{{RETENTION_FINANCE}}`, `{{RETENTION_COMMS}}`, `{{BACKUP_COUNT}}`, `{{CLIENT_CONTACT_ROLES}}` | retention and backup policy (`company/POLICIES.md`) |
+| `{{ADOPTION_DATE}}`, `{{MODE_END}}`, `{{MAX_WORKERS}}`, `{{CONTEXT_BUDGET}}`, `{{START_PROMPT_KB}}`, `{{WALL_*}}`, `{{TOOL_AND_MODEL_*}}` | operating limits and mode (`state/rules/`) |
+| `{{CLIENT_HANDLE}}`, `{{PROJECT_ID}}`, `{{PROJECT_TITLE}}`, `{{HANDLE}}`, `{{ROLE}}`, `{{RESPONSIBILITIES}}`, `{{LICENCES}}` | client, project and person templates |
+
+Full current list of open placeholders: `bash tools/guards/check-placeholders.sh`.
 
 Profile placeholders are listed in each profile's README.
 
@@ -48,9 +53,8 @@ See `STRUCTURE.md` for the tree and why it has this shape.
 
 ## Honest limitations
 
-- Most guards are listed as `MISSING:` lines in `state/rules/FACTORY.md`; the template ships three working guards
-  (`tools/privacy-scan.sh`, `tools/guards/check-raw-immutable.sh`, `tools/guards/check-card.sh`) plus structure and
-  placeholder checks. A company builds the rest as cards.
+- Most guards are listed as `MISSING:` lines in `state/rules/FACTORY.md`; the template ships five working guards
+  (`tools/privacy-scan.sh`, `check-card.sh`, `check-raw-immutable.sh`, `check-placeholders.sh`, `check-structure.sh`). A company builds the rest as cards.
 - Nothing here is legal advice. Profiles name where a licensed person must act; the law of `{{JURISDICTION}}` decides.
 
 ## License

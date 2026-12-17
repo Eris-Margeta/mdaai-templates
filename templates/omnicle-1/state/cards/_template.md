@@ -4,6 +4,7 @@ TIER:     <tier>-<effort> [WHY: <why a cheaper tier cannot>]
 WHERE:    <folder or repo + branch>
 FILES:    <paths/globs it may change; NEW for new files>
 DEPENDS:  none
+DATASAFE: <optional; required on cards that touch data>
 LESSONS:  none
 DO:       1 ...
 ACCEPT:   1 ...

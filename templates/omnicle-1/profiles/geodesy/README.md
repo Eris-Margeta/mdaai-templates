@@ -33,3 +33,5 @@ Country-neutral: everything that depends on law or the national authority is a `
 | `{{ACCURACY_REGULATION}}` | rule or standard that defines accuracy classes and tolerances |
 | `{{SUBMISSION_PORTAL}}` | the authority's submission channel |
 | `{{RETENTION_SURVEY_RECORDS}}` | how long survey records must be kept by law |
+
+Also used by the geodesy overlay: `{{DURATION}}`. Full list: `bash tools/guards/check-placeholders.sh`.

@@ -53,6 +53,6 @@
 | RMSE / standard deviation | statistical measure of error reported in QA |
 | closure / misclosure | how well a traverse or levelling loop returns to its start; checks blunders |
 | check points | independent points measured to test a result, never used to compute it |
-| calibration | instrument check against a reference with a certificate; out-of-date calibration = data not usable |
+| calibration | instrument check against a reference with a certificate; out-of-date calibration = data flagged, may not be signed without a decision |
 | licensed surveyor | the person holding {{SURVEY_LICENCE}} who signs and is legally responsible |
 | elaborate | the formal survey document package submitted to an authority |

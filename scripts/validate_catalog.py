@@ -15,7 +15,7 @@ def safe_path(root, name):
         raise ValueError('unsafe path')
     if p.name.casefold() == 'claude.md':
         raise ValueError('provider-specific entry payload is not allowed')
-    if len(p.parts) < 3 or p.parts[:2] not in [('templates', 'mdaai-1'), ('templates', 'mdaai-2')]:
+    if len(p.parts) < 3 or p.parts[:2] not in [('templates', 'mdaai-1'), ('templates', 'mdaai-2'), ('templates', 'omnicle-1')]:
         raise ValueError('path outside allowlisted template')
     target = root
     for part in p.parts:
@@ -56,7 +56,7 @@ def validate(root=ROOT):
     assert catalog['repository'] == 'Eris-Margeta/mdaai-templates'
     assert 1 <= len(provenance['files']) <= 500
     assert catalog['catalogVersion'] == (root / 'VERSION').read_text().strip()
-    assert [t['id'] for t in catalog['templates']] == ['mdaai-1', 'mdaai-2']
+    assert [t['id'] for t in catalog['templates']] == ['mdaai-1', 'mdaai-2', 'omnicle-1']
     entries = {e['path']: e for e in provenance['files']}
     assert len(entries) == len(provenance['files'])
     seen = set()

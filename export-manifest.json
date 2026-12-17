@@ -3441,6 +3441,1332 @@
         "sha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
         "size": 1070
       }
+    },
+    {
+      "path": "templates/omnicle-1/.gitignore",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": ".gitignore",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "00dca1ea71f4780a8cf4160ae2aa65c7a15f3088d784df934f41723f23c8257c",
+      "sha256": "00dca1ea71f4780a8cf4160ae2aa65c7a15f3088d784df934f41723f23c8257c",
+      "size": 177,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": ".gitignore",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "00dca1ea71f4780a8cf4160ae2aa65c7a15f3088d784df934f41723f23c8257c",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/AGENTS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "AGENTS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "9cf5ea54c45b6669aa1fc08a6af0b72d2bfec50c7f213152d90a3fa21dcf2604",
+      "sha256": "9cf5ea54c45b6669aa1fc08a6af0b72d2bfec50c7f213152d90a3fa21dcf2604",
+      "size": 17731,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "AGENTS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "9cf5ea54c45b6669aa1fc08a6af0b72d2bfec50c7f213152d90a3fa21dcf2604",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/CONTRIBUTING.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "CONTRIBUTING.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "0c177543bbe16f4abddc66def149927c10147c01bd27386ee1da0289f9d7e585",
+      "sha256": "0c177543bbe16f4abddc66def149927c10147c01bd27386ee1da0289f9d7e585",
+      "size": 355,
+      "transformation": "none",
+      "role": "optional",
+      "upstreamProvenance": {
+        "sourcePath": "CONTRIBUTING.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "0c177543bbe16f4abddc66def149927c10147c01bd27386ee1da0289f9d7e585",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/LICENSE",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "LICENSE",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "size": 11358,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "LICENSE",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/NOTICE",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "NOTICE",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "7c4687138237eb1109c4ae0610b140c8089bcead631fdc1de622d31f91af9d0a",
+      "sha256": "7c4687138237eb1109c4ae0610b140c8089bcead631fdc1de622d31f91af9d0a",
+      "size": 354,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "NOTICE",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "7c4687138237eb1109c4ae0610b140c8089bcead631fdc1de622d31f91af9d0a",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "6741c811d56359b59dc7329f2d67eb86f34c999f067fac3386f360da50b8066e",
+      "sha256": "6741c811d56359b59dc7329f2d67eb86f34c999f067fac3386f360da50b8066e",
+      "size": 3223,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "6741c811d56359b59dc7329f2d67eb86f34c999f067fac3386f360da50b8066e",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/STRUCTURE.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "STRUCTURE.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "33b8bc9e85bbac9ec73804aabc430f9f69685d193499f285fab8965c9259e5d9",
+      "sha256": "33b8bc9e85bbac9ec73804aabc430f9f69685d193499f285fab8965c9259e5d9",
+      "size": 3339,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "STRUCTURE.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "33b8bc9e85bbac9ec73804aabc430f9f69685d193499f285fab8965c9259e5d9",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/VERSION",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "VERSION",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
+      "sha256": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
+      "size": 6,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "VERSION",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/clients/_template/CLIENT.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "clients/_template/CLIENT.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "c9d3e82c43d1c0d14da355c1e5a08484386a3deb1a6e7b4876b9a1233bf20aa9",
+      "sha256": "c9d3e82c43d1c0d14da355c1e5a08484386a3deb1a6e7b4876b9a1233bf20aa9",
+      "size": 389,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "clients/_template/CLIENT.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "c9d3e82c43d1c0d14da355c1e5a08484386a3deb1a6e7b4876b9a1233bf20aa9",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/clients/_template/COMMUNICATION.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "clients/_template/COMMUNICATION.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "071c874cc2a9b44310c397dc8585b7e739a2fa74cfba3bae993e6fcac410ae46",
+      "sha256": "071c874cc2a9b44310c397dc8585b7e739a2fa74cfba3bae993e6fcac410ae46",
+      "size": 445,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "clients/_template/COMMUNICATION.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "071c874cc2a9b44310c397dc8585b7e739a2fa74cfba3bae993e6fcac410ae46",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/clients/_template/CONTACTS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "clients/_template/CONTACTS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "8be9e8c7ce79d82d0c588664017c876cb2382388879447ef48092aa6e09ff0e9",
+      "sha256": "8be9e8c7ce79d82d0c588664017c876cb2382388879447ef48092aa6e09ff0e9",
+      "size": 143,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "clients/_template/CONTACTS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "8be9e8c7ce79d82d0c588664017c876cb2382388879447ef48092aa6e09ff0e9",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/clients/_template/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "clients/_template/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "ceeab42f2770c1b98ab874713eaeb761e7b93efc0d4c6e42cede767e25274982",
+      "sha256": "ceeab42f2770c1b98ab874713eaeb761e7b93efc0d4c6e42cede767e25274982",
+      "size": 259,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "clients/_template/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "ceeab42f2770c1b98ab874713eaeb761e7b93efc0d4c6e42cede767e25274982",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/clients/_template/contracts/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "clients/_template/contracts/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "5d56a25a433fac5e9b9a3f8249ca619f33bed427a66755cb524477580045d424",
+      "sha256": "5d56a25a433fac5e9b9a3f8249ca619f33bed427a66755cb524477580045d424",
+      "size": 231,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "clients/_template/contracts/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "5d56a25a433fac5e9b9a3f8249ca619f33bed427a66755cb524477580045d424",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/code/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "code/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "12b21479614c25b18186bac35ae945d6c457e4163ee146d941470d32419cac56",
+      "sha256": "12b21479614c25b18186bac35ae945d6c457e4163ee146d941470d32419cac56",
+      "size": 622,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "code/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "12b21479614c25b18186bac35ae945d6c457e4163ee146d941470d32419cac56",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/code/REPOS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "code/REPOS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "95e19eeeace4275f652017dccae6c0da576762ecc63fb9a88aef2867318d12ad",
+      "sha256": "95e19eeeace4275f652017dccae6c0da576762ecc63fb9a88aef2867318d12ad",
+      "size": 161,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "code/REPOS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "95e19eeeace4275f652017dccae6c0da576762ecc63fb9a88aef2867318d12ad",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/company/POLICIES.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "company/POLICIES.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "fc4633451096f87064e01835d635189b3fff410d095310d57ee560264d8a03f7",
+      "sha256": "fc4633451096f87064e01835d635189b3fff410d095310d57ee560264d8a03f7",
+      "size": 1182,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "company/POLICIES.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "fc4633451096f87064e01835d635189b3fff410d095310d57ee560264d8a03f7",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/company/PROFILE.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "company/PROFILE.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "9629d3208c84e3d4e92157fe38de5f6351e89fb9c4231dff41d769c3aad53fbc",
+      "sha256": "9629d3208c84e3d4e92157fe38de5f6351e89fb9c4231dff41d769c3aad53fbc",
+      "size": 450,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "company/PROFILE.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "9629d3208c84e3d4e92157fe38de5f6351e89fb9c4231dff41d769c3aad53fbc",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/company/SERVICES.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "company/SERVICES.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "10831b0ba187225f4409bfcdc31dcbddeb88979b28f13b1352397c15e2f885dd",
+      "sha256": "10831b0ba187225f4409bfcdc31dcbddeb88979b28f13b1352397c15e2f885dd",
+      "size": 287,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "company/SERVICES.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "10831b0ba187225f4409bfcdc31dcbddeb88979b28f13b1352397c15e2f885dd",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/knowledge/GLOSSARY.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "knowledge/GLOSSARY.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "63528770c347d2e7bbc8fe535dc41fcc4ddbd5d9b305e4798b1d2bc5f905ec6b",
+      "sha256": "63528770c347d2e7bbc8fe535dc41fcc4ddbd5d9b305e4798b1d2bc5f905ec6b",
+      "size": 893,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "knowledge/GLOSSARY.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "63528770c347d2e7bbc8fe535dc41fcc4ddbd5d9b305e4798b1d2bc5f905ec6b",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/knowledge/STANDARDS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "knowledge/STANDARDS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "a008a5fe39ebd86cd23b8217d4152b293d443c208333e7c88959f2b9034f0179",
+      "sha256": "a008a5fe39ebd86cd23b8217d4152b293d443c208333e7c88959f2b9034f0179",
+      "size": 100,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "knowledge/STANDARDS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "a008a5fe39ebd86cd23b8217d4152b293d443c208333e7c88959f2b9034f0179",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/knowledge/decisions/_template.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "knowledge/decisions/_template.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "c2290c94443cb8877b1b966b2ab5017979721389ed581b8917c4119bd2d0cfd3",
+      "sha256": "c2290c94443cb8877b1b966b2ab5017979721389ed581b8917c4119bd2d0cfd3",
+      "size": 255,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "knowledge/decisions/_template.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "c2290c94443cb8877b1b966b2ab5017979721389ed581b8917c4119bd2d0cfd3",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/owner/CORRECTIONS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "owner/CORRECTIONS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "3f798a11b1defd4090bc41f499874064929fd10080a4031d2b2222e9a85f8402",
+      "sha256": "3f798a11b1defd4090bc41f499874064929fd10080a4031d2b2222e9a85f8402",
+      "size": 349,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "owner/CORRECTIONS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "3f798a11b1defd4090bc41f499874064929fd10080a4031d2b2222e9a85f8402",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/owner/PROMISES.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "owner/PROMISES.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "0d7f9bf77923285c645f4ef85665ac3d0711f71b0223b39346dbccf39a5db0b4",
+      "sha256": "0d7f9bf77923285c645f4ef85665ac3d0711f71b0223b39346dbccf39a5db0b4",
+      "size": 303,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "owner/PROMISES.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "0d7f9bf77923285c645f4ef85665ac3d0711f71b0223b39346dbccf39a5db0b4",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/owner/WAITING.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "owner/WAITING.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "9f54f60b0adc84050770befc1819bcefa3b6c88c55a96547d3ac82d3fa2b571e",
+      "sha256": "9f54f60b0adc84050770befc1819bcefa3b6c88c55a96547d3ac82d3fa2b571e",
+      "size": 314,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "owner/WAITING.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "9f54f60b0adc84050770befc1819bcefa3b6c88c55a96547d3ac82d3fa2b571e",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/owner/orders/INDEX.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "owner/orders/INDEX.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "1037da0b38c43ff3074e1e3bfacb4c6427ee942766e470936090fe7752632dba",
+      "sha256": "1037da0b38c43ff3074e1e3bfacb4c6427ee942766e470936090fe7752632dba",
+      "size": 376,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "owner/orders/INDEX.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "1037da0b38c43ff3074e1e3bfacb4c6427ee942766e470936090fe7752632dba",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/owner/orders/_template.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "owner/orders/_template.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "30cdf9603098ce6be6e47e7dad08588d009c8e4e5c1296cec0e51652d5c9fa8b",
+      "sha256": "30cdf9603098ce6be6e47e7dad08588d009c8e4e5c1296cec0e51652d5c9fa8b",
+      "size": 330,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "owner/orders/_template.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "30cdf9603098ce6be6e47e7dad08588d009c8e4e5c1296cec0e51652d5c9fa8b",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/people/_template/PERSON.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "people/_template/PERSON.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "64e48160e76416700bb1f6c8a818f330906e5432937a18e8a1436e738e0be86c",
+      "sha256": "64e48160e76416700bb1f6c8a818f330906e5432937a18e8a1436e738e0be86c",
+      "size": 579,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "people/_template/PERSON.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "64e48160e76416700bb1f6c8a818f330906e5432937a18e8a1436e738e0be86c",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/people/_template/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "people/_template/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "070e8bae4f06867c771f4d591b40da2f284326f3c663b0d466d4fe804e01597f",
+      "sha256": "070e8bae4f06867c771f4d591b40da2f284326f3c663b0d466d4fe804e01597f",
+      "size": 310,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "people/_template/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "070e8bae4f06867c771f4d591b40da2f284326f3c663b0d466d4fe804e01597f",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/DATA-SAFETY.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/DATA-SAFETY.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "6c18d37d5391a74c2a944796194ce73dc9e54f0cbdb9570bddf8b6ceac9e48c4",
+      "sha256": "6c18d37d5391a74c2a944796194ce73dc9e54f0cbdb9570bddf8b6ceac9e48c4",
+      "size": 1476,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/DATA-SAFETY.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "6c18d37d5391a74c2a944796194ce73dc9e54f0cbdb9570bddf8b6ceac9e48c4",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/FORMATS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/FORMATS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "8261ecebce33130428be2751f47e646d074ca578f0de74c3c3c52983bfb53040",
+      "sha256": "8261ecebce33130428be2751f47e646d074ca578f0de74c3c3c52983bfb53040",
+      "size": 1281,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/FORMATS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "8261ecebce33130428be2751f47e646d074ca578f0de74c3c3c52983bfb53040",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/GLOSSARY.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/GLOSSARY.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "f6f4b200a61acaebca112258ce9fc18f24d65d8e99b4f187957240e58eb2efe0",
+      "sha256": "f6f4b200a61acaebca112258ce9fc18f24d65d8e99b4f187957240e58eb2efe0",
+      "size": 4259,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/GLOSSARY.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "f6f4b200a61acaebca112258ce9fc18f24d65d8e99b4f187957240e58eb2efe0",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/LIFECYCLE.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/LIFECYCLE.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "18138237f11c069537299f78e8c8e17900b2b3547a289a806d8a64204fb0e89d",
+      "sha256": "18138237f11c069537299f78e8c8e17900b2b3547a289a806d8a64204fb0e89d",
+      "size": 2608,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/LIFECYCLE.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "18138237f11c069537299f78e8c8e17900b2b3547a289a806d8a64204fb0e89d",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "a2923c18df61f2a837f5c54219275c7f988f58f4896c8a10a08bd53645bccff3",
+      "sha256": "a2923c18df61f2a837f5c54219275c7f988f58f4896c8a10a08bd53645bccff3",
+      "size": 2205,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "a2923c18df61f2a837f5c54219275c7f988f58f4896c8a10a08bd53645bccff3",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/RED-LINES.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/RED-LINES.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "d8fb08b040eccca1ba74e818215e4b55ccbc7ca263b5feebc44e70f253bb8fae",
+      "sha256": "d8fb08b040eccca1ba74e818215e4b55ccbc7ca263b5feebc44e70f253bb8fae",
+      "size": 793,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/RED-LINES.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "d8fb08b040eccca1ba74e818215e4b55ccbc7ca263b5feebc44e70f253bb8fae",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/STANDING.add.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/STANDING.add.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "dc7c68bff79a49e8d2c6b94fe37527a547c3572d8b830359397df3771d81f903",
+      "sha256": "dc7c68bff79a49e8d2c6b94fe37527a547c3572d8b830359397df3771d81f903",
+      "size": 770,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/STANDING.add.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "dc7c68bff79a49e8d2c6b94fe37527a547c3572d8b830359397df3771d81f903",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/overlay/company/SERVICES.geodesy.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/overlay/company/SERVICES.geodesy.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "af6b02b327fb001c9f74a457fbff4d53b91233af91892f25cd04a837e5b2a98f",
+      "sha256": "af6b02b327fb001c9f74a457fbff4d53b91233af91892f25cd04a837e5b2a98f",
+      "size": 1245,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/overlay/company/SERVICES.geodesy.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "af6b02b327fb001c9f74a457fbff4d53b91233af91892f25cd04a837e5b2a98f",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/overlay/knowledge/STANDARDS.geodesy.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/overlay/knowledge/STANDARDS.geodesy.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "f7e901694b79e0aa758f242794f6d74668b5f72bcd45b1d13b715f1175a5b467",
+      "sha256": "f7e901694b79e0aa758f242794f6d74668b5f72bcd45b1d13b715f1175a5b467",
+      "size": 681,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/overlay/knowledge/STANDARDS.geodesy.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "f7e901694b79e0aa758f242794f6d74668b5f72bcd45b1d13b715f1175a5b467",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/AGENTS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/overlay/projects/_template/AGENTS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "2fd76f4b79100c3db55e53a8252fb941724b2e7983bb7ebfde18cf01827cb038",
+      "sha256": "2fd76f4b79100c3db55e53a8252fb941724b2e7983bb7ebfde18cf01827cb038",
+      "size": 631,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/overlay/projects/_template/AGENTS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "2fd76f4b79100c3db55e53a8252fb941724b2e7983bb7ebfde18cf01827cb038",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/SURVEY.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/overlay/projects/_template/SURVEY.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "37b3df596386baf23d2c379cc4dd31116062c754812172531760d3a6bd262d98",
+      "sha256": "37b3df596386baf23d2c379cc4dd31116062c754812172531760d3a6bd262d98",
+      "size": 800,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/overlay/projects/_template/SURVEY.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "37b3df596386baf23d2c379cc4dd31116062c754812172531760d3a6bd262d98",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/data/processed/STEPS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/overlay/projects/_template/data/processed/STEPS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "39332b99e60722709b7f82c2827124b0c8ebae5d4808bc2d9d478c8c05ebfba2",
+      "sha256": "39332b99e60722709b7f82c2827124b0c8ebae5d4808bc2d9d478c8c05ebfba2",
+      "size": 217,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/overlay/projects/_template/data/processed/STEPS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "39332b99e60722709b7f82c2827124b0c8ebae5d4808bc2d9d478c8c05ebfba2",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/field/FIELD-LOG.template.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/overlay/projects/_template/field/FIELD-LOG.template.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "e685ed32bdaf3bfbc067257ac2153eb8341cb341224401054a5e8a964d47d4be",
+      "sha256": "e685ed32bdaf3bfbc067257ac2153eb8341cb341224401054a5e8a964d47d4be",
+      "size": 497,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/overlay/projects/_template/field/FIELD-LOG.template.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "e685ed32bdaf3bfbc067257ac2153eb8341cb341224401054a5e8a964d47d4be",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/qa/ACCURACY-REPORT.template.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "profiles/geodesy/overlay/projects/_template/qa/ACCURACY-REPORT.template.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "5111fc5d15ef683d9264cf34932127bc22796c037ccb7e165ae12efa20b971c8",
+      "sha256": "5111fc5d15ef683d9264cf34932127bc22796c037ccb7e165ae12efa20b971c8",
+      "size": 737,
+      "transformation": "none",
+      "role": "conditional",
+      "upstreamProvenance": {
+        "sourcePath": "profiles/geodesy/overlay/projects/_template/qa/ACCURACY-REPORT.template.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "5111fc5d15ef683d9264cf34932127bc22796c037ccb7e165ae12efa20b971c8",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/DELIVERABLES.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/DELIVERABLES.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "0bc15a046dce250c8c8c4b3817fdca33a798ce9826006e6e03a2eff582a2e55f",
+      "sha256": "0bc15a046dce250c8c8c4b3817fdca33a798ce9826006e6e03a2eff582a2e55f",
+      "size": 150,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/DELIVERABLES.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "0bc15a046dce250c8c8c4b3817fdca33a798ce9826006e6e03a2eff582a2e55f",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/MILESTONES.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/MILESTONES.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "b04fe450ef518f3611da5a831b4771766344daeff8869313d23b0bc50167c074",
+      "sha256": "b04fe450ef518f3611da5a831b4771766344daeff8869313d23b0bc50167c074",
+      "size": 107,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/MILESTONES.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "b04fe450ef518f3611da5a831b4771766344daeff8869313d23b0bc50167c074",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/PROJECT.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/PROJECT.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "0f6a0fa3046494a68a3d843cefa0c9866c575da863a2eb629e5b4b00870fb28e",
+      "sha256": "0f6a0fa3046494a68a3d843cefa0c9866c575da863a2eb629e5b4b00870fb28e",
+      "size": 528,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/PROJECT.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "0f6a0fa3046494a68a3d843cefa0c9866c575da863a2eb629e5b4b00870fb28e",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "0cbefeba18c4d4d9c438f271a4e6ac2f80f391c12589567b67088b1fba184c57",
+      "sha256": "0cbefeba18c4d4d9c438f271a4e6ac2f80f391c12589567b67088b1fba184c57",
+      "size": 1098,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "0cbefeba18c4d4d9c438f271a4e6ac2f80f391c12589567b67088b1fba184c57",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/SCOPE.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/SCOPE.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "e67471d8bbf6c3f05caf109027c25a948e714c623415b688159a9274d050995a",
+      "sha256": "e67471d8bbf6c3f05caf109027c25a948e714c623415b688159a9274d050995a",
+      "size": 176,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/SCOPE.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "e67471d8bbf6c3f05caf109027c25a948e714c623415b688159a9274d050995a",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/data/processed/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/data/processed/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "f4ba8ba1cfcee24b2ac1ba1e62667f2a4f35b3ccedaff7b1a841b5b2fc339514",
+      "sha256": "f4ba8ba1cfcee24b2ac1ba1e62667f2a4f35b3ccedaff7b1a841b5b2fc339514",
+      "size": 217,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/data/processed/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "f4ba8ba1cfcee24b2ac1ba1e62667f2a4f35b3ccedaff7b1a841b5b2fc339514",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/data/raw/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/data/raw/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "6b8bccc7176f00d775a6d2d4dd0fb0fc49af827a604610929458b8d3d50a5a68",
+      "sha256": "6b8bccc7176f00d775a6d2d4dd0fb0fc49af827a604610929458b8d3d50a5a68",
+      "size": 347,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/data/raw/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "6b8bccc7176f00d775a6d2d4dd0fb0fc49af827a604610929458b8d3d50a5a68",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/deliverables/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/deliverables/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "9a2d3e8110d38afce708e9157afa66597496d21a086a900ffa64a6074d195b0c",
+      "sha256": "9a2d3e8110d38afce708e9157afa66597496d21a086a900ffa64a6074d195b0c",
+      "size": 146,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/deliverables/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "9a2d3e8110d38afce708e9157afa66597496d21a086a900ffa64a6074d195b0c",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/field/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/field/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "da0322e26a04ffa3609cc6d32fffd41813b49469ee1febaf02285fb0984af96d",
+      "sha256": "da0322e26a04ffa3609cc6d32fffd41813b49469ee1febaf02285fb0984af96d",
+      "size": 219,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/field/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "da0322e26a04ffa3609cc6d32fffd41813b49469ee1febaf02285fb0984af96d",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/invoicing/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/invoicing/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "b830a5c57ce709a0261059be7dcb0a6cb15a94dec63d9df01fb0f267cbdb6393",
+      "sha256": "b830a5c57ce709a0261059be7dcb0a6cb15a94dec63d9df01fb0f267cbdb6393",
+      "size": 228,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/invoicing/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "b830a5c57ce709a0261059be7dcb0a6cb15a94dec63d9df01fb0f267cbdb6393",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/projects/_template/qa/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "projects/_template/qa/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "fd2aec9238c23c5ecbf9054f7b81fa9a8d5ac561239a104a2e5850d53842b38c",
+      "sha256": "fd2aec9238c23c5ecbf9054f7b81fa9a8d5ac561239a104a2e5850d53842b38c",
+      "size": 236,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "projects/_template/qa/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "fd2aec9238c23c5ecbf9054f7b81fa9a8d5ac561239a104a2e5850d53842b38c",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/cards/LEDGER.tsv",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/cards/LEDGER.tsv",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "06d50fb7ff91f77caac15e0e5b26dee3848941784e14a94da16678b50d9c480f",
+      "sha256": "06d50fb7ff91f77caac15e0e5b26dee3848941784e14a94da16678b50d9c480f",
+      "size": 31,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/cards/LEDGER.tsv",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "06d50fb7ff91f77caac15e0e5b26dee3848941784e14a94da16678b50d9c480f",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/cards/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/cards/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "eaf4ea1c1d8d647c470af4da476328b2ba3846a4e551231ef77be0da8396d9e2",
+      "sha256": "eaf4ea1c1d8d647c470af4da476328b2ba3846a4e551231ef77be0da8396d9e2",
+      "size": 356,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/cards/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "eaf4ea1c1d8d647c470af4da476328b2ba3846a4e551231ef77be0da8396d9e2",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/cards/_template.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/cards/_template.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "40775960c367720432b19f62f9d12c7c7780fb76a7f2b0e88324f9acab08b467",
+      "sha256": "40775960c367720432b19f62f9d12c7c7780fb76a7f2b0e88324f9acab08b467",
+      "size": 487,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/cards/_template.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "40775960c367720432b19f62f9d12c7c7780fb76a7f2b0e88324f9acab08b467",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/main/HANDOVER.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/main/HANDOVER.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "a4a9cc17d519076beeaee6d90e1d2119ed17312f6c70c7779496309bbb2f736b",
+      "sha256": "a4a9cc17d519076beeaee6d90e1d2119ed17312f6c70c7779496309bbb2f736b",
+      "size": 376,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/main/HANDOVER.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "a4a9cc17d519076beeaee6d90e1d2119ed17312f6c70c7779496309bbb2f736b",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/main/JOURNAL.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/main/JOURNAL.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "39589db304533d481897d4ca1b32fd1856f1214e6a8de97b0f51653783fa4c9f",
+      "sha256": "39589db304533d481897d4ca1b32fd1856f1214e6a8de97b0f51653783fa4c9f",
+      "size": 109,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/main/JOURNAL.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "39589db304533d481897d4ca1b32fd1856f1214e6a8de97b0f51653783fa4c9f",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/main/NOW.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/main/NOW.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "35099ca968a3549870cd754e2ceae1ad9efd38d1d7807ac3da79df2265cff392",
+      "sha256": "35099ca968a3549870cd754e2ceae1ad9efd38d1d7807ac3da79df2265cff392",
+      "size": 288,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/main/NOW.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "35099ca968a3549870cd754e2ceae1ad9efd38d1d7807ac3da79df2265cff392",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/main/QUEUE.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/main/QUEUE.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "b4a045a16627f53b70808af32cdf865bcc3279d63a8fa94f1349450e8534e1d8",
+      "sha256": "b4a045a16627f53b70808af32cdf865bcc3279d63a8fa94f1349450e8534e1d8",
+      "size": 251,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/main/QUEUE.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "b4a045a16627f53b70808af32cdf865bcc3279d63a8fa94f1349450e8534e1d8",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/programs/_template.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/programs/_template.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "8a91cdb251bc887570e181a153546cc4576e17f440fbd2486daa14e292e0602e",
+      "sha256": "8a91cdb251bc887570e181a153546cc4576e17f440fbd2486daa14e292e0602e",
+      "size": 250,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/programs/_template.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "8a91cdb251bc887570e181a153546cc4576e17f440fbd2486daa14e292e0602e",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/registry/REGISTRY.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/registry/REGISTRY.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "2ed9d98810402f8ba7b9ff739a9b42188680d5a35a73e1729694246fc1d20e03",
+      "sha256": "2ed9d98810402f8ba7b9ff739a9b42188680d5a35a73e1729694246fc1d20e03",
+      "size": 871,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/registry/REGISTRY.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "2ed9d98810402f8ba7b9ff739a9b42188680d5a35a73e1729694246fc1d20e03",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/rules/FACTORY.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/rules/FACTORY.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "e32d2b4dbdbef5f4ee4af912acdb458c36a9ba28830bbc2c414835e23315d9db",
+      "sha256": "e32d2b4dbdbef5f4ee4af912acdb458c36a9ba28830bbc2c414835e23315d9db",
+      "size": 2192,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/rules/FACTORY.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "e32d2b4dbdbef5f4ee4af912acdb458c36a9ba28830bbc2c414835e23315d9db",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/rules/IMPROVEMENTS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/rules/IMPROVEMENTS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "07d17ae4c47e3282aa7242a2701977f2eba4351dd4f2793769b75523a33fb518",
+      "sha256": "07d17ae4c47e3282aa7242a2701977f2eba4351dd4f2793769b75523a33fb518",
+      "size": 498,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/rules/IMPROVEMENTS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "07d17ae4c47e3282aa7242a2701977f2eba4351dd4f2793769b75523a33fb518",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/rules/LESSONS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/rules/LESSONS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "59d3a70abc632945f8efc39ec05b36ab127fcbe4c1430a56b0e8ec48bbe87608",
+      "sha256": "59d3a70abc632945f8efc39ec05b36ab127fcbe4c1430a56b0e8ec48bbe87608",
+      "size": 234,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/rules/LESSONS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "59d3a70abc632945f8efc39ec05b36ab127fcbe4c1430a56b0e8ec48bbe87608",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/rules/LIMITS.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/rules/LIMITS.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "83ea7e4d255241f98312195a92854099470732895a3a5980242b9fb046250167",
+      "sha256": "83ea7e4d255241f98312195a92854099470732895a3a5980242b9fb046250167",
+      "size": 973,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/rules/LIMITS.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "83ea7e4d255241f98312195a92854099470732895a3a5980242b9fb046250167",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/rules/MISTAKES.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/rules/MISTAKES.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "a480bb59f0581c9f760646b384e0a22dc01301680f8ea40c9f68939d1962e4ba",
+      "sha256": "a480bb59f0581c9f760646b384e0a22dc01301680f8ea40c9f68939d1962e4ba",
+      "size": 401,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/rules/MISTAKES.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "a480bb59f0581c9f760646b384e0a22dc01301680f8ea40c9f68939d1962e4ba",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/rules/MODE",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/rules/MODE",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "629c29cc1fa2ad4a670580ef5ac69edf7906a8c10c57830dbfdd191cd9049e4a",
+      "sha256": "629c29cc1fa2ad4a670580ef5ac69edf7906a8c10c57830dbfdd191cd9049e4a",
+      "size": 30,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/rules/MODE",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "629c29cc1fa2ad4a670580ef5ac69edf7906a8c10c57830dbfdd191cd9049e4a",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/rules/STANDING.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/rules/STANDING.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "1b5c91fb27bd722f561860d611a93df2c3fbea2e0415b6c1042f9f036b911d88",
+      "sha256": "1b5c91fb27bd722f561860d611a93df2c3fbea2e0415b6c1042f9f036b911d88",
+      "size": 422,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/rules/STANDING.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "1b5c91fb27bd722f561860d611a93df2c3fbea2e0415b6c1042f9f036b911d88",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/workers/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/workers/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "f1b758173a0d8f2da95ecba3570ecbadd6ed303c08568c27ebeb069eeeff2d1b",
+      "sha256": "f1b758173a0d8f2da95ecba3570ecbadd6ed303c08568c27ebeb069eeeff2d1b",
+      "size": 327,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/workers/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "f1b758173a0d8f2da95ecba3570ecbadd6ed303c08568c27ebeb069eeeff2d1b",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/state/workers/results/.gitkeep",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "state/workers/results/.gitkeep",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "state/workers/results/.gitkeep",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/tools/guards/README.md",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "tools/guards/README.md",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "269842b95f2942588e8be374297ec8a5e5ca62aaf34656dfd4525c5ae0c54be6",
+      "sha256": "269842b95f2942588e8be374297ec8a5e5ca62aaf34656dfd4525c5ae0c54be6",
+      "size": 1218,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "tools/guards/README.md",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "269842b95f2942588e8be374297ec8a5e5ca62aaf34656dfd4525c5ae0c54be6",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/tools/guards/check-card.sh",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "tools/guards/check-card.sh",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "273fa60a44cbe8667f291656e251e01d0fc392ba5c301c0f7bb42f066bd78047",
+      "sha256": "273fa60a44cbe8667f291656e251e01d0fc392ba5c301c0f7bb42f066bd78047",
+      "size": 1319,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "tools/guards/check-card.sh",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "273fa60a44cbe8667f291656e251e01d0fc392ba5c301c0f7bb42f066bd78047",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/tools/guards/check-placeholders.sh",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "tools/guards/check-placeholders.sh",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "7b93e65631421a1cd4c659acecc9ecd455423b89d6d3f342cce979aa37006a01",
+      "sha256": "7b93e65631421a1cd4c659acecc9ecd455423b89d6d3f342cce979aa37006a01",
+      "size": 794,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "tools/guards/check-placeholders.sh",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "7b93e65631421a1cd4c659acecc9ecd455423b89d6d3f342cce979aa37006a01",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/tools/guards/check-raw-immutable.sh",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "tools/guards/check-raw-immutable.sh",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "fd7f4854b991cdaf771ff48d62e4258e9ccbc096f72ccb92e1dd9003b31ca0bc",
+      "sha256": "fd7f4854b991cdaf771ff48d62e4258e9ccbc096f72ccb92e1dd9003b31ca0bc",
+      "size": 1011,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "tools/guards/check-raw-immutable.sh",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "fd7f4854b991cdaf771ff48d62e4258e9ccbc096f72ccb92e1dd9003b31ca0bc",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/tools/guards/check-structure.sh",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "tools/guards/check-structure.sh",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "5d629c0caed4869376d0c8a7a8724f72c7a631881650f734f806b1a9a0a844f7",
+      "sha256": "5d629c0caed4869376d0c8a7a8724f72c7a631881650f734f806b1a9a0a844f7",
+      "size": 1194,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "tools/guards/check-structure.sh",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "5d629c0caed4869376d0c8a7a8724f72c7a631881650f734f806b1a9a0a844f7",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/tools/guards/test-guards.sh",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "tools/guards/test-guards.sh",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "ebca62d2c1dc9d315d4ee844b53fa6fc5c0ba2e3dbe7e9e583b10c6a7b6c62d0",
+      "sha256": "ebca62d2c1dc9d315d4ee844b53fa6fc5c0ba2e3dbe7e9e583b10c6a7b6c62d0",
+      "size": 2370,
+      "transformation": "none",
+      "role": "optional",
+      "upstreamProvenance": {
+        "sourcePath": "tools/guards/test-guards.sh",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "ebca62d2c1dc9d315d4ee844b53fa6fc5c0ba2e3dbe7e9e583b10c6a7b6c62d0",
+        "transformation": "none; original Omnicle template content"
+      }
+    },
+    {
+      "path": "templates/omnicle-1/tools/privacy-scan.sh",
+      "sourceRepository": "Eris-Margeta/omnicle-template",
+      "sourcePath": "tools/privacy-scan.sh",
+      "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+      "sourceSha256": "84b9d1e3cb420592cb0e4926a85263778d144f2f097bfdbbeae76acd32457f4d",
+      "sha256": "84b9d1e3cb420592cb0e4926a85263778d144f2f097bfdbbeae76acd32457f4d",
+      "size": 2939,
+      "transformation": "none",
+      "role": "required",
+      "upstreamProvenance": {
+        "sourcePath": "tools/privacy-scan.sh",
+        "sourceRevision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6",
+        "sourceSha256": "84b9d1e3cb420592cb0e4926a85263778d144f2f097bfdbbeae76acd32457f4d",
+        "transformation": "none; original Omnicle template content"
+      }
     }
   ],
   "excluded": [

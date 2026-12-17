@@ -13,7 +13,7 @@ spec.loader.exec_module(catalog)
 
 class CatalogTests(unittest.TestCase):
     def test_real_catalog(self):
-        self.assertEqual(catalog.validate()['templates'], 2)
+        self.assertEqual(catalog.validate()['templates'], 3)
 
     def test_safe_path(self):
         self.assertEqual(catalog.safe_path(ROOT, 'templates/mdaai-2/AGENTS.md'), ROOT / 'templates/mdaai-2/AGENTS.md')

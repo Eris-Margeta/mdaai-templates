@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogVersion": "0.1.1",
+  "catalogVersion": "0.2.0",
   "repository": "Eris-Margeta/mdaai-templates",
   "templates": [
     {
@@ -704,6 +704,493 @@
       },
       "license": "Apache-2.0",
       "pythonVersion": "3.13.14"
+    },
+    {
+      "id": "omnicle-1",
+      "title": "Omnicle 0.1 \u2014 company operating model",
+      "description": "White-label operating model for a whole company run by one orchestrating agent session, workers and judges: owner orders, standing rules, cards, landing, guards, data safety, plus client/project/people scaffolds and a geodesy industry profile.",
+      "templateVersion": "0.1.0",
+      "protocol": {
+        "identity": "Independent named template Omnicle 0.1; uses the standalone MDAAI protocol; company-scope, not single-repository scope"
+      },
+      "source": {
+        "repository": "Eris-Margeta/omnicle-template",
+        "revision": "e982a38dd7bb4f6cc0e9b94cdb9ebe0d6f04c2c6"
+      },
+      "status": "review-before-adoption",
+      "complete": false,
+      "entrypoint": "templates/omnicle-1/AGENTS.md",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "path": "templates/omnicle-1/.gitignore",
+          "sha256": "00dca1ea71f4780a8cf4160ae2aa65c7a15f3088d784df934f41723f23c8257c",
+          "size": 177,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/AGENTS.md",
+          "sha256": "9cf5ea54c45b6669aa1fc08a6af0b72d2bfec50c7f213152d90a3fa21dcf2604",
+          "size": 17731,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/CONTRIBUTING.md",
+          "sha256": "0c177543bbe16f4abddc66def149927c10147c01bd27386ee1da0289f9d7e585",
+          "size": 355,
+          "role": "optional"
+        },
+        {
+          "path": "templates/omnicle-1/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/NOTICE",
+          "sha256": "7c4687138237eb1109c4ae0610b140c8089bcead631fdc1de622d31f91af9d0a",
+          "size": 354,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/README.md",
+          "sha256": "6741c811d56359b59dc7329f2d67eb86f34c999f067fac3386f360da50b8066e",
+          "size": 3223,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/STRUCTURE.md",
+          "sha256": "33b8bc9e85bbac9ec73804aabc430f9f69685d193499f285fab8965c9259e5d9",
+          "size": 3339,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/VERSION",
+          "sha256": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
+          "size": 6,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/clients/_template/CLIENT.md",
+          "sha256": "c9d3e82c43d1c0d14da355c1e5a08484386a3deb1a6e7b4876b9a1233bf20aa9",
+          "size": 389,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/clients/_template/COMMUNICATION.md",
+          "sha256": "071c874cc2a9b44310c397dc8585b7e739a2fa74cfba3bae993e6fcac410ae46",
+          "size": 445,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/clients/_template/CONTACTS.md",
+          "sha256": "8be9e8c7ce79d82d0c588664017c876cb2382388879447ef48092aa6e09ff0e9",
+          "size": 143,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/clients/_template/README.md",
+          "sha256": "ceeab42f2770c1b98ab874713eaeb761e7b93efc0d4c6e42cede767e25274982",
+          "size": 259,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/clients/_template/contracts/README.md",
+          "sha256": "5d56a25a433fac5e9b9a3f8249ca619f33bed427a66755cb524477580045d424",
+          "size": 231,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/code/README.md",
+          "sha256": "12b21479614c25b18186bac35ae945d6c457e4163ee146d941470d32419cac56",
+          "size": 622,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/code/REPOS.md",
+          "sha256": "95e19eeeace4275f652017dccae6c0da576762ecc63fb9a88aef2867318d12ad",
+          "size": 161,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/company/POLICIES.md",
+          "sha256": "fc4633451096f87064e01835d635189b3fff410d095310d57ee560264d8a03f7",
+          "size": 1182,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/company/PROFILE.md",
+          "sha256": "9629d3208c84e3d4e92157fe38de5f6351e89fb9c4231dff41d769c3aad53fbc",
+          "size": 450,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/company/SERVICES.md",
+          "sha256": "10831b0ba187225f4409bfcdc31dcbddeb88979b28f13b1352397c15e2f885dd",
+          "size": 287,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/knowledge/GLOSSARY.md",
+          "sha256": "63528770c347d2e7bbc8fe535dc41fcc4ddbd5d9b305e4798b1d2bc5f905ec6b",
+          "size": 893,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/knowledge/STANDARDS.md",
+          "sha256": "a008a5fe39ebd86cd23b8217d4152b293d443c208333e7c88959f2b9034f0179",
+          "size": 100,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/knowledge/decisions/_template.md",
+          "sha256": "c2290c94443cb8877b1b966b2ab5017979721389ed581b8917c4119bd2d0cfd3",
+          "size": 255,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/owner/CORRECTIONS.md",
+          "sha256": "3f798a11b1defd4090bc41f499874064929fd10080a4031d2b2222e9a85f8402",
+          "size": 349,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/owner/PROMISES.md",
+          "sha256": "0d7f9bf77923285c645f4ef85665ac3d0711f71b0223b39346dbccf39a5db0b4",
+          "size": 303,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/owner/WAITING.md",
+          "sha256": "9f54f60b0adc84050770befc1819bcefa3b6c88c55a96547d3ac82d3fa2b571e",
+          "size": 314,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/owner/orders/INDEX.md",
+          "sha256": "1037da0b38c43ff3074e1e3bfacb4c6427ee942766e470936090fe7752632dba",
+          "size": 376,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/owner/orders/_template.md",
+          "sha256": "30cdf9603098ce6be6e47e7dad08588d009c8e4e5c1296cec0e51652d5c9fa8b",
+          "size": 330,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/people/_template/PERSON.md",
+          "sha256": "64e48160e76416700bb1f6c8a818f330906e5432937a18e8a1436e738e0be86c",
+          "size": 579,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/people/_template/README.md",
+          "sha256": "070e8bae4f06867c771f4d591b40da2f284326f3c663b0d466d4fe804e01597f",
+          "size": 310,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/DATA-SAFETY.md",
+          "sha256": "6c18d37d5391a74c2a944796194ce73dc9e54f0cbdb9570bddf8b6ceac9e48c4",
+          "size": 1476,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/FORMATS.md",
+          "sha256": "8261ecebce33130428be2751f47e646d074ca578f0de74c3c3c52983bfb53040",
+          "size": 1281,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/GLOSSARY.md",
+          "sha256": "f6f4b200a61acaebca112258ce9fc18f24d65d8e99b4f187957240e58eb2efe0",
+          "size": 4259,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/LIFECYCLE.md",
+          "sha256": "18138237f11c069537299f78e8c8e17900b2b3547a289a806d8a64204fb0e89d",
+          "size": 2608,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/README.md",
+          "sha256": "a2923c18df61f2a837f5c54219275c7f988f58f4896c8a10a08bd53645bccff3",
+          "size": 2205,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/RED-LINES.md",
+          "sha256": "d8fb08b040eccca1ba74e818215e4b55ccbc7ca263b5feebc44e70f253bb8fae",
+          "size": 793,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/STANDING.add.md",
+          "sha256": "dc7c68bff79a49e8d2c6b94fe37527a547c3572d8b830359397df3771d81f903",
+          "size": 770,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/overlay/company/SERVICES.geodesy.md",
+          "sha256": "af6b02b327fb001c9f74a457fbff4d53b91233af91892f25cd04a837e5b2a98f",
+          "size": 1245,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/overlay/knowledge/STANDARDS.geodesy.md",
+          "sha256": "f7e901694b79e0aa758f242794f6d74668b5f72bcd45b1d13b715f1175a5b467",
+          "size": 681,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/AGENTS.md",
+          "sha256": "2fd76f4b79100c3db55e53a8252fb941724b2e7983bb7ebfde18cf01827cb038",
+          "size": 631,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/SURVEY.md",
+          "sha256": "37b3df596386baf23d2c379cc4dd31116062c754812172531760d3a6bd262d98",
+          "size": 800,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/data/processed/STEPS.md",
+          "sha256": "39332b99e60722709b7f82c2827124b0c8ebae5d4808bc2d9d478c8c05ebfba2",
+          "size": 217,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/field/FIELD-LOG.template.md",
+          "sha256": "e685ed32bdaf3bfbc067257ac2153eb8341cb341224401054a5e8a964d47d4be",
+          "size": 497,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/qa/ACCURACY-REPORT.template.md",
+          "sha256": "5111fc5d15ef683d9264cf34932127bc22796c037ccb7e165ae12efa20b971c8",
+          "size": 737,
+          "role": "conditional"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/DELIVERABLES.md",
+          "sha256": "0bc15a046dce250c8c8c4b3817fdca33a798ce9826006e6e03a2eff582a2e55f",
+          "size": 150,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/MILESTONES.md",
+          "sha256": "b04fe450ef518f3611da5a831b4771766344daeff8869313d23b0bc50167c074",
+          "size": 107,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/PROJECT.md",
+          "sha256": "0f6a0fa3046494a68a3d843cefa0c9866c575da863a2eb629e5b4b00870fb28e",
+          "size": 528,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/README.md",
+          "sha256": "0cbefeba18c4d4d9c438f271a4e6ac2f80f391c12589567b67088b1fba184c57",
+          "size": 1098,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/SCOPE.md",
+          "sha256": "e67471d8bbf6c3f05caf109027c25a948e714c623415b688159a9274d050995a",
+          "size": 176,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/data/processed/README.md",
+          "sha256": "f4ba8ba1cfcee24b2ac1ba1e62667f2a4f35b3ccedaff7b1a841b5b2fc339514",
+          "size": 217,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/data/raw/README.md",
+          "sha256": "6b8bccc7176f00d775a6d2d4dd0fb0fc49af827a604610929458b8d3d50a5a68",
+          "size": 347,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/deliverables/README.md",
+          "sha256": "9a2d3e8110d38afce708e9157afa66597496d21a086a900ffa64a6074d195b0c",
+          "size": 146,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/field/README.md",
+          "sha256": "da0322e26a04ffa3609cc6d32fffd41813b49469ee1febaf02285fb0984af96d",
+          "size": 219,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/invoicing/README.md",
+          "sha256": "b830a5c57ce709a0261059be7dcb0a6cb15a94dec63d9df01fb0f267cbdb6393",
+          "size": 228,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/projects/_template/qa/README.md",
+          "sha256": "fd2aec9238c23c5ecbf9054f7b81fa9a8d5ac561239a104a2e5850d53842b38c",
+          "size": 236,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/cards/LEDGER.tsv",
+          "sha256": "06d50fb7ff91f77caac15e0e5b26dee3848941784e14a94da16678b50d9c480f",
+          "size": 31,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/cards/README.md",
+          "sha256": "eaf4ea1c1d8d647c470af4da476328b2ba3846a4e551231ef77be0da8396d9e2",
+          "size": 356,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/cards/_template.md",
+          "sha256": "40775960c367720432b19f62f9d12c7c7780fb76a7f2b0e88324f9acab08b467",
+          "size": 487,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/main/HANDOVER.md",
+          "sha256": "a4a9cc17d519076beeaee6d90e1d2119ed17312f6c70c7779496309bbb2f736b",
+          "size": 376,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/main/JOURNAL.md",
+          "sha256": "39589db304533d481897d4ca1b32fd1856f1214e6a8de97b0f51653783fa4c9f",
+          "size": 109,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/main/NOW.md",
+          "sha256": "35099ca968a3549870cd754e2ceae1ad9efd38d1d7807ac3da79df2265cff392",
+          "size": 288,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/main/QUEUE.md",
+          "sha256": "b4a045a16627f53b70808af32cdf865bcc3279d63a8fa94f1349450e8534e1d8",
+          "size": 251,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/programs/_template.md",
+          "sha256": "8a91cdb251bc887570e181a153546cc4576e17f440fbd2486daa14e292e0602e",
+          "size": 250,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/registry/REGISTRY.md",
+          "sha256": "2ed9d98810402f8ba7b9ff739a9b42188680d5a35a73e1729694246fc1d20e03",
+          "size": 871,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/FACTORY.md",
+          "sha256": "e32d2b4dbdbef5f4ee4af912acdb458c36a9ba28830bbc2c414835e23315d9db",
+          "size": 2192,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/IMPROVEMENTS.md",
+          "sha256": "07d17ae4c47e3282aa7242a2701977f2eba4351dd4f2793769b75523a33fb518",
+          "size": 498,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/LESSONS.md",
+          "sha256": "59d3a70abc632945f8efc39ec05b36ab127fcbe4c1430a56b0e8ec48bbe87608",
+          "size": 234,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/LIMITS.md",
+          "sha256": "83ea7e4d255241f98312195a92854099470732895a3a5980242b9fb046250167",
+          "size": 973,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/MISTAKES.md",
+          "sha256": "a480bb59f0581c9f760646b384e0a22dc01301680f8ea40c9f68939d1962e4ba",
+          "size": 401,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/MODE",
+          "sha256": "629c29cc1fa2ad4a670580ef5ac69edf7906a8c10c57830dbfdd191cd9049e4a",
+          "size": 30,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/STANDING.md",
+          "sha256": "1b5c91fb27bd722f561860d611a93df2c3fbea2e0415b6c1042f9f036b911d88",
+          "size": 422,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/workers/README.md",
+          "sha256": "f1b758173a0d8f2da95ecba3570ecbadd6ed303c08568c27ebeb069eeeff2d1b",
+          "size": 327,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/workers/results/.gitkeep",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/tools/guards/README.md",
+          "sha256": "269842b95f2942588e8be374297ec8a5e5ca62aaf34656dfd4525c5ae0c54be6",
+          "size": 1218,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/tools/guards/check-card.sh",
+          "sha256": "273fa60a44cbe8667f291656e251e01d0fc392ba5c301c0f7bb42f066bd78047",
+          "size": 1319,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/tools/guards/check-placeholders.sh",
+          "sha256": "7b93e65631421a1cd4c659acecc9ecd455423b89d6d3f342cce979aa37006a01",
+          "size": 794,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/tools/guards/check-raw-immutable.sh",
+          "sha256": "fd7f4854b991cdaf771ff48d62e4258e9ccbc096f72ccb92e1dd9003b31ca0bc",
+          "size": 1011,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/tools/guards/check-structure.sh",
+          "sha256": "5d629c0caed4869376d0c8a7a8724f72c7a631881650f734f806b1a9a0a844f7",
+          "size": 1194,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/tools/guards/test-guards.sh",
+          "sha256": "ebca62d2c1dc9d315d4ee844b53fa6fc5c0ba2e3dbe7e9e583b10c6a7b6c62d0",
+          "size": 2370,
+          "role": "optional"
+        },
+        {
+          "path": "templates/omnicle-1/tools/privacy-scan.sh",
+          "sha256": "84b9d1e3cb420592cb0e4926a85263778d144f2f097bfdbbeae76acd32457f4d",
+          "size": 2939,
+          "role": "required"
+        }
+      ]
     }
   ]
 }

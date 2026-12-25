@@ -1,5 +1,10 @@
 [
   {
+    "path": "templates/mdaai-1/README.md",
+    "line": 23,
+    "target": "tests/known-source-link-gaps.json"
+  },
+  {
     "path": "templates/mdaai-1/docs/.templates/api-endpoint.md",
     "line": 213,
     "target": "get-endpoint.md"
@@ -213,5 +218,10 @@
     "path": "templates/mdaai-1/docs/index.md",
     "line": 34,
     "target": "guide/troubleshooting.md"
+  },
+  {
+    "path": "templates/mdaai-2/README.md",
+    "line": 22,
+    "target": "tests/known-source-link-gaps.json"
   }
 ]

@@ -15,7 +15,7 @@
   "agents": [],
   "registry_schema_version": "1.1.0",
   "template_name": "MDAAI 1.0",
-  "template_release_version": "1.0.1",
+  "template_release_version": "1.0.2",
   "legacy_protocol_version_note": "protocol_version is historical scaffold metadata, not the independently versioned protocol.",
   "sequenceReservations": []
 }

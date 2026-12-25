@@ -1,8 +1,9 @@
 {
   "schemaVersion": 1,
   "templateName": "MDAAI 1.0",
-  "releaseVersion": "1.0.1",
+  "releaseVersion": "1.0.2",
   "releaseStatus": "RELEASE",
+  "installCommand": "git clone --depth 1 --branch v1.0.2 https://github.com/Eris-Margeta/mdaai-template-1.git mdaai-template-1",
   "protocolVersion": null,
   "constitutionRevision": "1.8",
   "origin": {

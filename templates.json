@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
-  "catalogVersion": "0.2.1",
+  "catalogVersion": "0.3.0",
   "repository": "Eris-Margeta/mdaai-templates",
   "templates": [
     {
       "id": "mdaai-1",
-      "title": "MDAAI 1.0 — first-generation family",
+      "title": "MDAAI 1.0 \u2014 first-generation family",
       "description": "Work Orders, lifecycle protocols, checkpoints, schemas and blank project scaffolds.",
-      "templateVersion": "1.0.1",
+      "templateVersion": "1.0.2",
       "protocol": {
         "identity": "Independent named template MDAAI 1.0; standalone protocol separately versioned; constitution internal revision 1.8"
       },
       "source": {
         "repository": "Eris-Margeta/mdaai-template-1",
-        "revision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1"
+        "revision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9"
       },
       "status": "review-before-adoption",
       "complete": false,
@@ -63,7 +63,7 @@
         },
         {
           "path": "templates/mdaai-1/.template/agent-rules.yaml",
-          "sha256": "3ad8016201968c13aa9d38a135fac596afb63befa499ce7af148977c6e33a997",
+          "sha256": "aefa12b5afa68451b38d64e7e1b4dad16496fc2c65e7d3b14dd1e07dc6ab1955",
           "size": 15057,
           "role": "required"
         },
@@ -423,7 +423,7 @@
         },
         {
           "path": "templates/mdaai-1/PROJECT-INTERNAL/WORK-ORDERS/registry.json",
-          "sha256": "d1dbefa8f32f24e58a8660a62ccbd305f3e786ba3c3e3e69c71c3e9914ac3b52",
+          "sha256": "861902036e4d8580250ccc980d4b13b6de11922b91f205bf1b4e7f39cc93bd46",
           "size": 641,
           "role": "required"
         },
@@ -435,8 +435,8 @@
         },
         {
           "path": "templates/mdaai-1/README.md",
-          "sha256": "5038e8e4a791393f6e873314d8f3880b15a6ec7c4fa94a326951e4cff204c773",
-          "size": 2365,
+          "sha256": "167291a89f04cf5a2d1762da1b6791cd744fc33178c5520d18301fa23224bff7",
+          "size": 7026,
           "role": "required"
         },
         {
@@ -453,13 +453,13 @@
         },
         {
           "path": "templates/mdaai-1/TEMPLATE-IDENTITY.json",
-          "sha256": "4a5bcb43f6493cc173ec61b031543d844030b23727df3c23fa7dee0602120bf5",
-          "size": 508,
+          "sha256": "1cf37a8325c6123c3f73787d5f90c8b5b18aa858232cb71850b7ba4aa2854729",
+          "size": 637,
           "role": "required"
         },
         {
           "path": "templates/mdaai-1/VERSION",
-          "sha256": "44e161e4495cac2cf7858043e9e6418e9579f0ddcfae826f9a372622968ce066",
+          "sha256": "9fd28642d3aca191e5c7fc2383cfd6fabb2aac8743f029dabb8989ac584e31bc",
           "size": 6,
           "role": "required"
         },
@@ -571,19 +571,20 @@
         "revision": "ec57688e48f8ad12e60785173956d50386fee6b8"
       },
       "license": "Apache-2.0",
-      "pythonVersion": "3.13.14"
+      "pythonVersion": "3.13.14",
+      "installCommand": "git clone --depth 1 --branch v1.0.2 https://github.com/Eris-Margeta/mdaai-template-1.git mdaai-template-1"
     },
     {
       "id": "mdaai-2",
       "title": "MDAAI 2.0",
       "description": "Six-file operating contract, fresh task registry and uninitialized project scope.",
-      "templateVersion": "2.0.1",
+      "templateVersion": "2.0.2",
       "protocol": {
         "identity": "Independent named template MDAAI 2.0; standalone protocol separately versioned"
       },
       "source": {
         "repository": "Eris-Margeta/mdaai-template-2",
-        "revision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0"
+        "revision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0"
       },
       "status": "review-before-adoption",
       "complete": false,
@@ -663,19 +664,19 @@
         },
         {
           "path": "templates/mdaai-2/README.md",
-          "sha256": "c105681c44dc27ec3e348a2421d8ab02f19d357504d60c6d52823c0efa742a67",
-          "size": 2361,
+          "sha256": "7ea146bd1b0e9a5a54b01fad45ee5573e6b8639f8c7ecb8370ca09c26a740f66",
+          "size": 6419,
           "role": "required"
         },
         {
           "path": "templates/mdaai-2/TEMPLATE-IDENTITY.json",
-          "sha256": "30bd0f177b9959375884cb3fb164febb7578a11aa394a1ea72eb048944986fa2",
-          "size": 540,
+          "sha256": "531e53c409d5ceb66114d1d06d6d0b87e766709e43b40bafd139f3cbf8726782",
+          "size": 669,
           "role": "required"
         },
         {
           "path": "templates/mdaai-2/VERSION",
-          "sha256": "fe840f52fb5578d3f77eb497115eb02c6036601c3a53e60df7995c7276baa77a",
+          "sha256": "b4b16faea52dc04ccfe32f7b342094855923ebf599a3cac1940470a2d6d7c261",
           "size": 6,
           "role": "required"
         },
@@ -703,19 +704,20 @@
         "revision": "5395006954bf298db652679b934ea5755ec17b1c"
       },
       "license": "Apache-2.0",
-      "pythonVersion": "3.13.14"
+      "pythonVersion": "3.13.14",
+      "installCommand": "git clone --depth 1 --branch v2.0.2 https://github.com/Eris-Margeta/mdaai-template-2.git mdaai-template-2"
     },
     {
       "id": "omnicle-1",
-      "title": "Omnicle 0.1 — company operating model",
+      "title": "Omnicle 0.1 \u2014 company operating model",
       "description": "White-label operating model for a whole company run by one orchestrating agent session, workers and judges: owner orders, standing rules, cards, landing, guards, data safety, plus client/project/people scaffolds and a geodesy industry profile.",
-      "templateVersion": "0.1.1",
+      "templateVersion": "0.1.2",
       "protocol": {
         "identity": "Independent named template Omnicle 0.1; uses the standalone MDAAI protocol; company-scope, not single-repository scope"
       },
       "source": {
         "repository": "Eris-Margeta/omnicle-template",
-        "revision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee"
+        "revision": "6406c62eb075b18fa20d5f9b659bd5476e715d34"
       },
       "status": "review-before-adoption",
       "complete": false,
@@ -766,13 +768,13 @@
         },
         {
           "path": "templates/omnicle-1/TEMPLATE-IDENTITY.json",
-          "sha256": "d948aa4bcf8af505e9de5be198a43d7528034ced84b5cc82511dfad34a2319f5",
-          "size": 117,
+          "sha256": "e9127a4413000d8a0d298c3cf9da42a133f3f435bade0815d2c3eece35c11769",
+          "size": 246,
           "role": "required"
         },
         {
           "path": "templates/omnicle-1/VERSION",
-          "sha256": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
+          "sha256": "297b50f08386d3521f8fdaf2f78eb8d9d0acdf452d2e61596905fba37208c792",
           "size": 6,
           "role": "required"
         },
@@ -1202,7 +1204,8 @@
           "size": 2939,
           "role": "required"
         }
-      ]
+      ],
+      "installCommand": "git clone --depth 1 --branch v0.1.2 https://github.com/Eris-Margeta/omnicle-template.git omnicle-template"
     }
   ]
 }

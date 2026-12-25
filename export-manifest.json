@@ -5,7 +5,7 @@
       "path": "templates/mdaai-1/.gitattributes",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".gitattributes",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "06e95330e5fabe5da68cce58ac597c955789dfede84e287f120b9d0fd8c0c031",
       "sha256": "06e95330e5fabe5da68cce58ac597c955789dfede84e287f120b9d0fd8c0c031",
       "size": 277,
@@ -23,7 +23,7 @@
       "path": "templates/mdaai-1/.github/dependabot.example",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".github/dependabot.example",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "03fcb1e13a1ea57e84b4ebc76db876d1bf0a1cd7807e38200b1904cd9b36269a",
       "sha256": "03fcb1e13a1ea57e84b4ebc76db876d1bf0a1cd7807e38200b1904cd9b36269a",
       "size": 2119,
@@ -40,23 +40,13 @@
           "sourceSha256": "03fcb1e13a1ea57e84b4ebc76db876d1bf0a1cd7807e38200b1904cd9b36269a"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.github/dependabot.example",
-        "sourcePath": ".github/dependabot.example",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "03fcb1e13a1ea57e84b4ebc76db876d1bf0a1cd7807e38200b1904cd9b36269a",
-        "sha256": "03fcb1e13a1ea57e84b4ebc76db876d1bf0a1cd7807e38200b1904cd9b36269a",
-        "size": 2119,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/.github/workflows/.ci.example",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".github/workflows/.ci.example",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "a04802c934e5adcbe166318373b560085cc4a9d6c2cd7c66f0720c6bf31d62fd",
       "sha256": "a04802c934e5adcbe166318373b560085cc4a9d6c2cd7c66f0720c6bf31d62fd",
       "size": 2033,
@@ -73,23 +63,13 @@
           "sourceSha256": "a04802c934e5adcbe166318373b560085cc4a9d6c2cd7c66f0720c6bf31d62fd"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.github/workflows/.ci.example",
-        "sourcePath": ".github/workflows/.ci.example",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "a04802c934e5adcbe166318373b560085cc4a9d6c2cd7c66f0720c6bf31d62fd",
-        "sha256": "a04802c934e5adcbe166318373b560085cc4a9d6c2cd7c66f0720c6bf31d62fd",
-        "size": 2033,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/.github/workflows/.release.example",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".github/workflows/.release.example",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "9cb0480ef82c335f85f51e9a77b018cca0de412f169ab7acab548165697ada25",
       "sha256": "9cb0480ef82c335f85f51e9a77b018cca0de412f169ab7acab548165697ada25",
       "size": 2496,
@@ -106,23 +86,13 @@
           "sourceSha256": "9cb0480ef82c335f85f51e9a77b018cca0de412f169ab7acab548165697ada25"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.github/workflows/.release.example",
-        "sourcePath": ".github/workflows/.release.example",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "9cb0480ef82c335f85f51e9a77b018cca0de412f169ab7acab548165697ada25",
-        "sha256": "9cb0480ef82c335f85f51e9a77b018cca0de412f169ab7acab548165697ada25",
-        "size": 2496,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/.github/workflows/.sync-repo.example",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".github/workflows/.sync-repo.example",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "30a41eb23ef9c43a42644026fafe1d0abfc6f07b3d9fe1fbc3b2cf4cd2d5c2a9",
       "sha256": "30a41eb23ef9c43a42644026fafe1d0abfc6f07b3d9fe1fbc3b2cf4cd2d5c2a9",
       "size": 1808,
@@ -139,23 +109,13 @@
           "sourceSha256": "30a41eb23ef9c43a42644026fafe1d0abfc6f07b3d9fe1fbc3b2cf4cd2d5c2a9"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.github/workflows/.sync-repo.example",
-        "sourcePath": ".github/workflows/.sync-repo.example",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "30a41eb23ef9c43a42644026fafe1d0abfc6f07b3d9fe1fbc3b2cf4cd2d5c2a9",
-        "sha256": "30a41eb23ef9c43a42644026fafe1d0abfc6f07b3d9fe1fbc3b2cf4cd2d5c2a9",
-        "size": 1808,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/.gitignore",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".gitignore",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "5e2d041572146c3983c96fa8426dbe7a1367025f0df53f32bf5616b3520c794e",
       "sha256": "5e2d041572146c3983c96fa8426dbe7a1367025f0df53f32bf5616b3520c794e",
       "size": 3442,
@@ -172,23 +132,13 @@
           "sourceSha256": "5e2d041572146c3983c96fa8426dbe7a1367025f0df53f32bf5616b3520c794e"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.gitignore",
-        "sourcePath": ".gitignore",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "5e2d041572146c3983c96fa8426dbe7a1367025f0df53f32bf5616b3520c794e",
-        "sha256": "5e2d041572146c3983c96fa8426dbe7a1367025f0df53f32bf5616b3520c794e",
-        "size": 3442,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/.python-version",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".python-version",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
       "sha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
       "size": 8,
@@ -199,56 +149,32 @@
         "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
         "sourceSha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
         "transformation": "owner-authored packaging addition; not original upstream bytes"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.python-version",
-        "sourcePath": ".python-version",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
-        "transformation": "owner-authored packaging addition; not original upstream bytes",
-        "role": "required",
-        "sha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
-        "size": 8
       }
     },
     {
       "path": "templates/mdaai-1/.template/agent-rules.yaml",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".template/agent-rules.yaml",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
-      "sourceSha256": "3ad8016201968c13aa9d38a135fac596afb63befa499ce7af148977c6e33a997",
-      "sha256": "3ad8016201968c13aa9d38a135fac596afb63befa499ce7af148977c6e33a997",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
+      "sourceSha256": "aefa12b5afa68451b38d64e7e1b4dad16496fc2c65e7d3b14dd1e07dc6ab1955",
+      "sha256": "aefa12b5afa68451b38d64e7e1b4dad16496fc2c65e7d3b14dd1e07dc6ab1955",
       "size": 15057,
       "transformation": "none",
       "role": "required",
       "upstreamProvenance": {
         "sourcePath": ".template/agent-rules.yaml",
         "sourceRevision": null,
+        "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
         "sourceSha256": "3ad8016201968c13aa9d38a135fac596afb63befa499ce7af148977c6e33a997",
         "transformation": "Exact current canonical source bytes; source base is historical only",
-        "historicalSource": {
-          "sourcePath": ".template/agent-rules.yaml",
-          "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-          "sourceSha256": "a991fa542005132cb49ee0a6a4f2c4588881d0977b0c9f97197929843fcb59f5"
-        },
-        "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.template/agent-rules.yaml",
-        "sourcePath": ".template/agent-rules.yaml",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "a991fa542005132cb49ee0a6a4f2c4588881d0977b0c9f97197929843fcb59f5",
-        "sha256": "a991fa542005132cb49ee0a6a4f2c4588881d0977b0c9f97197929843fcb59f5",
-        "size": 13945,
-        "transformation": "none",
-        "role": "required"
+        "publicReleaseAdaptation": "Owner-authorized release metadata; origin hashes remain qualified provenance, not current public source pins."
       }
     },
     {
       "path": "templates/mdaai-1/.template/scripts/sync-downstream.sh",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".template/scripts/sync-downstream.sh",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "bbe781b5541be9ed6effa70087b580c9c21deeede511271bf7d8659382a6fb58",
       "sha256": "bbe781b5541be9ed6effa70087b580c9c21deeede511271bf7d8659382a6fb58",
       "size": 6279,
@@ -265,23 +191,13 @@
           "sourceSha256": "77c36f4145c3a72bc0c3083d562de931c0613109c183e8db0ccc74b9f811272f"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.template/scripts/sync-downstream.sh",
-        "sourcePath": ".template/scripts/sync-downstream.sh",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "77c36f4145c3a72bc0c3083d562de931c0613109c183e8db0ccc74b9f811272f",
-        "sha256": "bbe781b5541be9ed6effa70087b580c9c21deeede511271bf7d8659382a6fb58",
-        "size": 6279,
-        "transformation": "owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; historical source fields retained",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/.template/scripts/sync-upstream.sh",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".template/scripts/sync-upstream.sh",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "21bcbe960a08680b79de866dea6db734c70125bde3eb49ede7b90beca30d0691",
       "sha256": "21bcbe960a08680b79de866dea6db734c70125bde3eb49ede7b90beca30d0691",
       "size": 2483,
@@ -298,23 +214,13 @@
           "sourceSha256": "21bcbe960a08680b79de866dea6db734c70125bde3eb49ede7b90beca30d0691"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.template/scripts/sync-upstream.sh",
-        "sourcePath": ".template/scripts/sync-upstream.sh",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "21bcbe960a08680b79de866dea6db734c70125bde3eb49ede7b90beca30d0691",
-        "sha256": "21bcbe960a08680b79de866dea6db734c70125bde3eb49ede7b90beca30d0691",
-        "size": 2483,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/.template/scripts/validate.sh",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".template/scripts/validate.sh",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "13eb76fc4a46a1fe64e7aa1f9287737b091769e11ca2254b005f760fa594a0a5",
       "sha256": "13eb76fc4a46a1fe64e7aa1f9287737b091769e11ca2254b005f760fa594a0a5",
       "size": 8065,
@@ -331,23 +237,13 @@
           "sourceSha256": "26c691a363f5b64fdb877789b12e78b7788dad22a678d093aef1d4beddddf45a"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.template/scripts/validate.sh",
-        "sourcePath": ".template/scripts/validate.sh",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "26c691a363f5b64fdb877789b12e78b7788dad22a678d093aef1d4beddddf45a",
-        "sha256": "7236ca6e71f519be3991376583f59b12ce812a096d441c90d245a18e793823ba",
-        "size": 8050,
-        "transformation": "owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; historical source fields retained",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/.template/sync-manifest.yaml",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": ".template/sync-manifest.yaml",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "46bec8bf2c836790bcf3ca635e5d7f64466fb1ab138c3bc6f02fbc732542b87d",
       "sha256": "46bec8bf2c836790bcf3ca635e5d7f64466fb1ab138c3bc6f02fbc732542b87d",
       "size": 5609,
@@ -364,23 +260,13 @@
           "sourceSha256": "afb06ee6f171b01ebdeb057c8368743d6e903b559002e6594828db7aa93f8db5"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/.template/sync-manifest.yaml",
-        "sourcePath": ".template/sync-manifest.yaml",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "afb06ee6f171b01ebdeb057c8368743d6e903b559002e6594828db7aa93f8db5",
-        "sha256": "eaf7aac67b32e5be28e01772ce84467474d89f2368ae573896c4430d3c895645",
-        "size": 5488,
-        "transformation": "owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; historical source fields retained",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "1f5ad145f5584874c2dcbb0a7fb272ee42de6874de61bdea2c3f2700c51f7fdd",
       "sha256": "1f5ad145f5584874c2dcbb0a7fb272ee42de6874de61bdea2c3f2700c51f7fdd",
       "size": 9235,
@@ -398,23 +284,13 @@
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
         "publicReleaseAdaptation": "Owner-authorized release metadata or substantive release-review correction; local upstream hashes remain qualified provenance, not current public source pins."
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/AGENTS.md",
-        "sourcePath": "AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "d9087e12d0f79ea8e87c2c147a1d0a5907579c1854e71ffc49f3533096801982",
-        "sha256": "26d90696832acef61d428f68931f483d5efe1f4ac8095c8329aa4afea388251a",
-        "size": 8068,
-        "transformation": "owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; historical source fields retained",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/CODE_OF_CONDUCT.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "CODE_OF_CONDUCT.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "99355d573d66ad348eaecb5fb2714fb303984349e544beae61ca9b1dec77500a",
       "sha256": "99355d573d66ad348eaecb5fb2714fb303984349e544beae61ca9b1dec77500a",
       "size": 1994,
@@ -431,23 +307,13 @@
           "sourceSha256": "99355d573d66ad348eaecb5fb2714fb303984349e544beae61ca9b1dec77500a"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/CODE_OF_CONDUCT.md",
-        "sourcePath": "CODE_OF_CONDUCT.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "99355d573d66ad348eaecb5fb2714fb303984349e544beae61ca9b1dec77500a",
-        "sha256": "99355d573d66ad348eaecb5fb2714fb303984349e544beae61ca9b1dec77500a",
-        "size": 1994,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/CONTRIBUTING.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "CONTRIBUTING.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "363bab5ce3c59c7d19d5f39b7a972dff4fe9745a0ed49f2a7874cc69684ff0f1",
       "sha256": "363bab5ce3c59c7d19d5f39b7a972dff4fe9745a0ed49f2a7874cc69684ff0f1",
       "size": 283,
@@ -464,23 +330,13 @@
           "sourceSha256": "522e364d883e132ab096088ac02c5ed7a6b3db226eb95426998830e19c2309ba"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/CONTRIBUTING.md",
-        "sourcePath": "CONTRIBUTING.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "522e364d883e132ab096088ac02c5ed7a6b3db226eb95426998830e19c2309ba",
-        "sha256": "363bab5ce3c59c7d19d5f39b7a972dff4fe9745a0ed49f2a7874cc69684ff0f1",
-        "size": 283,
-        "transformation": "none; owner-authorized Apache-2.0 packaging/Python pin/documentation revision; original source hash retained",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/Justfile",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "Justfile",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "9cbe7fc7aaa282e3bcd8736ae1b26ff9e87848407ed1b8384737f903bc1e30ff",
       "sha256": "9cbe7fc7aaa282e3bcd8736ae1b26ff9e87848407ed1b8384737f903bc1e30ff",
       "size": 4301,
@@ -497,23 +353,13 @@
           "sourceSha256": "9cbe7fc7aaa282e3bcd8736ae1b26ff9e87848407ed1b8384737f903bc1e30ff"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/Justfile",
-        "sourcePath": "Justfile",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "9cbe7fc7aaa282e3bcd8736ae1b26ff9e87848407ed1b8384737f903bc1e30ff",
-        "sha256": "9cbe7fc7aaa282e3bcd8736ae1b26ff9e87848407ed1b8384737f903bc1e30ff",
-        "size": 4301,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/LICENSE",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "LICENSE",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "size": 11358,
@@ -530,23 +376,13 @@
           "sourceSha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/LICENSE",
-        "sourcePath": "LICENSE",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
-        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "size": 11358,
-        "transformation": "none; owner-authorized Apache-2.0 packaging/Python pin/documentation revision; original source hash retained",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/NOTICE",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "NOTICE",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "0c3954403e3ff7528f105f583a089acad0fd9c1284dd4ab702877a50cb7eaafa",
       "sha256": "0c3954403e3ff7528f105f583a089acad0fd9c1284dd4ab702877a50cb7eaafa",
       "size": 1511,
@@ -563,23 +399,13 @@
           "sourceSha256": "f14ad062071a1f15472d715a3e2dcaf8942a518ce08faa8af6a9b23744cc519f"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/NOTICE",
-        "sourcePath": "NOTICE",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "f14ad062071a1f15472d715a3e2dcaf8942a518ce08faa8af6a9b23744cc519f",
-        "transformation": "owner-authored packaging addition; not original upstream bytes",
-        "role": "required",
-        "sha256": "f14ad062071a1f15472d715a3e2dcaf8942a518ce08faa8af6a9b23744cc519f",
-        "size": 323
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "65671624f3809be021d3c8bc238110a166542eeb5caa00aad7b83b11b1d2dd32",
       "sha256": "65671624f3809be021d3c8bc238110a166542eeb5caa00aad7b83b11b1d2dd32",
       "size": 5066,
@@ -596,23 +422,13 @@
           "sourceSha256": "ab8964b710c4adc549d6d5a3867522910c66878684f8a6585d894e038097478b"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "ab8964b710c4adc549d6d5a3867522910c66878684f8a6585d894e038097478b",
-        "sha256": "ab8964b710c4adc549d6d5a3867522910c66878684f8a6585d894e038097478b",
-        "size": 3950,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/AI/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/AI/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "3e7511add669e3a8a216b6be57f45d68c5cb983594ca9457aed86f50b7677c64",
       "sha256": "3e7511add669e3a8a216b6be57f45d68c5cb983594ca9457aed86f50b7677c64",
       "size": 3663,
@@ -629,23 +445,13 @@
           "sourceSha256": "0281eb67bfce2f223f205e1c0cbd02a9a0d20a358bdf15f8bcfa0b2899cd1398"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/AI/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/AI/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "0281eb67bfce2f223f205e1c0cbd02a9a0d20a358bdf15f8bcfa0b2899cd1398",
-        "sha256": "0281eb67bfce2f223f205e1c0cbd02a9a0d20a358bdf15f8bcfa0b2899cd1398",
-        "size": 2439,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/AI/functions/registry.json",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/AI/functions/registry.json",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "b2422934d0dcb79ad1e48c9b2282ba36124357420c9bbdf3f917a7a23f9aa239",
       "sha256": "b2422934d0dcb79ad1e48c9b2282ba36124357420c9bbdf3f917a7a23f9aa239",
       "size": 18176,
@@ -663,23 +469,13 @@
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
         "publicReleaseAdaptation": "Owner-authorized release metadata or substantive release-review correction; local upstream hashes remain qualified provenance, not current public source pins."
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/AI/functions/registry.json",
-        "sourcePath": "PROJECT-INTERNAL/AI/functions/registry.json",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "26f0830c540d90622037bb32e4a00ff80baa76e74064e065cd22c766c687c09b",
-        "sha256": "26f0830c540d90622037bb32e4a00ff80baa76e74064e065cd22c766c687c09b",
-        "size": 6005,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/AI/functions/reporting.json",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/AI/functions/reporting.json",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "c097bb34c2d88d37f4ab00896b3d82b13b9d114b3f1abdf263e5aafaa9ed670d",
       "sha256": "c097bb34c2d88d37f4ab00896b3d82b13b9d114b3f1abdf263e5aafaa9ed670d",
       "size": 8871,
@@ -696,23 +492,13 @@
           "sourceSha256": "891e8b337dcf8d922e0ed6dafa5d9e6f6b204ef2e78386932cb4b57967e321ff"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/AI/functions/reporting.json",
-        "sourcePath": "PROJECT-INTERNAL/AI/functions/reporting.json",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "891e8b337dcf8d922e0ed6dafa5d9e6f6b204ef2e78386932cb4b57967e321ff",
-        "sha256": "891e8b337dcf8d922e0ed6dafa5d9e6f6b204ef2e78386932cb4b57967e321ff",
-        "size": 7289,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/AI/functions/work-orders.json",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/AI/functions/work-orders.json",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "4fd6bf3d25fcc527cc4d9a3e74b25dc3ee9ccbbf34999633d6f12adc17b931a4",
       "sha256": "4fd6bf3d25fcc527cc4d9a3e74b25dc3ee9ccbbf34999633d6f12adc17b931a4",
       "size": 21392,
@@ -729,23 +515,13 @@
           "sourceSha256": "4584cc00e85c759be5e9f51fda8df8dbd573f4978ecf3cf61e7788eb8661ad26"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/AI/functions/work-orders.json",
-        "sourcePath": "PROJECT-INTERNAL/AI/functions/work-orders.json",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "4584cc00e85c759be5e9f51fda8df8dbd573f4978ecf3cf61e7788eb8661ad26",
-        "sha256": "4584cc00e85c759be5e9f51fda8df8dbd573f4978ecf3cf61e7788eb8661ad26",
-        "size": 11445,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/ANALYSIS/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/ANALYSIS/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "9cc1543cc50cca13ddadca7485de7a2c7a65c63d3639314fcc16a9fdc919b993",
       "sha256": "9cc1543cc50cca13ddadca7485de7a2c7a65c63d3639314fcc16a9fdc919b993",
       "size": 2641,
@@ -762,23 +538,13 @@
           "sourceSha256": "9cc1543cc50cca13ddadca7485de7a2c7a65c63d3639314fcc16a9fdc919b993"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/ANALYSIS/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/ANALYSIS/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "9cc1543cc50cca13ddadca7485de7a2c7a65c63d3639314fcc16a9fdc919b993",
-        "sha256": "9cc1543cc50cca13ddadca7485de7a2c7a65c63d3639314fcc16a9fdc919b993",
-        "size": 2641,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/ANALYSIS/analysis-report-template.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/ANALYSIS/analysis-report-template.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "9f902e4ba0bdae06df4d61a286f88c1fe829379561b662f596e5d6dfc4d16f4b",
       "sha256": "9f902e4ba0bdae06df4d61a286f88c1fe829379561b662f596e5d6dfc4d16f4b",
       "size": 1863,
@@ -795,23 +561,13 @@
           "sourceSha256": "9f902e4ba0bdae06df4d61a286f88c1fe829379561b662f596e5d6dfc4d16f4b"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/ANALYSIS/analysis-report-template.md",
-        "sourcePath": "PROJECT-INTERNAL/ANALYSIS/analysis-report-template.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "9f902e4ba0bdae06df4d61a286f88c1fe829379561b662f596e5d6dfc4d16f4b",
-        "sha256": "9f902e4ba0bdae06df4d61a286f88c1fe829379561b662f596e5d6dfc4d16f4b",
-        "size": 1863,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/ARCHITECTURE/ADR-000-record-architecture-decisions.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/ARCHITECTURE/ADR-000-record-architecture-decisions.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "df06ede84cdccf25750f70b815f8a66011627970f6bfef94f13b7df201411e80",
       "sha256": "df06ede84cdccf25750f70b815f8a66011627970f6bfef94f13b7df201411e80",
       "size": 3185,
@@ -828,23 +584,13 @@
           "sourceSha256": "df06ede84cdccf25750f70b815f8a66011627970f6bfef94f13b7df201411e80"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/ARCHITECTURE/ADR-000-record-architecture-decisions.md",
-        "sourcePath": "PROJECT-INTERNAL/ARCHITECTURE/ADR-000-record-architecture-decisions.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "df06ede84cdccf25750f70b815f8a66011627970f6bfef94f13b7df201411e80",
-        "sha256": "df06ede84cdccf25750f70b815f8a66011627970f6bfef94f13b7df201411e80",
-        "size": 3185,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/ARCHITECTURE/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/ARCHITECTURE/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "c2cfa9f3a2fc2cfeda3a3f1c404e3e58277816d9b5fc9701aff295dbc7175beb",
       "sha256": "c2cfa9f3a2fc2cfeda3a3f1c404e3e58277816d9b5fc9701aff295dbc7175beb",
       "size": 2335,
@@ -861,23 +607,13 @@
           "sourceSha256": "c2cfa9f3a2fc2cfeda3a3f1c404e3e58277816d9b5fc9701aff295dbc7175beb"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/ARCHITECTURE/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/ARCHITECTURE/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "c2cfa9f3a2fc2cfeda3a3f1c404e3e58277816d9b5fc9701aff295dbc7175beb",
-        "sha256": "c2cfa9f3a2fc2cfeda3a3f1c404e3e58277816d9b5fc9701aff295dbc7175beb",
-        "size": 2335,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/ARCHITECTURE/adr-template.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/ARCHITECTURE/adr-template.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "5d6080a2629f946d9a933e6ec4c28c13c0eb64dfeb577eb83e792b89f70e6308",
       "sha256": "5d6080a2629f946d9a933e6ec4c28c13c0eb64dfeb577eb83e792b89f70e6308",
       "size": 3339,
@@ -894,23 +630,13 @@
           "sourceSha256": "5d6080a2629f946d9a933e6ec4c28c13c0eb64dfeb577eb83e792b89f70e6308"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/ARCHITECTURE/adr-template.md",
-        "sourcePath": "PROJECT-INTERNAL/ARCHITECTURE/adr-template.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "5d6080a2629f946d9a933e6ec4c28c13c0eb64dfeb577eb83e792b89f70e6308",
-        "sha256": "5d6080a2629f946d9a933e6ec4c28c13c0eb64dfeb577eb83e792b89f70e6308",
-        "size": 3339,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/CHECKPOINTS/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/CHECKPOINTS/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "bda6b6e9eecd5e17dd14f3d1cc8b503a1b058b26b7a5cab59d3d3873bfced142",
       "sha256": "bda6b6e9eecd5e17dd14f3d1cc8b503a1b058b26b7a5cab59d3d3873bfced142",
       "size": 2554,
@@ -927,23 +653,13 @@
           "sourceSha256": "bda6b6e9eecd5e17dd14f3d1cc8b503a1b058b26b7a5cab59d3d3873bfced142"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/CHECKPOINTS/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/CHECKPOINTS/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "bda6b6e9eecd5e17dd14f3d1cc8b503a1b058b26b7a5cab59d3d3873bfced142",
-        "sha256": "bda6b6e9eecd5e17dd14f3d1cc8b503a1b058b26b7a5cab59d3d3873bfced142",
-        "size": 2554,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/CHECKPOINTS/checkpoint-template.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/CHECKPOINTS/checkpoint-template.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "66fcf79b6db3fed16d7f4b5d382a290aa48f7a76c8f637a9cacb5936441d3226",
       "sha256": "66fcf79b6db3fed16d7f4b5d382a290aa48f7a76c8f637a9cacb5936441d3226",
       "size": 4742,
@@ -960,23 +676,13 @@
           "sourceSha256": "7923156d37cfee258e528eddd0d62c2eb24bb12126c359801fcaa2c5c67687dc"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/CHECKPOINTS/checkpoint-template.md",
-        "sourcePath": "PROJECT-INTERNAL/CHECKPOINTS/checkpoint-template.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "7923156d37cfee258e528eddd0d62c2eb24bb12126c359801fcaa2c5c67687dc",
-        "sha256": "7923156d37cfee258e528eddd0d62c2eb24bb12126c359801fcaa2c5c67687dc",
-        "size": 4743,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/CLASSIFICATION-REGULATIONS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/CLASSIFICATION-REGULATIONS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "64914e1ef46859747ab39616fee8ae1e2d472f2c14bdd726860c62f91b3d3b02",
       "sha256": "64914e1ef46859747ab39616fee8ae1e2d472f2c14bdd726860c62f91b3d3b02",
       "size": 4449,
@@ -993,23 +699,13 @@
           "sourceSha256": "64914e1ef46859747ab39616fee8ae1e2d472f2c14bdd726860c62f91b3d3b02"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/CLASSIFICATION-REGULATIONS.md",
-        "sourcePath": "PROJECT-INTERNAL/CLASSIFICATION-REGULATIONS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "64914e1ef46859747ab39616fee8ae1e2d472f2c14bdd726860c62f91b3d3b02",
-        "sha256": "64914e1ef46859747ab39616fee8ae1e2d472f2c14bdd726860c62f91b3d3b02",
-        "size": 4449,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "a6119b1597fc5194894631c8b51d95c9433bcc2c9ae5de18198d98418045d7ef",
       "sha256": "a6119b1597fc5194894631c8b51d95c9433bcc2c9ae5de18198d98418045d7ef",
       "size": 3149,
@@ -1026,23 +722,13 @@
           "sourceSha256": "c91e228fd0e3c7e1b7fa45a9d49f28678ea4e7a0636be28f783210576c78dad1"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "c91e228fd0e3c7e1b7fa45a9d49f28678ea4e7a0636be28f783210576c78dad1",
-        "sha256": "c91e228fd0e3c7e1b7fa45a9d49f28678ea4e7a0636be28f783210576c78dad1",
-        "size": 2037,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/AI-INSTRUCTIONS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/AI-INSTRUCTIONS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "5a8aaf6caf7f90e28023a0b4000ec9a8d05bc8e2945d7ab7910c7359f83a0e72",
       "sha256": "5a8aaf6caf7f90e28023a0b4000ec9a8d05bc8e2945d7ab7910c7359f83a0e72",
       "size": 20849,
@@ -1060,23 +746,13 @@
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
         "publicReleaseAdaptation": "Owner-authorized release metadata or substantive release-review correction; local upstream hashes remain qualified provenance, not current public source pins."
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/AI-INSTRUCTIONS.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/AI-INSTRUCTIONS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "f264ce505ec1e31c3f435b6f63164f6b2783dd3f97e254673e6086c97685aa86",
-        "sha256": "f264ce505ec1e31c3f435b6f63164f6b2783dd3f97e254673e6086c97685aa86",
-        "size": 20854,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/BETA-PHASE-PROTOCOL.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/BETA-PHASE-PROTOCOL.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "507b1b1ad30d51b66de60da5e7924f4067b71fc75a206a14ac28a3b07ab8e0ea",
       "sha256": "507b1b1ad30d51b66de60da5e7924f4067b71fc75a206a14ac28a3b07ab8e0ea",
       "size": 14577,
@@ -1093,23 +769,13 @@
           "sourceSha256": "507b1b1ad30d51b66de60da5e7924f4067b71fc75a206a14ac28a3b07ab8e0ea"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/BETA-PHASE-PROTOCOL.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/BETA-PHASE-PROTOCOL.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "507b1b1ad30d51b66de60da5e7924f4067b71fc75a206a14ac28a3b07ab8e0ea",
-        "sha256": "507b1b1ad30d51b66de60da5e7924f4067b71fc75a206a14ac28a3b07ab8e0ea",
-        "size": 14577,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/CHECKPOINT-PROTOCOL.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/CHECKPOINT-PROTOCOL.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "714a8710af5897dcdbfa25d469a96a7e901f3c9c03fb8fa1debf1937d402ee1a",
       "sha256": "714a8710af5897dcdbfa25d469a96a7e901f3c9c03fb8fa1debf1937d402ee1a",
       "size": 7163,
@@ -1126,23 +792,13 @@
           "sourceSha256": "714a8710af5897dcdbfa25d469a96a7e901f3c9c03fb8fa1debf1937d402ee1a"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/CHECKPOINT-PROTOCOL.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/CHECKPOINT-PROTOCOL.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "714a8710af5897dcdbfa25d469a96a7e901f3c9c03fb8fa1debf1937d402ee1a",
-        "sha256": "714a8710af5897dcdbfa25d469a96a7e901f3c9c03fb8fa1debf1937d402ee1a",
-        "size": 7163,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/DOCUMENTATION-PROTOCOL.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/DOCUMENTATION-PROTOCOL.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "8698ed0b9169dbe22bae5d4924ad93d99b6a76c97c2e4705a13d295798aa33f2",
       "sha256": "8698ed0b9169dbe22bae5d4924ad93d99b6a76c97c2e4705a13d295798aa33f2",
       "size": 11776,
@@ -1159,23 +815,13 @@
           "sourceSha256": "8698ed0b9169dbe22bae5d4924ad93d99b6a76c97c2e4705a13d295798aa33f2"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/DOCUMENTATION-PROTOCOL.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/DOCUMENTATION-PROTOCOL.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "8698ed0b9169dbe22bae5d4924ad93d99b6a76c97c2e4705a13d295798aa33f2",
-        "sha256": "8698ed0b9169dbe22bae5d4924ad93d99b6a76c97c2e4705a13d295798aa33f2",
-        "size": 11776,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/LIFECYCLE-PHASES-PROTOCOL.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/LIFECYCLE-PHASES-PROTOCOL.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "68f2ad9e6994aa63e7de580da499940ec0a726da6e69494ba8310c64d11e4cc3",
       "sha256": "68f2ad9e6994aa63e7de580da499940ec0a726da6e69494ba8310c64d11e4cc3",
       "size": 12547,
@@ -1192,23 +838,13 @@
           "sourceSha256": "68f2ad9e6994aa63e7de580da499940ec0a726da6e69494ba8310c64d11e4cc3"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/LIFECYCLE-PHASES-PROTOCOL.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/LIFECYCLE-PHASES-PROTOCOL.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "68f2ad9e6994aa63e7de580da499940ec0a726da6e69494ba8310c64d11e4cc3",
-        "sha256": "68f2ad9e6994aa63e7de580da499940ec0a726da6e69494ba8310c64d11e4cc3",
-        "size": 12547,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/MULTI-AGENT-PROTOCOL.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/MULTI-AGENT-PROTOCOL.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "04dbf6ffc2905482e0b7540e6a1b96fa74f1e1adc4fb8725602c766de3b0fa01",
       "sha256": "04dbf6ffc2905482e0b7540e6a1b96fa74f1e1adc4fb8725602c766de3b0fa01",
       "size": 10389,
@@ -1225,23 +861,13 @@
           "sourceSha256": "585cf513bf8efdfd213664844eedde380d9412ce7618cfe402aa638da4be1657"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/MULTI-AGENT-PROTOCOL.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/MULTI-AGENT-PROTOCOL.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "585cf513bf8efdfd213664844eedde380d9412ce7618cfe402aa638da4be1657",
-        "sha256": "585cf513bf8efdfd213664844eedde380d9412ce7618cfe402aa638da4be1657",
-        "size": 9854,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/WORK-ORDER-PROTOCOL.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/WORK-ORDER-PROTOCOL.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "9bc902addc3bd35f5087aa9a0b5ed3c2b933d85024040e5c0604cdb9e5cb146d",
       "sha256": "9bc902addc3bd35f5087aa9a0b5ed3c2b933d85024040e5c0604cdb9e5cb146d",
       "size": 7478,
@@ -1258,23 +884,13 @@
           "sourceSha256": "125708f7c9851f030fc3ac8064e7ecca06b7bf025e8094f882826d1e0d00123b"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GOVERNANCE/WORK-ORDER-PROTOCOL.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/WORK-ORDER-PROTOCOL.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "125708f7c9851f030fc3ac8064e7ecca06b7bf025e8094f882826d1e0d00123b",
-        "sha256": "125708f7c9851f030fc3ac8064e7ecca06b7bf025e8094f882826d1e0d00123b",
-        "size": 8908,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "199285a4748ee8f294f6f2f1c236e99200911529f7244b3dbb5b658cf5468f4f",
       "sha256": "199285a4748ee8f294f6f2f1c236e99200911529f7244b3dbb5b658cf5468f4f",
       "size": 2706,
@@ -1291,23 +907,13 @@
           "sourceSha256": "199285a4748ee8f294f6f2f1c236e99200911529f7244b3dbb5b658cf5468f4f"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "199285a4748ee8f294f6f2f1c236e99200911529f7244b3dbb5b658cf5468f4f",
-        "sha256": "199285a4748ee8f294f6f2f1c236e99200911529f7244b3dbb5b658cf5468f4f",
-        "size": 2706,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/CI-CD-PIPELINE-DOCTRINE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/CI-CD-PIPELINE-DOCTRINE.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "1ee817d72c1f3926f8b8e1de02b394ad8b29cbe322e25b2762601ebd767f5b31",
       "sha256": "1ee817d72c1f3926f8b8e1de02b394ad8b29cbe322e25b2762601ebd767f5b31",
       "size": 8715,
@@ -1324,23 +930,13 @@
           "sourceSha256": "1ee817d72c1f3926f8b8e1de02b394ad8b29cbe322e25b2762601ebd767f5b31"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/CI-CD-PIPELINE-DOCTRINE.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/CI-CD-PIPELINE-DOCTRINE.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "1ee817d72c1f3926f8b8e1de02b394ad8b29cbe322e25b2762601ebd767f5b31",
-        "sha256": "1ee817d72c1f3926f8b8e1de02b394ad8b29cbe322e25b2762601ebd767f5b31",
-        "size": 8715,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/CODE-PHILOSOPHY.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/CODE-PHILOSOPHY.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "773c072fbd457b7c33b9a4ddf4ffe18daecc00b97c87459c5bcfc6f10aff12d8",
       "sha256": "773c072fbd457b7c33b9a4ddf4ffe18daecc00b97c87459c5bcfc6f10aff12d8",
       "size": 7149,
@@ -1357,23 +953,13 @@
           "sourceSha256": "773c072fbd457b7c33b9a4ddf4ffe18daecc00b97c87459c5bcfc6f10aff12d8"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/CODE-PHILOSOPHY.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/CODE-PHILOSOPHY.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "773c072fbd457b7c33b9a4ddf4ffe18daecc00b97c87459c5bcfc6f10aff12d8",
-        "sha256": "773c072fbd457b7c33b9a4ddf4ffe18daecc00b97c87459c5bcfc6f10aff12d8",
-        "size": 7149,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/GO-ENTERPRISE-CODE-DOCTRINE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/GO-ENTERPRISE-CODE-DOCTRINE.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "9b35ed1ab4e9849b1fba24dfeb64252708445238f5b8d20911b41e8baeb56765",
       "sha256": "9b35ed1ab4e9849b1fba24dfeb64252708445238f5b8d20911b41e8baeb56765",
       "size": 7693,
@@ -1390,23 +976,13 @@
           "sourceSha256": "9b35ed1ab4e9849b1fba24dfeb64252708445238f5b8d20911b41e8baeb56765"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/GO-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/GO-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "9b35ed1ab4e9849b1fba24dfeb64252708445238f5b8d20911b41e8baeb56765",
-        "sha256": "9b35ed1ab4e9849b1fba24dfeb64252708445238f5b8d20911b41e8baeb56765",
-        "size": 7693,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/HTML-CSS-ENTERPRISE-CODE-DOCTRINE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/HTML-CSS-ENTERPRISE-CODE-DOCTRINE.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "0ffcf5c0172e8e0f4406dea8e2f25f7245e69b0028d4486039b0e842d812bcb7",
       "sha256": "0ffcf5c0172e8e0f4406dea8e2f25f7245e69b0028d4486039b0e842d812bcb7",
       "size": 8493,
@@ -1423,23 +999,13 @@
           "sourceSha256": "0ffcf5c0172e8e0f4406dea8e2f25f7245e69b0028d4486039b0e842d812bcb7"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/HTML-CSS-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/HTML-CSS-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "0ffcf5c0172e8e0f4406dea8e2f25f7245e69b0028d4486039b0e842d812bcb7",
-        "sha256": "0ffcf5c0172e8e0f4406dea8e2f25f7245e69b0028d4486039b0e842d812bcb7",
-        "size": 8493,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/HTML-CSS-STYLE-GUIDE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/HTML-CSS-STYLE-GUIDE.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "size": 0,
@@ -1456,23 +1022,13 @@
           "sourceSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/HTML-CSS-STYLE-GUIDE.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/HTML-CSS-STYLE-GUIDE.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "size": 0,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/NODE-ENTERPRISE-CODE-DOCTRINE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/NODE-ENTERPRISE-CODE-DOCTRINE.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "f7843dd3aea059a321036f3febaf899e86bff257a66dd7fc7613660938d505d6",
       "sha256": "f7843dd3aea059a321036f3febaf899e86bff257a66dd7fc7613660938d505d6",
       "size": 8307,
@@ -1489,23 +1045,13 @@
           "sourceSha256": "f7843dd3aea059a321036f3febaf899e86bff257a66dd7fc7613660938d505d6"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/NODE-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/NODE-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "f7843dd3aea059a321036f3febaf899e86bff257a66dd7fc7613660938d505d6",
-        "sha256": "f7843dd3aea059a321036f3febaf899e86bff257a66dd7fc7613660938d505d6",
-        "size": 8307,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/PYTHON-ENTERPRISE-CODE-DOCTRINE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/PYTHON-ENTERPRISE-CODE-DOCTRINE.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "b1a861cfada5dcdace5b5894f5d2f93ec6d1823a60edb558c1b794814577d75b",
       "sha256": "b1a861cfada5dcdace5b5894f5d2f93ec6d1823a60edb558c1b794814577d75b",
       "size": 7959,
@@ -1522,23 +1068,13 @@
           "sourceSha256": "b1a861cfada5dcdace5b5894f5d2f93ec6d1823a60edb558c1b794814577d75b"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/PYTHON-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/PYTHON-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "b1a861cfada5dcdace5b5894f5d2f93ec6d1823a60edb558c1b794814577d75b",
-        "sha256": "b1a861cfada5dcdace5b5894f5d2f93ec6d1823a60edb558c1b794814577d75b",
-        "size": 7959,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/RUST-ENTERPRISE-CODE-DOCTRINE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/RUST-ENTERPRISE-CODE-DOCTRINE.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "e9f117212b425307363b19c48f27f66129e066e4e4da97439101309eb61c607e",
       "sha256": "e9f117212b425307363b19c48f27f66129e066e4e4da97439101309eb61c607e",
       "size": 8553,
@@ -1555,23 +1091,13 @@
           "sourceSha256": "e31f04b163c4c4a551e0b71460aef53d5d86501bd4a4af64cd71b80cd6a879e7"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/RUST-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/RUST-ENTERPRISE-CODE-DOCTRINE.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "e31f04b163c4c4a551e0b71460aef53d5d86501bd4a4af64cd71b80cd6a879e7",
-        "sha256": "e31f04b163c4c4a551e0b71460aef53d5d86501bd4a4af64cd71b80cd6a879e7",
-        "size": 8556,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/TESTING-PHILOSOPHY.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/GUIDES/TESTING-PHILOSOPHY.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "742238053f804af3b93fdd76c6a68017f19a4f5682fb34441f29cc5731db6c8b",
       "sha256": "742238053f804af3b93fdd76c6a68017f19a4f5682fb34441f29cc5731db6c8b",
       "size": 8442,
@@ -1588,23 +1114,13 @@
           "sourceSha256": "742238053f804af3b93fdd76c6a68017f19a4f5682fb34441f29cc5731db6c8b"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/GUIDES/TESTING-PHILOSOPHY.md",
-        "sourcePath": "PROJECT-INTERNAL/GUIDES/TESTING-PHILOSOPHY.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "742238053f804af3b93fdd76c6a68017f19a4f5682fb34441f29cc5731db6c8b",
-        "sha256": "742238053f804af3b93fdd76c6a68017f19a4f5682fb34441f29cc5731db6c8b",
-        "size": 8442,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "eeadb08e9366c8248d8ad8aefdbf6c7ddd1af30d63af855e3a92c8fe34a1ea4b",
       "sha256": "eeadb08e9366c8248d8ad8aefdbf6c7ddd1af30d63af855e3a92c8fe34a1ea4b",
       "size": 2776,
@@ -1621,23 +1137,13 @@
           "sourceSha256": "31e783759b329d937759750d8ffeee26c25881aabf1376c427a1fa109e127284"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "31e783759b329d937759750d8ffeee26c25881aabf1376c427a1fa109e127284",
-        "sha256": "31e783759b329d937759750d8ffeee26c25881aabf1376c427a1fa109e127284",
-        "size": 2763,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/DEVELOPER-GUIDE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/DEVELOPER-GUIDE.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "70e100c8b5240886810bde6eab8c9b2fe92fd97b0d250bf7d54ef9dac3dd9a46",
       "sha256": "70e100c8b5240886810bde6eab8c9b2fe92fd97b0d250bf7d54ef9dac3dd9a46",
       "size": 7020,
@@ -1654,23 +1160,13 @@
           "sourceSha256": "70e100c8b5240886810bde6eab8c9b2fe92fd97b0d250bf7d54ef9dac3dd9a46"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/DEVELOPER-GUIDE.md",
-        "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/DEVELOPER-GUIDE.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "70e100c8b5240886810bde6eab8c9b2fe92fd97b0d250bf7d54ef9dac3dd9a46",
-        "sha256": "70e100c8b5240886810bde6eab8c9b2fe92fd97b0d250bf7d54ef9dac3dd9a46",
-        "size": 7020,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/DEVELOPMENT-PRACTICES.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/DEVELOPMENT-PRACTICES.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "570f66e3ec45517125c573892fc127a60205fa783441209344dcca145a7b3846",
       "sha256": "570f66e3ec45517125c573892fc127a60205fa783441209344dcca145a7b3846",
       "size": 2342,
@@ -1687,23 +1183,13 @@
           "sourceSha256": "570f66e3ec45517125c573892fc127a60205fa783441209344dcca145a7b3846"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/DEVELOPMENT-PRACTICES.md",
-        "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/DEVELOPMENT-PRACTICES.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "570f66e3ec45517125c573892fc127a60205fa783441209344dcca145a7b3846",
-        "sha256": "570f66e3ec45517125c573892fc127a60205fa783441209344dcca145a7b3846",
-        "size": 2342,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/ERROR-CATALOG.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/ERROR-CATALOG.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "a6c114bbb1db3ca83ba0e937782a047e19c549d08a329b1a1f4e58e5d074128c",
       "sha256": "a6c114bbb1db3ca83ba0e937782a047e19c549d08a329b1a1f4e58e5d074128c",
       "size": 2134,
@@ -1720,23 +1206,13 @@
           "sourceSha256": "a6c114bbb1db3ca83ba0e937782a047e19c549d08a329b1a1f4e58e5d074128c"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/ERROR-CATALOG.md",
-        "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/ERROR-CATALOG.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "a6c114bbb1db3ca83ba0e937782a047e19c549d08a329b1a1f4e58e5d074128c",
-        "sha256": "a6c114bbb1db3ca83ba0e937782a047e19c549d08a329b1a1f4e58e5d074128c",
-        "size": 2134,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/GOTCHAS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/GOTCHAS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "e18f91b030c63bb43a2bebf867ec84252e26451f6c0aa21b2cb47fd30ed55a86",
       "sha256": "e18f91b030c63bb43a2bebf867ec84252e26451f6c0aa21b2cb47fd30ed55a86",
       "size": 2088,
@@ -1753,23 +1229,13 @@
           "sourceSha256": "e18f91b030c63bb43a2bebf867ec84252e26451f6c0aa21b2cb47fd30ed55a86"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/GOTCHAS.md",
-        "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/GOTCHAS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "e18f91b030c63bb43a2bebf867ec84252e26451f6c0aa21b2cb47fd30ed55a86",
-        "sha256": "e18f91b030c63bb43a2bebf867ec84252e26451f6c0aa21b2cb47fd30ed55a86",
-        "size": 2088,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/TOOL-NOTES.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/TOOL-NOTES.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "059cc7754cff37ef285945dbf7cb2f19315097fb843fb386d2f2ce05b4f1a4ed",
       "sha256": "059cc7754cff37ef285945dbf7cb2f19315097fb843fb386d2f2ce05b4f1a4ed",
       "size": 1891,
@@ -1786,23 +1252,13 @@
           "sourceSha256": "059cc7754cff37ef285945dbf7cb2f19315097fb843fb386d2f2ce05b4f1a4ed"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/KNOWLEDGE/TOOL-NOTES.md",
-        "sourcePath": "PROJECT-INTERNAL/KNOWLEDGE/TOOL-NOTES.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "059cc7754cff37ef285945dbf7cb2f19315097fb843fb386d2f2ce05b4f1a4ed",
-        "sha256": "059cc7754cff37ef285945dbf7cb2f19315097fb843fb386d2f2ce05b4f1a4ed",
-        "size": 1891,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "cb621bb0de13c87151b6245b1c4446ca4821d97e80f2bd943314e0bfa4de2f3b",
       "sha256": "cb621bb0de13c87151b6245b1c4446ca4821d97e80f2bd943314e0bfa4de2f3b",
       "size": 3932,
@@ -1819,23 +1275,13 @@
           "sourceSha256": "f693bade9e7b1713560e88b2ee72c5bcfe1fe46de0a3542be03b27c3685700a6"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "f693bade9e7b1713560e88b2ee72c5bcfe1fe46de0a3542be03b27c3685700a6",
-        "sha256": "f693bade9e7b1713560e88b2ee72c5bcfe1fe46de0a3542be03b27c3685700a6",
-        "size": 2858,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/ENVIRONMENT.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/ENVIRONMENT.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "a2f83b31d5485c64ac9861eebd4a77c0081ae376af0faa3d72801b15635ae1f5",
       "sha256": "a2f83b31d5485c64ac9861eebd4a77c0081ae376af0faa3d72801b15635ae1f5",
       "size": 3739,
@@ -1852,23 +1298,13 @@
           "sourceSha256": "a2f83b31d5485c64ac9861eebd4a77c0081ae376af0faa3d72801b15635ae1f5"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/ENVIRONMENT.md",
-        "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/ENVIRONMENT.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "a2f83b31d5485c64ac9861eebd4a77c0081ae376af0faa3d72801b15635ae1f5",
-        "sha256": "a2f83b31d5485c64ac9861eebd4a77c0081ae376af0faa3d72801b15635ae1f5",
-        "size": 3739,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/PROJECT-ELABORATION.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/PROJECT-ELABORATION.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "63cf60d668b7bb41ab484e46e4d91dcd3f24e68fb1cf637d6e70bea58183d368",
       "sha256": "63cf60d668b7bb41ab484e46e4d91dcd3f24e68fb1cf637d6e70bea58183d368",
       "size": 3982,
@@ -1885,23 +1321,13 @@
           "sourceSha256": "58b5476825e6013856bc33de6658c14473968443a5ab10374a603234b7f050e2"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/PROJECT-ELABORATION.md",
-        "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/PROJECT-ELABORATION.md",
-        "sourceRevision": "d118cd135bf96faa414ed1ce70d5fb60e1571e96",
-        "sourceSha256": "58b5476825e6013856bc33de6658c14473968443a5ab10374a603234b7f050e2",
-        "sha256": "58b5476825e6013856bc33de6658c14473968443a5ab10374a603234b7f050e2",
-        "size": 3429,
-        "transformation": "Restore authored blank initial scaffold; no source project history.",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/PROJECT-RULES.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/PROJECT-RULES.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "5c41193e32534e5479e4715ebc1430f7962e3cc5abec6fd2353d240bfd236dc4",
       "sha256": "5c41193e32534e5479e4715ebc1430f7962e3cc5abec6fd2353d240bfd236dc4",
       "size": 3218,
@@ -1918,23 +1344,13 @@
           "sourceSha256": "5c41193e32534e5479e4715ebc1430f7962e3cc5abec6fd2353d240bfd236dc4"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/PROJECT-RULES.md",
-        "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/PROJECT-RULES.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "5c41193e32534e5479e4715ebc1430f7962e3cc5abec6fd2353d240bfd236dc4",
-        "sha256": "5c41193e32534e5479e4715ebc1430f7962e3cc5abec6fd2353d240bfd236dc4",
-        "size": 3218,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/ROADMAP.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/ROADMAP.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "a0e1bc38a8bffe616ccaf1d23cd809be703e939fd91f516c54887ccb5d6e6bfe",
       "sha256": "a0e1bc38a8bffe616ccaf1d23cd809be703e939fd91f516c54887ccb5d6e6bfe",
       "size": 2329,
@@ -1951,23 +1367,13 @@
           "sourceSha256": "a0e1bc38a8bffe616ccaf1d23cd809be703e939fd91f516c54887ccb5d6e6bfe"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/ROADMAP.md",
-        "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/ROADMAP.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "a0e1bc38a8bffe616ccaf1d23cd809be703e939fd91f516c54887ccb5d6e6bfe",
-        "sha256": "a0e1bc38a8bffe616ccaf1d23cd809be703e939fd91f516c54887ccb5d6e6bfe",
-        "size": 2329,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/VISION.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/VISION.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "b218eb5267a7d19299ac30c236019b7bde993f8a298099e02829edbcde14c74a",
       "sha256": "b218eb5267a7d19299ac30c236019b7bde993f8a298099e02829edbcde14c74a",
       "size": 2042,
@@ -1984,23 +1390,13 @@
           "sourceSha256": "b218eb5267a7d19299ac30c236019b7bde993f8a298099e02829edbcde14c74a"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/MANAGEMENT/VISION.md",
-        "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/VISION.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "b218eb5267a7d19299ac30c236019b7bde993f8a298099e02829edbcde14c74a",
-        "sha256": "b218eb5267a7d19299ac30c236019b7bde993f8a298099e02829edbcde14c74a",
-        "size": 2042,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/NOTES.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/NOTES.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "f40f5599bcfd945c50144c65aaf7095c1ad06b10152ed80f1afd42def582c10f",
       "sha256": "f40f5599bcfd945c50144c65aaf7095c1ad06b10152ed80f1afd42def582c10f",
       "size": 559,
@@ -2017,23 +1413,13 @@
           "sourceSha256": "f40f5599bcfd945c50144c65aaf7095c1ad06b10152ed80f1afd42def582c10f"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/NOTES.md",
-        "sourcePath": "PROJECT-INTERNAL/NOTES.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "f40f5599bcfd945c50144c65aaf7095c1ad06b10152ed80f1afd42def582c10f",
-        "sha256": "f40f5599bcfd945c50144c65aaf7095c1ad06b10152ed80f1afd42def582c10f",
-        "size": 559,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/SCRATCH/.gitkeep",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/SCRATCH/.gitkeep",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "size": 0,
@@ -2050,23 +1436,13 @@
           "sourceSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/SCRATCH/.gitkeep",
-        "sourcePath": "PROJECT-INTERNAL/SCRATCH/.gitkeep",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "size": 0,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/SCRATCH/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/SCRATCH/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "244288cee69595ef9be7728a2c24b43f9df83268400e12260939b14e5dde3d20",
       "sha256": "244288cee69595ef9be7728a2c24b43f9df83268400e12260939b14e5dde3d20",
       "size": 1235,
@@ -2083,23 +1459,13 @@
           "sourceSha256": "244288cee69595ef9be7728a2c24b43f9df83268400e12260939b14e5dde3d20"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/SCRATCH/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/SCRATCH/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "244288cee69595ef9be7728a2c24b43f9df83268400e12260939b14e5dde3d20",
-        "sha256": "244288cee69595ef9be7728a2c24b43f9df83268400e12260939b14e5dde3d20",
-        "size": 1235,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/SCRATCH/TASK-TEMPLATE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/SCRATCH/TASK-TEMPLATE.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "64ca4edbcd69b5587e8ed3dabb3a9a648d68fabe38984f14e339e13e2c934080",
       "sha256": "64ca4edbcd69b5587e8ed3dabb3a9a648d68fabe38984f14e339e13e2c934080",
       "size": 739,
@@ -2116,23 +1482,13 @@
           "sourceSha256": "64ca4edbcd69b5587e8ed3dabb3a9a648d68fabe38984f14e339e13e2c934080"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/SCRATCH/TASK-TEMPLATE.md",
-        "sourcePath": "PROJECT-INTERNAL/SCRATCH/TASK-TEMPLATE.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "64ca4edbcd69b5587e8ed3dabb3a9a648d68fabe38984f14e339e13e2c934080",
-        "sha256": "64ca4edbcd69b5587e8ed3dabb3a9a648d68fabe38984f14e339e13e2c934080",
-        "size": 739,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/WORK-ORDERS/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "4e5ec7f382eb0fd3394fb9d5738cfb8775cec47874402c51230829a3e847fd50",
       "sha256": "4e5ec7f382eb0fd3394fb9d5738cfb8775cec47874402c51230829a3e847fd50",
       "size": 2350,
@@ -2149,23 +1505,13 @@
           "sourceSha256": "4efbdb2094bb580fca1789380918e0de7b9af6ae77a22bff44c2dc8f12db9ebc"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/WORK-ORDERS/AGENTS.md",
-        "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "4efbdb2094bb580fca1789380918e0de7b9af6ae77a22bff44c2dc8f12db9ebc",
-        "sha256": "4efbdb2094bb580fca1789380918e0de7b9af6ae77a22bff44c2dc8f12db9ebc",
-        "size": 2855,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/WORK-ORDERS/CORRECTIVE/corrective-work-order-template.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/CORRECTIVE/corrective-work-order-template.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "57093d1269a2ff63d6b6bef6b40ca9b7a09eb31e556f9c7bddb49cb74205a986",
       "sha256": "57093d1269a2ff63d6b6bef6b40ca9b7a09eb31e556f9c7bddb49cb74205a986",
       "size": 2730,
@@ -2182,56 +1528,32 @@
           "sourceSha256": "fa7c42ef251da7669cd0efdcc62bf29220ebd6d9cd6f48287be4e4dc25141f45"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/WORK-ORDERS/CORRECTIVE/corrective-work-order-template.md",
-        "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/CORRECTIVE/corrective-work-order-template.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "fa7c42ef251da7669cd0efdcc62bf29220ebd6d9cd6f48287be4e4dc25141f45",
-        "sha256": "fa7c42ef251da7669cd0efdcc62bf29220ebd6d9cd6f48287be4e4dc25141f45",
-        "size": 2663,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/WORK-ORDERS/registry.json",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/registry.json",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
-      "sourceSha256": "d1dbefa8f32f24e58a8660a62ccbd305f3e786ba3c3e3e69c71c3e9914ac3b52",
-      "sha256": "d1dbefa8f32f24e58a8660a62ccbd305f3e786ba3c3e3e69c71c3e9914ac3b52",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
+      "sourceSha256": "861902036e4d8580250ccc980d4b13b6de11922b91f205bf1b4e7f39cc93bd46",
+      "sha256": "861902036e4d8580250ccc980d4b13b6de11922b91f205bf1b4e7f39cc93bd46",
       "size": 641,
       "transformation": "none",
       "role": "required",
       "upstreamProvenance": {
         "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/registry.json",
         "sourceRevision": null,
+        "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
         "sourceSha256": "b9e74d4709926d59c23702c3c2cf353f2e2ddc9bd7153a3c03b01dbc4b3d316c",
         "transformation": "Blank unexecuted scaffold; private terminal history excluded; metadata vocabulary aligned and no executed effects claimed",
-        "historicalSource": {
-          "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/registry.json",
-          "sourceRevision": "d118cd135bf96faa414ed1ce70d5fb60e1571e96",
-          "sourceSha256": "804174387aac441e81dfdf306ce2dde9a11fe29d5cc1f9017ca7eebada6447ec"
-        },
-        "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/WORK-ORDERS/registry.json",
-        "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/registry.json",
-        "sourceRevision": "d118cd135bf96faa414ed1ce70d5fb60e1571e96",
-        "sourceSha256": "804174387aac441e81dfdf306ce2dde9a11fe29d5cc1f9017ca7eebada6447ec",
-        "sha256": "804174387aac441e81dfdf306ce2dde9a11fe29d5cc1f9017ca7eebada6447ec",
-        "size": 395,
-        "transformation": "Restore authored blank initial scaffold; no source project history.",
-        "role": "required"
+        "publicReleaseAdaptation": "Owner-authorized release metadata; origin hashes remain qualified provenance, not current public source pins."
       }
     },
     {
       "path": "templates/mdaai-1/PROJECT-INTERNAL/WORK-ORDERS/work-order-template.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/work-order-template.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "6d2b2a5ad11b17e761e6ae756db72aad0aa7af754733e73486f6a6dddca80ef9",
       "sha256": "6d2b2a5ad11b17e761e6ae756db72aad0aa7af754733e73486f6a6dddca80ef9",
       "size": 2429,
@@ -2248,57 +1570,32 @@
           "sourceSha256": "43112190393fe4bfb34592004d6cccbf1c18f79d278570fe8b2c769585bf9812"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/PROJECT-INTERNAL/WORK-ORDERS/work-order-template.md",
-        "sourcePath": "PROJECT-INTERNAL/WORK-ORDERS/work-order-template.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "43112190393fe4bfb34592004d6cccbf1c18f79d278570fe8b2c769585bf9812",
-        "sha256": "43112190393fe4bfb34592004d6cccbf1c18f79d278570fe8b2c769585bf9812",
-        "size": 10570,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/README.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "README.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
-      "sourceSha256": "5038e8e4a791393f6e873314d8f3880b15a6ec7c4fa94a326951e4cff204c773",
-      "sha256": "5038e8e4a791393f6e873314d8f3880b15a6ec7c4fa94a326951e4cff204c773",
-      "size": 2365,
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
+      "sourceSha256": "167291a89f04cf5a2d1762da1b6791cd744fc33178c5520d18301fa23224bff7",
+      "sha256": "167291a89f04cf5a2d1762da1b6791cd744fc33178c5520d18301fa23224bff7",
+      "size": 7026,
       "transformation": "none",
       "role": "required",
       "upstreamProvenance": {
         "sourcePath": "README.md",
         "sourceRevision": null,
-        "sourceSha256": "f239b46de7029f7946268a2fbc3581a07291e6c4cec8b86077e091dca9ed2591",
-        "transformation": "Public package wrapper with independent release identity, logo and reviewed index/site links; current canonical README source retained in README.source.md; Owner-authorized release metadata or substantive release-review correction; local upstream hashes remain qualified provenance, not current public source pins.",
-        "historicalSource": {
-          "sourcePath": "README.md",
-          "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-          "sourceSha256": "91159c3f5d7b68929fc97e33be0a60210a2b20ab8c80c66e7b3b6268cbaa478a"
-        },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
+        "sourceSha256": "f239b46de7029f7946268a2fbc3581a07291e6c4cec8b86077e091dca9ed2591",
+        "transformation": "Public package wrapper with independent release identity, logo and reviewed index/site links; current canonical README source retained in README.source.md; Owner-authorized release metadata or substantive release-review correction; local upstream hashes remain qualified provenance, not current public source pins.; owner-authorized HOW TO USE adoption documentation; historical source provenance retained",
         "publicReleaseAdaptation": "Owner-authorized release metadata or substantive release-review correction; local upstream hashes remain qualified provenance, not current public source pins."
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/README.md",
-        "sourcePath": "README.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "91159c3f5d7b68929fc97e33be0a60210a2b20ab8c80c66e7b3b6268cbaa478a",
-        "sha256": "b608797f7cd530ca6b138abd974fee10e88d4d9afbc972f26d272e87339bf1b7",
-        "size": 1705,
-        "transformation": "owner-authored canonical packaging README; corrected public website backlink; original source revision and hash retained; owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; theme-aware original MDAAI logo; historical source fields retained",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/README.source.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "README.source.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "f239b46de7029f7946268a2fbc3581a07291e6c4cec8b86077e091dca9ed2591",
       "sha256": "f239b46de7029f7946268a2fbc3581a07291e6c4cec8b86077e091dca9ed2591",
       "size": 9883,
@@ -2315,23 +1612,13 @@
           "sourceSha256": "91159c3f5d7b68929fc97e33be0a60210a2b20ab8c80c66e7b3b6268cbaa478a"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/README.source.md",
-        "sourcePath": "README.source.md",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "91159c3f5d7b68929fc97e33be0a60210a2b20ab8c80c66e7b3b6268cbaa478a",
-        "transformation": "owner-authored packaging addition; not original upstream bytes; owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; historical source fields retained",
-        "role": "required",
-        "sha256": "439eba8a31732b688df335cceabbb18f4e8b6f7331bfb3f47d2e35a1e3252f9d",
-        "size": 8427
       }
     },
     {
       "path": "templates/mdaai-1/SECURITY.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "SECURITY.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "379360f59ae5ff03349f7e7008bddb07e9befc769e6290599b8d1427a3e77148",
       "sha256": "379360f59ae5ff03349f7e7008bddb07e9befc769e6290599b8d1427a3e77148",
       "size": 2373,
@@ -2348,26 +1635,16 @@
           "sourceSha256": "379360f59ae5ff03349f7e7008bddb07e9befc769e6290599b8d1427a3e77148"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/SECURITY.md",
-        "sourcePath": "SECURITY.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "379360f59ae5ff03349f7e7008bddb07e9befc769e6290599b8d1427a3e77148",
-        "sha256": "379360f59ae5ff03349f7e7008bddb07e9befc769e6290599b8d1427a3e77148",
-        "size": 2373,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/TEMPLATE-IDENTITY.json",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "TEMPLATE-IDENTITY.json",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
-      "sourceSha256": "4a5bcb43f6493cc173ec61b031543d844030b23727df3c23fa7dee0602120bf5",
-      "sha256": "4a5bcb43f6493cc173ec61b031543d844030b23727df3c23fa7dee0602120bf5",
-      "size": 508,
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
+      "sourceSha256": "1cf37a8325c6123c3f73787d5f90c8b5b18aa858232cb71850b7ba4aa2854729",
+      "sha256": "1cf37a8325c6123c3f73787d5f90c8b5b18aa858232cb71850b7ba4aa2854729",
+      "size": 637,
       "transformation": "none",
       "role": "required",
       "upstreamProvenance": {
@@ -2383,40 +1660,26 @@
       "path": "templates/mdaai-1/VERSION",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "VERSION",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
-      "sourceSha256": "44e161e4495cac2cf7858043e9e6418e9579f0ddcfae826f9a372622968ce066",
-      "sha256": "44e161e4495cac2cf7858043e9e6418e9579f0ddcfae826f9a372622968ce066",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
+      "sourceSha256": "9fd28642d3aca191e5c7fc2383cfd6fabb2aac8743f029dabb8989ac584e31bc",
+      "sha256": "9fd28642d3aca191e5c7fc2383cfd6fabb2aac8743f029dabb8989ac584e31bc",
       "size": 6,
       "transformation": "none",
       "role": "required",
       "upstreamProvenance": {
         "sourcePath": "VERSION",
         "sourceRevision": null,
+        "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
         "sourceSha256": "44e161e4495cac2cf7858043e9e6418e9579f0ddcfae826f9a372622968ce066",
         "transformation": "Exact current canonical source bytes; source base is historical only",
-        "historicalSource": {
-          "sourcePath": "VERSION",
-          "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-          "sourceSha256": "59854984853104df5c353e2f681a15fc7924742f9a2e468c29af248dce45ce03"
-        },
-        "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/VERSION",
-        "sourcePath": "VERSION",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "59854984853104df5c353e2f681a15fc7924742f9a2e468c29af248dce45ce03",
-        "sha256": "59854984853104df5c353e2f681a15fc7924742f9a2e468c29af248dce45ce03",
-        "size": 6,
-        "transformation": "none",
-        "role": "required"
+        "publicReleaseAdaptation": "Owner-authorized release metadata; origin hashes remain qualified provenance, not current public source pins."
       }
     },
     {
       "path": "templates/mdaai-1/assets/brand/logo-black.svg",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "assets/brand/logo-black.svg",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
       "sha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
       "size": 983,
@@ -2428,24 +1691,13 @@
         "sourceOrigin": "owner-authorized original MDAAI artwork, reviewed 2026-10-04; staged source has no Git revision",
         "sourceSha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
         "transformation": "original SVG copied byte-for-byte; relocated to assets/brand; Apache-2.0 under repository owner attribution"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/assets/brand/logo-black.svg",
-        "sourcePath": "brand-staging/logo-black.svg",
-        "sourceRevision": null,
-        "sourceOrigin": "owner-authorized original MDAAI artwork, reviewed 2026-10-04; staged source has no Git revision",
-        "sourceSha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
-        "sha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
-        "size": 983,
-        "transformation": "original SVG copied byte-for-byte; relocated to assets/brand; Apache-2.0 under repository owner attribution",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/assets/brand/logo-white.svg",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "assets/brand/logo-white.svg",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
       "sha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
       "size": 983,
@@ -2457,24 +1709,13 @@
         "sourceOrigin": "owner-authorized original MDAAI artwork, reviewed 2026-10-04; staged source has no Git revision",
         "sourceSha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
         "transformation": "original SVG copied byte-for-byte; relocated to assets/brand; Apache-2.0 under repository owner attribution"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/assets/brand/logo-white.svg",
-        "sourcePath": "brand-staging/logo-white.svg",
-        "sourceRevision": null,
-        "sourceOrigin": "owner-authorized original MDAAI artwork, reviewed 2026-10-04; staged source has no Git revision",
-        "sourceSha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
-        "sha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
-        "size": 983,
-        "transformation": "original SVG copied byte-for-byte; relocated to assets/brand; Apache-2.0 under repository owner attribution",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/docs/.templates/api-endpoint.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/.templates/api-endpoint.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "528cdeb83a0af1a6ebd7b9652b910c7a825d397059534c5338ee9efe4806fc49",
       "sha256": "528cdeb83a0af1a6ebd7b9652b910c7a825d397059534c5338ee9efe4806fc49",
       "size": 3978,
@@ -2491,23 +1732,13 @@
           "sourceSha256": "528cdeb83a0af1a6ebd7b9652b910c7a825d397059534c5338ee9efe4806fc49"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/.templates/api-endpoint.md",
-        "sourcePath": "docs/.templates/api-endpoint.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "528cdeb83a0af1a6ebd7b9652b910c7a825d397059534c5338ee9efe4806fc49",
-        "sha256": "528cdeb83a0af1a6ebd7b9652b910c7a825d397059534c5338ee9efe4806fc49",
-        "size": 3978,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/docs/.templates/architecture-overview.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/.templates/architecture-overview.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "192c30a89608b01879fc7e4d3ba6ba0ac97d58f346cc4a451666bc1edcf91f67",
       "sha256": "192c30a89608b01879fc7e4d3ba6ba0ac97d58f346cc4a451666bc1edcf91f67",
       "size": 7480,
@@ -2524,23 +1755,13 @@
           "sourceSha256": "192c30a89608b01879fc7e4d3ba6ba0ac97d58f346cc4a451666bc1edcf91f67"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/.templates/architecture-overview.md",
-        "sourcePath": "docs/.templates/architecture-overview.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "192c30a89608b01879fc7e4d3ba6ba0ac97d58f346cc4a451666bc1edcf91f67",
-        "sha256": "192c30a89608b01879fc7e4d3ba6ba0ac97d58f346cc4a451666bc1edcf91f67",
-        "size": 7480,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/docs/.templates/readme-folder.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/.templates/readme-folder.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "ea26b37415488a274197a970604dcde95255b9625e48ce796fb37916eded478d",
       "sha256": "ea26b37415488a274197a970604dcde95255b9625e48ce796fb37916eded478d",
       "size": 812,
@@ -2557,23 +1778,13 @@
           "sourceSha256": "ea26b37415488a274197a970604dcde95255b9625e48ce796fb37916eded478d"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/.templates/readme-folder.md",
-        "sourcePath": "docs/.templates/readme-folder.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "ea26b37415488a274197a970604dcde95255b9625e48ce796fb37916eded478d",
-        "sha256": "ea26b37415488a274197a970604dcde95255b9625e48ce796fb37916eded478d",
-        "size": 812,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/docs/.templates/readme-monorepo.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/.templates/readme-monorepo.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "41e05df7b1f1567ffbeeccb488659176eef1cd47b6b8aa44cc2f576d78b54409",
       "sha256": "41e05df7b1f1567ffbeeccb488659176eef1cd47b6b8aa44cc2f576d78b54409",
       "size": 5272,
@@ -2590,23 +1801,13 @@
           "sourceSha256": "41e05df7b1f1567ffbeeccb488659176eef1cd47b6b8aa44cc2f576d78b54409"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/.templates/readme-monorepo.md",
-        "sourcePath": "docs/.templates/readme-monorepo.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "41e05df7b1f1567ffbeeccb488659176eef1cd47b6b8aa44cc2f576d78b54409",
-        "sha256": "41e05df7b1f1567ffbeeccb488659176eef1cd47b6b8aa44cc2f576d78b54409",
-        "size": 5272,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/docs/.templates/readme.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/.templates/readme.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "d0a4151087f712af5c02afe6b3dee4b3ad00fe6110a477e387c6f55efae6272c",
       "sha256": "d0a4151087f712af5c02afe6b3dee4b3ad00fe6110a477e387c6f55efae6272c",
       "size": 3923,
@@ -2623,23 +1824,13 @@
           "sourceSha256": "d0a4151087f712af5c02afe6b3dee4b3ad00fe6110a477e387c6f55efae6272c"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/.templates/readme.md",
-        "sourcePath": "docs/.templates/readme.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "d0a4151087f712af5c02afe6b3dee4b3ad00fe6110a477e387c6f55efae6272c",
-        "sha256": "d0a4151087f712af5c02afe6b3dee4b3ad00fe6110a477e387c6f55efae6272c",
-        "size": 3923,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/docs/.templates/tutorial.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/.templates/tutorial.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "305fe39c3f41b4568f0c7d9c68374840396aa5e3968a67db6304cff6c26449ea",
       "sha256": "305fe39c3f41b4568f0c7d9c68374840396aa5e3968a67db6304cff6c26449ea",
       "size": 1875,
@@ -2656,23 +1847,13 @@
           "sourceSha256": "305fe39c3f41b4568f0c7d9c68374840396aa5e3968a67db6304cff6c26449ea"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/.templates/tutorial.md",
-        "sourcePath": "docs/.templates/tutorial.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "305fe39c3f41b4568f0c7d9c68374840396aa5e3968a67db6304cff6c26449ea",
-        "sha256": "305fe39c3f41b4568f0c7d9c68374840396aa5e3968a67db6304cff6c26449ea",
-        "size": 1875,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/docs/.templates/user-guide-page.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/.templates/user-guide-page.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "3616d4d104bd30d9aabf7fd227c134b09ee42b18fa240e1defd8084a1a9b2575",
       "sha256": "3616d4d104bd30d9aabf7fd227c134b09ee42b18fa240e1defd8084a1a9b2575",
       "size": 1555,
@@ -2689,23 +1870,13 @@
           "sourceSha256": "3616d4d104bd30d9aabf7fd227c134b09ee42b18fa240e1defd8084a1a9b2575"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/.templates/user-guide-page.md",
-        "sourcePath": "docs/.templates/user-guide-page.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "3616d4d104bd30d9aabf7fd227c134b09ee42b18fa240e1defd8084a1a9b2575",
-        "sha256": "3616d4d104bd30d9aabf7fd227c134b09ee42b18fa240e1defd8084a1a9b2575",
-        "size": 1555,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-1/docs/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/AGENTS.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "4b71e18342cbc05c25298c0dbbb70317220c116f4cc2f7de828011eb83fe983f",
       "sha256": "4b71e18342cbc05c25298c0dbbb70317220c116f4cc2f7de828011eb83fe983f",
       "size": 3749,
@@ -2722,23 +1893,13 @@
           "sourceSha256": "4b71e18342cbc05c25298c0dbbb70317220c116f4cc2f7de828011eb83fe983f"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/AGENTS.md",
-        "sourcePath": "docs/AGENTS.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "4b71e18342cbc05c25298c0dbbb70317220c116f4cc2f7de828011eb83fe983f",
-        "sha256": "4b71e18342cbc05c25298c0dbbb70317220c116f4cc2f7de828011eb83fe983f",
-        "size": 3749,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/docs/assets/ai-workflow.svg",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/assets/ai-workflow.svg",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "7d0cba710b14c59e83716c797df331d7adac0774f456e1240075a4c0aa5f07f9",
       "sha256": "7d0cba710b14c59e83716c797df331d7adac0774f456e1240075a4c0aa5f07f9",
       "size": 49473,
@@ -2755,23 +1916,13 @@
           "sourceSha256": "7d0cba710b14c59e83716c797df331d7adac0774f456e1240075a4c0aa5f07f9"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/assets/ai-workflow.svg",
-        "sourcePath": "docs/assets/ai-workflow.svg",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "7d0cba710b14c59e83716c797df331d7adac0774f456e1240075a4c0aa5f07f9",
-        "sha256": "7d0cba710b14c59e83716c797df331d7adac0774f456e1240075a4c0aa5f07f9",
-        "size": 49473,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/docs/diagrams/ai-workflow.mmd",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/diagrams/ai-workflow.mmd",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "06fbdebbc4c62b9ff2f20c875c593378d65d57de259f7c4411a883ac636f0c86",
       "sha256": "06fbdebbc4c62b9ff2f20c875c593378d65d57de259f7c4411a883ac636f0c86",
       "size": 2131,
@@ -2788,23 +1939,13 @@
           "sourceSha256": "06fbdebbc4c62b9ff2f20c875c593378d65d57de259f7c4411a883ac636f0c86"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/diagrams/ai-workflow.mmd",
-        "sourcePath": "docs/diagrams/ai-workflow.mmd",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "06fbdebbc4c62b9ff2f20c875c593378d65d57de259f7c4411a883ac636f0c86",
-        "sha256": "06fbdebbc4c62b9ff2f20c875c593378d65d57de259f7c4411a883ac636f0c86",
-        "size": 2131,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/docs/diagrams/mermaid-config.json",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/diagrams/mermaid-config.json",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "a457dd9620ae3c17d75ce9f64ac6e07691b3526bda3efc85811bceaecb043ddb",
       "sha256": "a457dd9620ae3c17d75ce9f64ac6e07691b3526bda3efc85811bceaecb043ddb",
       "size": 49,
@@ -2821,23 +1962,13 @@
           "sourceSha256": "a457dd9620ae3c17d75ce9f64ac6e07691b3526bda3efc85811bceaecb043ddb"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/diagrams/mermaid-config.json",
-        "sourcePath": "docs/diagrams/mermaid-config.json",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "a457dd9620ae3c17d75ce9f64ac6e07691b3526bda3efc85811bceaecb043ddb",
-        "sha256": "a457dd9620ae3c17d75ce9f64ac6e07691b3526bda3efc85811bceaecb043ddb",
-        "size": 49,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/docs/index.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "docs/index.md",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "caa4cf46a913c76f3596efab47d886d5200ef4486626706b6092ec1b9abd10bc",
       "sha256": "caa4cf46a913c76f3596efab47d886d5200ef4486626706b6092ec1b9abd10bc",
       "size": 818,
@@ -2854,23 +1985,13 @@
           "sourceSha256": "caa4cf46a913c76f3596efab47d886d5200ef4486626706b6092ec1b9abd10bc"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/docs/index.md",
-        "sourcePath": "docs/index.md",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "caa4cf46a913c76f3596efab47d886d5200ef4486626706b6092ec1b9abd10bc",
-        "sha256": "caa4cf46a913c76f3596efab47d886d5200ef4486626706b6092ec1b9abd10bc",
-        "size": 818,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/licenses/legacy-MIT.txt",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "licenses/legacy-MIT.txt",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
       "sha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
       "size": 1070,
@@ -2887,23 +2008,13 @@
           "sourceSha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/licenses/legacy-MIT.txt",
-        "sourcePath": "licenses/legacy-MIT.txt",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
-        "transformation": "owner-authored packaging addition; not original upstream bytes",
-        "role": "required",
-        "sha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
-        "size": 1070
       }
     },
     {
       "path": "templates/mdaai-1/project-meta.yaml",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "project-meta.yaml",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "f230f045d29ce04772e10ae411ea4537d5fe254dcb08fafa682158dadfab3097",
       "sha256": "f230f045d29ce04772e10ae411ea4537d5fe254dcb08fafa682158dadfab3097",
       "size": 1910,
@@ -2920,23 +2031,13 @@
           "sourceSha256": "e39705526ca12d5ecf8cb70654840cfed739a69bd5d062dae3bdaf81535eb467"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/project-meta.yaml",
-        "sourcePath": "project-meta.yaml",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "e39705526ca12d5ecf8cb70654840cfed739a69bd5d062dae3bdaf81535eb467",
-        "sha256": "f34bf31eec1d37b421706bce27a6dc2ec753a4ee78ab6e6f7c7bb9d6462871f2",
-        "size": 1827,
-        "transformation": "none; owner-authorized active default license metadata Apache-2.0",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-1/tools/sync-version.sh",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
       "sourcePath": "tools/sync-version.sh",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourceSha256": "ce1e5f1591993e905ebf2ec0d02b2eac117d9045502f303e023b19b549f4551a",
       "sha256": "ce1e5f1591993e905ebf2ec0d02b2eac117d9045502f303e023b19b549f4551a",
       "size": 1570,
@@ -2953,23 +2054,13 @@
           "sourceSha256": "ce1e5f1591993e905ebf2ec0d02b2eac117d9045502f303e023b19b549f4551a"
         },
         "sourceBaseRevision": "ec57688e48f8ad12e60785173956d50386fee6b8"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-1/tools/sync-version.sh",
-        "sourcePath": "tools/sync-version.sh",
-        "sourceRevision": "ec57688e48f8ad12e60785173956d50386fee6b8",
-        "sourceSha256": "ce1e5f1591993e905ebf2ec0d02b2eac117d9045502f303e023b19b549f4551a",
-        "sha256": "ce1e5f1591993e905ebf2ec0d02b2eac117d9045502f303e023b19b549f4551a",
-        "size": 1570,
-        "transformation": "none",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-2/.python-version",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": ".python-version",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
       "sha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
       "size": 8,
@@ -2980,23 +2071,13 @@
         "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
         "sourceSha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
         "transformation": "owner-authored packaging addition; not original upstream bytes"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/.python-version",
-        "sourcePath": ".python-version",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
-        "transformation": "owner-authored packaging addition; not original upstream bytes",
-        "role": "required",
-        "sha256": "f8faecf2505680716c6279bf2cdec3d5a5ba2ba852f0d7df45d51ac1ce8d9ade",
-        "size": 8
       }
     },
     {
       "path": "templates/mdaai-2/AGENTS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "AGENTS.md",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "2c0afa6c1c257669454ec5ac8cf962d2d7c774d476859bc1a06e78e8b2fbd236",
       "sha256": "2c0afa6c1c257669454ec5ac8cf962d2d7c774d476859bc1a06e78e8b2fbd236",
       "size": 3258,
@@ -3007,23 +2088,13 @@
         "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
         "sourceSha256": "f1a516f71d237ab741213a79997e3fc1edf98ce019d861dda92454934fd21374",
         "transformation": "Remove laboratory-specific workspace/tool and just check command; preserve portable contract.; owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; historical source fields retained"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/AGENTS.md",
-        "sourcePath": "AGENTS.md",
-        "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
-        "sourceSha256": "f1a516f71d237ab741213a79997e3fc1edf98ce019d861dda92454934fd21374",
-        "sha256": "2c0afa6c1c257669454ec5ac8cf962d2d7c774d476859bc1a06e78e8b2fbd236",
-        "size": 3258,
-        "transformation": "Remove laboratory-specific workspace/tool and just check command; preserve portable contract.; owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; historical source fields retained",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-2/CONTRIBUTING.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "CONTRIBUTING.md",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "363bab5ce3c59c7d19d5f39b7a972dff4fe9745a0ed49f2a7874cc69684ff0f1",
       "sha256": "363bab5ce3c59c7d19d5f39b7a972dff4fe9745a0ed49f2a7874cc69684ff0f1",
       "size": 283,
@@ -3034,23 +2105,13 @@
         "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
         "sourceSha256": "363bab5ce3c59c7d19d5f39b7a972dff4fe9745a0ed49f2a7874cc69684ff0f1",
         "transformation": "owner-authored packaging addition; not original upstream bytes"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/CONTRIBUTING.md",
-        "sourcePath": "CONTRIBUTING.md",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "363bab5ce3c59c7d19d5f39b7a972dff4fe9745a0ed49f2a7874cc69684ff0f1",
-        "transformation": "owner-authored packaging addition; not original upstream bytes",
-        "role": "required",
-        "sha256": "363bab5ce3c59c7d19d5f39b7a972dff4fe9745a0ed49f2a7874cc69684ff0f1",
-        "size": 283
       }
     },
     {
       "path": "templates/mdaai-2/LICENSE",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "LICENSE",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "size": 11358,
@@ -3061,23 +2122,13 @@
         "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
         "sourceSha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
         "transformation": "owner-authored packaging addition; not original upstream bytes"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/LICENSE",
-        "sourcePath": "LICENSE",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "transformation": "owner-authored packaging addition; not original upstream bytes",
-        "role": "required",
-        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "size": 11358
       }
     },
     {
       "path": "templates/mdaai-2/NOTICE",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "NOTICE",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "f14ad062071a1f15472d715a3e2dcaf8942a518ce08faa8af6a9b23744cc519f",
       "sha256": "f14ad062071a1f15472d715a3e2dcaf8942a518ce08faa8af6a9b23744cc519f",
       "size": 323,
@@ -3088,23 +2139,13 @@
         "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
         "sourceSha256": "f14ad062071a1f15472d715a3e2dcaf8942a518ce08faa8af6a9b23744cc519f",
         "transformation": "owner-authored packaging addition; not original upstream bytes"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/NOTICE",
-        "sourcePath": "NOTICE",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "f14ad062071a1f15472d715a3e2dcaf8942a518ce08faa8af6a9b23744cc519f",
-        "transformation": "owner-authored packaging addition; not original upstream bytes",
-        "role": "required",
-        "sha256": "f14ad062071a1f15472d715a3e2dcaf8942a518ce08faa8af6a9b23744cc519f",
-        "size": 323
       }
     },
     {
       "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/AUTHORITY.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/AUTHORITY.md",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "62dba9a830d92aa07afd3f407446342677e6857663027aa18aed6204fca6ef51",
       "sha256": "62dba9a830d92aa07afd3f407446342677e6857663027aa18aed6204fca6ef51",
       "size": 2072,
@@ -3115,23 +2156,13 @@
         "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
         "sourceSha256": "62dba9a830d92aa07afd3f407446342677e6857663027aa18aed6204fca6ef51",
         "transformation": "none"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/AUTHORITY.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/AUTHORITY.md",
-        "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
-        "sourceSha256": "62dba9a830d92aa07afd3f407446342677e6857663027aa18aed6204fca6ef51",
-        "sha256": "62dba9a830d92aa07afd3f407446342677e6857663027aa18aed6204fca6ef51",
-        "size": 2072,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/ENGINEERING.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/ENGINEERING.md",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "b05de8a4e3839caf6f0fd15edfa5ba01a2ed49d42daa19e694dd437f39b02441",
       "sha256": "b05de8a4e3839caf6f0fd15edfa5ba01a2ed49d42daa19e694dd437f39b02441",
       "size": 3214,
@@ -3142,23 +2173,13 @@
         "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
         "sourceSha256": "b05de8a4e3839caf6f0fd15edfa5ba01a2ed49d42daa19e694dd437f39b02441",
         "transformation": "none"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/ENGINEERING.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/ENGINEERING.md",
-        "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
-        "sourceSha256": "b05de8a4e3839caf6f0fd15edfa5ba01a2ed49d42daa19e694dd437f39b02441",
-        "sha256": "b05de8a4e3839caf6f0fd15edfa5ba01a2ed49d42daa19e694dd437f39b02441",
-        "size": 3214,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/EVIDENCE.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/EVIDENCE.md",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "049cc4643f8370f26f05e4ff0b8230f3b807811d3914b09c9120998819f0d976",
       "sha256": "049cc4643f8370f26f05e4ff0b8230f3b807811d3914b09c9120998819f0d976",
       "size": 2292,
@@ -3169,23 +2190,13 @@
         "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
         "sourceSha256": "049cc4643f8370f26f05e4ff0b8230f3b807811d3914b09c9120998819f0d976",
         "transformation": "none"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/EVIDENCE.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/EVIDENCE.md",
-        "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
-        "sourceSha256": "049cc4643f8370f26f05e4ff0b8230f3b807811d3914b09c9120998819f0d976",
-        "sha256": "049cc4643f8370f26f05e4ff0b8230f3b807811d3914b09c9120998819f0d976",
-        "size": 2292,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/REASONING.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/REASONING.md",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "d7c6a7d57aa06cdbf3b2da27985ea95836c14f421e15d03ab1812321ff0ba1d6",
       "sha256": "d7c6a7d57aa06cdbf3b2da27985ea95836c14f421e15d03ab1812321ff0ba1d6",
       "size": 2001,
@@ -3196,23 +2207,13 @@
         "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
         "sourceSha256": "d7c6a7d57aa06cdbf3b2da27985ea95836c14f421e15d03ab1812321ff0ba1d6",
         "transformation": "none"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/REASONING.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/REASONING.md",
-        "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
-        "sourceSha256": "d7c6a7d57aa06cdbf3b2da27985ea95836c14f421e15d03ab1812321ff0ba1d6",
-        "sha256": "d7c6a7d57aa06cdbf3b2da27985ea95836c14f421e15d03ab1812321ff0ba1d6",
-        "size": 2001,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/RECORDS.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/RECORDS.md",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "d26a59da4613aaef1016673db1cf9b1a4407dcdefd9fef3629419242b19d8ed8",
       "sha256": "d26a59da4613aaef1016673db1cf9b1a4407dcdefd9fef3629419242b19d8ed8",
       "size": 3329,
@@ -3223,23 +2224,13 @@
         "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
         "sourceSha256": "d26a59da4613aaef1016673db1cf9b1a4407dcdefd9fef3629419242b19d8ed8",
         "transformation": "none"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/PROJECT-INTERNAL/GOVERNANCE/RECORDS.md",
-        "sourcePath": "PROJECT-INTERNAL/GOVERNANCE/RECORDS.md",
-        "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
-        "sourceSha256": "d26a59da4613aaef1016673db1cf9b1a4407dcdefd9fef3629419242b19d8ed8",
-        "sha256": "d26a59da4613aaef1016673db1cf9b1a4407dcdefd9fef3629419242b19d8ed8",
-        "size": 3329,
-        "transformation": "none",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-2/PROJECT-INTERNAL/MANAGEMENT/PROJECT-ELABORATION.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/PROJECT-ELABORATION.md",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "70c02feb06c87f023865ecf3534a659297cd3daa3f122069dbacd0c356a2a171",
       "sha256": "70c02feb06c87f023865ecf3534a659297cd3daa3f122069dbacd0c356a2a171",
       "size": 252,
@@ -3250,23 +2241,13 @@
         "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
         "sourceSha256": "2e6d4d7bdcb908483119bddb3df698763e6ad3f2fd1ba8d3d5fc687673bb70d9",
         "transformation": "Replace laboratory scope/history with explicitly uninitialized project-owned scope scaffold required by source adoption guide."
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/PROJECT-INTERNAL/MANAGEMENT/PROJECT-ELABORATION.md",
-        "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/PROJECT-ELABORATION.md",
-        "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
-        "sourceSha256": "2e6d4d7bdcb908483119bddb3df698763e6ad3f2fd1ba8d3d5fc687673bb70d9",
-        "sha256": "70c02feb06c87f023865ecf3534a659297cd3daa3f122069dbacd0c356a2a171",
-        "size": 252,
-        "transformation": "Replace laboratory scope/history with explicitly uninitialized project-owned scope scaffold required by source adoption guide.",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-2/PROJECT-INTERNAL/MANAGEMENT/TASKS.json",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/TASKS.json",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "64c3825fee3bcbe33f7cffcd1e136ac77967a15947a2228c822bb0859cf4bc95",
       "sha256": "64c3825fee3bcbe33f7cffcd1e136ac77967a15947a2228c822bb0859cf4bc95",
       "size": 63,
@@ -3277,59 +2258,34 @@
         "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
         "sourceSha256": "ea7aa1eaf27b9f391f6e0f8bf4238d701b655908a1011924a2d3c8c32dd90b84",
         "transformation": "Fresh registry per source docs/ADOPTION.md; source project history omitted; choose project prefix before use."
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/PROJECT-INTERNAL/MANAGEMENT/TASKS.json",
-        "sourcePath": "PROJECT-INTERNAL/MANAGEMENT/TASKS.json",
-        "sourceRevision": "5395006954bf298db652679b934ea5755ec17b1c",
-        "sourceSha256": "ea7aa1eaf27b9f391f6e0f8bf4238d701b655908a1011924a2d3c8c32dd90b84",
-        "sha256": "64c3825fee3bcbe33f7cffcd1e136ac77967a15947a2228c822bb0859cf4bc95",
-        "size": 63,
-        "transformation": "Fresh registry per source docs/ADOPTION.md; source project history omitted; choose project prefix before use.",
-        "role": "required"
       }
     },
     {
       "path": "templates/mdaai-2/README.md",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "README.md",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
-      "sourceSha256": "c105681c44dc27ec3e348a2421d8ab02f19d357504d60c6d52823c0efa742a67",
-      "sha256": "c105681c44dc27ec3e348a2421d8ab02f19d357504d60c6d52823c0efa742a67",
-      "size": 2361,
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
+      "sourceSha256": "7ea146bd1b0e9a5a54b01fad45ee5573e6b8639f8c7ecb8370ca09c26a740f66",
+      "sha256": "7ea146bd1b0e9a5a54b01fad45ee5573e6b8639f8c7ecb8370ca09c26a740f66",
+      "size": 6419,
       "transformation": "none",
       "role": "required",
       "upstreamProvenance": {
         "sourcePath": "README.md",
         "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
         "sourceSha256": "c703ebf558d73fbdb5d04ff59c42331d616fae9454c81c0640706d802eaffabb",
-        "transformation": "owner-authored canonical packaging README; corrected public website backlink; original source revision and hash retained; owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; theme-aware original MDAAI logo; historical source fields retained; independently chosen portable release metadata added (local uncommitted candidate); Owner-authorized release metadata or substantive release-review correction; local upstream hashes remain qualified provenance, not current public source pins.",
-        "historicalSource": {
-          "sourcePath": "README.md",
-          "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-          "sourceSha256": "c703ebf558d73fbdb5d04ff59c42331d616fae9454c81c0640706d802eaffabb"
-        },
+        "transformation": "owner-authored canonical packaging README; corrected public website backlink; original source revision and hash retained; owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; theme-aware original MDAAI logo; historical source fields retained; independently chosen portable release metadata added (local uncommitted candidate); Owner-authorized release metadata or substantive release-review correction; local upstream hashes remain qualified provenance, not current public source pins.; owner-authorized HOW TO USE adoption documentation; historical source provenance retained",
         "publicReleaseAdaptation": "Owner-authorized release metadata or substantive release-review correction; local upstream hashes remain qualified provenance, not current public source pins."
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/README.md",
-        "sourcePath": "README.md",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "c703ebf558d73fbdb5d04ff59c42331d616fae9454c81c0640706d802eaffabb",
-        "transformation": "owner-authored canonical packaging README; corrected public website backlink; original source revision and hash retained; owner-authorized provider-neutral entry guidance and removal of obsolete compatibility entry references; theme-aware original MDAAI logo; historical source fields retained",
-        "role": "required",
-        "sha256": "f6932283072f1dd11070886e9b1372dc3479b940da7ec061ba252a7a4c0d2baf",
-        "size": 1783
       }
     },
     {
       "path": "templates/mdaai-2/TEMPLATE-IDENTITY.json",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "TEMPLATE-IDENTITY.json",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
-      "sourceSha256": "30bd0f177b9959375884cb3fb164febb7578a11aa394a1ea72eb048944986fa2",
-      "sha256": "30bd0f177b9959375884cb3fb164febb7578a11aa394a1ea72eb048944986fa2",
-      "size": 540,
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
+      "sourceSha256": "531e53c409d5ceb66114d1d06d6d0b87e766709e43b40bafd139f3cbf8726782",
+      "sha256": "531e53c409d5ceb66114d1d06d6d0b87e766709e43b40bafd139f3cbf8726782",
+      "size": 669,
       "transformation": "none",
       "role": "required",
       "upstreamProvenance": {
@@ -3344,9 +2300,9 @@
       "path": "templates/mdaai-2/VERSION",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "VERSION",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
-      "sourceSha256": "fe840f52fb5578d3f77eb497115eb02c6036601c3a53e60df7995c7276baa77a",
-      "sha256": "fe840f52fb5578d3f77eb497115eb02c6036601c3a53e60df7995c7276baa77a",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
+      "sourceSha256": "b4b16faea52dc04ccfe32f7b342094855923ebf599a3cac1940470a2d6d7c261",
+      "sha256": "b4b16faea52dc04ccfe32f7b342094855923ebf599a3cac1940470a2d6d7c261",
       "size": 6,
       "transformation": "none",
       "role": "required",
@@ -3354,14 +2310,15 @@
         "sourcePath": "VERSION",
         "sourceRevision": null,
         "sourceSha256": "fe840f52fb5578d3f77eb497115eb02c6036601c3a53e60df7995c7276baa77a",
-        "transformation": "Owner-authorized independent portable packaging metadata; no original runtime/source change or automatic version inheritance"
+        "transformation": "Owner-authorized independent portable packaging metadata; no original runtime/source change or automatic version inheritance",
+        "publicReleaseAdaptation": "Owner-authorized release metadata; origin hashes remain qualified provenance, not current public source pins."
       }
     },
     {
       "path": "templates/mdaai-2/assets/brand/logo-black.svg",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "assets/brand/logo-black.svg",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
       "sha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
       "size": 983,
@@ -3373,24 +2330,13 @@
         "sourceOrigin": "owner-authorized original MDAAI artwork, reviewed 2026-10-04; staged source has no Git revision",
         "sourceSha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
         "transformation": "original SVG copied byte-for-byte; relocated to assets/brand; Apache-2.0 under repository owner attribution"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/assets/brand/logo-black.svg",
-        "sourcePath": "brand-staging/logo-black.svg",
-        "sourceRevision": null,
-        "sourceOrigin": "owner-authorized original MDAAI artwork, reviewed 2026-10-04; staged source has no Git revision",
-        "sourceSha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
-        "sha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
-        "size": 983,
-        "transformation": "original SVG copied byte-for-byte; relocated to assets/brand; Apache-2.0 under repository owner attribution",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-2/assets/brand/logo-white.svg",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "assets/brand/logo-white.svg",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
       "sha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
       "size": 983,
@@ -3402,24 +2348,13 @@
         "sourceOrigin": "owner-authorized original MDAAI artwork, reviewed 2026-10-04; staged source has no Git revision",
         "sourceSha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
         "transformation": "original SVG copied byte-for-byte; relocated to assets/brand; Apache-2.0 under repository owner attribution"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/assets/brand/logo-white.svg",
-        "sourcePath": "brand-staging/logo-white.svg",
-        "sourceRevision": null,
-        "sourceOrigin": "owner-authorized original MDAAI artwork, reviewed 2026-10-04; staged source has no Git revision",
-        "sourceSha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
-        "sha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
-        "size": 983,
-        "transformation": "original SVG copied byte-for-byte; relocated to assets/brand; Apache-2.0 under repository owner attribution",
-        "role": "optional"
       }
     },
     {
       "path": "templates/mdaai-2/licenses/legacy-MIT.txt",
       "sourceRepository": "Eris-Margeta/mdaai-template-2",
       "sourcePath": "licenses/legacy-MIT.txt",
-      "sourceRevision": "3ae05fb46d92caf93d4ba63f6ddc6b95c04d6ea0",
+      "sourceRevision": "7566d08ff30a241bafb0882b9aee8ce2f6e55ba0",
       "sourceSha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
       "sha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
       "size": 1070,
@@ -3430,23 +2365,13 @@
         "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
         "sourceSha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
         "transformation": "owner-authored packaging addition; not original upstream bytes"
-      },
-      "historicalCatalogProvenance": {
-        "path": "templates/mdaai-2/licenses/legacy-MIT.txt",
-        "sourcePath": "licenses/legacy-MIT.txt",
-        "sourceRevision": "4ad670f9402e8699ed969ae719188196ef089aae",
-        "sourceSha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
-        "transformation": "owner-authored packaging addition; not original upstream bytes",
-        "role": "required",
-        "sha256": "dd02548f1066030908ac45ec7252de62ac84ceeb87f56ef677f6d5772a672a82",
-        "size": 1070
       }
     },
     {
       "path": "templates/omnicle-1/.gitignore",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": ".gitignore",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "00dca1ea71f4780a8cf4160ae2aa65c7a15f3088d784df934f41723f23c8257c",
       "sha256": "00dca1ea71f4780a8cf4160ae2aa65c7a15f3088d784df934f41723f23c8257c",
       "size": 177,
@@ -3463,7 +2388,7 @@
       "path": "templates/omnicle-1/AGENTS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "AGENTS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "9cf5ea54c45b6669aa1fc08a6af0b72d2bfec50c7f213152d90a3fa21dcf2604",
       "sha256": "9cf5ea54c45b6669aa1fc08a6af0b72d2bfec50c7f213152d90a3fa21dcf2604",
       "size": 17731,
@@ -3480,7 +2405,7 @@
       "path": "templates/omnicle-1/CONTRIBUTING.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "CONTRIBUTING.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "0c177543bbe16f4abddc66def149927c10147c01bd27386ee1da0289f9d7e585",
       "sha256": "0c177543bbe16f4abddc66def149927c10147c01bd27386ee1da0289f9d7e585",
       "size": 355,
@@ -3497,7 +2422,7 @@
       "path": "templates/omnicle-1/LICENSE",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "LICENSE",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "size": 11358,
@@ -3514,7 +2439,7 @@
       "path": "templates/omnicle-1/NOTICE",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "NOTICE",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "61e484afacac4eefff7b67b880157f15ad89490d5958293c9650464b3619d8ed",
       "sha256": "61e484afacac4eefff7b67b880157f15ad89490d5958293c9650464b3619d8ed",
       "size": 275,
@@ -3531,7 +2456,7 @@
       "path": "templates/omnicle-1/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "9a33282938483b94bb36f69faa3f67e0f8034e11b9634c02e1bc959df75e1c2a",
       "sha256": "9a33282938483b94bb36f69faa3f67e0f8034e11b9634c02e1bc959df75e1c2a",
       "size": 3888,
@@ -3548,7 +2473,7 @@
       "path": "templates/omnicle-1/STRUCTURE.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "STRUCTURE.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "33b8bc9e85bbac9ec73804aabc430f9f69685d193499f285fab8965c9259e5d9",
       "sha256": "33b8bc9e85bbac9ec73804aabc430f9f69685d193499f285fab8965c9259e5d9",
       "size": 3339,
@@ -3565,41 +2490,41 @@
       "path": "templates/omnicle-1/TEMPLATE-IDENTITY.json",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "TEMPLATE-IDENTITY.json",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
-      "sourceSha256": "d948aa4bcf8af505e9de5be198a43d7528034ced84b5cc82511dfad34a2319f5",
-      "sha256": "d948aa4bcf8af505e9de5be198a43d7528034ced84b5cc82511dfad34a2319f5",
-      "size": 117,
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
+      "sourceSha256": "e9127a4413000d8a0d298c3cf9da42a133f3f435bade0815d2c3eece35c11769",
+      "sha256": "e9127a4413000d8a0d298c3cf9da42a133f3f435bade0815d2c3eece35c11769",
+      "size": 246,
       "transformation": "none",
       "role": "required",
       "upstreamProvenance": {
         "sourcePath": "TEMPLATE-IDENTITY.json",
-        "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
-        "sourceSha256": "d948aa4bcf8af505e9de5be198a43d7528034ced84b5cc82511dfad34a2319f5",
-        "transformation": "none; original Omnicle template content"
+        "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
+        "sourceSha256": "e9127a4413000d8a0d298c3cf9da42a133f3f435bade0815d2c3eece35c11769",
+        "transformation": "none; original template content"
       }
     },
     {
       "path": "templates/omnicle-1/VERSION",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "VERSION",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
-      "sourceSha256": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
-      "sha256": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
+      "sourceSha256": "297b50f08386d3521f8fdaf2f78eb8d9d0acdf452d2e61596905fba37208c792",
+      "sha256": "297b50f08386d3521f8fdaf2f78eb8d9d0acdf452d2e61596905fba37208c792",
       "size": 6,
       "transformation": "none",
       "role": "required",
       "upstreamProvenance": {
         "sourcePath": "VERSION",
-        "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
-        "sourceSha256": "e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67",
-        "transformation": "none; original Omnicle template content"
+        "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
+        "sourceSha256": "297b50f08386d3521f8fdaf2f78eb8d9d0acdf452d2e61596905fba37208c792",
+        "transformation": "none; original template content"
       }
     },
     {
       "path": "templates/omnicle-1/clients/_template/CLIENT.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "clients/_template/CLIENT.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "c9d3e82c43d1c0d14da355c1e5a08484386a3deb1a6e7b4876b9a1233bf20aa9",
       "sha256": "c9d3e82c43d1c0d14da355c1e5a08484386a3deb1a6e7b4876b9a1233bf20aa9",
       "size": 389,
@@ -3616,7 +2541,7 @@
       "path": "templates/omnicle-1/clients/_template/COMMUNICATION.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "clients/_template/COMMUNICATION.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "071c874cc2a9b44310c397dc8585b7e739a2fa74cfba3bae993e6fcac410ae46",
       "sha256": "071c874cc2a9b44310c397dc8585b7e739a2fa74cfba3bae993e6fcac410ae46",
       "size": 445,
@@ -3633,7 +2558,7 @@
       "path": "templates/omnicle-1/clients/_template/CONTACTS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "clients/_template/CONTACTS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "8be9e8c7ce79d82d0c588664017c876cb2382388879447ef48092aa6e09ff0e9",
       "sha256": "8be9e8c7ce79d82d0c588664017c876cb2382388879447ef48092aa6e09ff0e9",
       "size": 143,
@@ -3650,7 +2575,7 @@
       "path": "templates/omnicle-1/clients/_template/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "clients/_template/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "ceeab42f2770c1b98ab874713eaeb761e7b93efc0d4c6e42cede767e25274982",
       "sha256": "ceeab42f2770c1b98ab874713eaeb761e7b93efc0d4c6e42cede767e25274982",
       "size": 259,
@@ -3667,7 +2592,7 @@
       "path": "templates/omnicle-1/clients/_template/contracts/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "clients/_template/contracts/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "5d56a25a433fac5e9b9a3f8249ca619f33bed427a66755cb524477580045d424",
       "sha256": "5d56a25a433fac5e9b9a3f8249ca619f33bed427a66755cb524477580045d424",
       "size": 231,
@@ -3684,7 +2609,7 @@
       "path": "templates/omnicle-1/code/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "code/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "12b21479614c25b18186bac35ae945d6c457e4163ee146d941470d32419cac56",
       "sha256": "12b21479614c25b18186bac35ae945d6c457e4163ee146d941470d32419cac56",
       "size": 622,
@@ -3701,7 +2626,7 @@
       "path": "templates/omnicle-1/code/REPOS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "code/REPOS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "95e19eeeace4275f652017dccae6c0da576762ecc63fb9a88aef2867318d12ad",
       "sha256": "95e19eeeace4275f652017dccae6c0da576762ecc63fb9a88aef2867318d12ad",
       "size": 161,
@@ -3718,7 +2643,7 @@
       "path": "templates/omnicle-1/company/POLICIES.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "company/POLICIES.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "fc4633451096f87064e01835d635189b3fff410d095310d57ee560264d8a03f7",
       "sha256": "fc4633451096f87064e01835d635189b3fff410d095310d57ee560264d8a03f7",
       "size": 1182,
@@ -3735,7 +2660,7 @@
       "path": "templates/omnicle-1/company/PROFILE.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "company/PROFILE.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "9629d3208c84e3d4e92157fe38de5f6351e89fb9c4231dff41d769c3aad53fbc",
       "sha256": "9629d3208c84e3d4e92157fe38de5f6351e89fb9c4231dff41d769c3aad53fbc",
       "size": 450,
@@ -3752,7 +2677,7 @@
       "path": "templates/omnicle-1/company/SERVICES.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "company/SERVICES.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "c13ce094e8efd4ff4c3578a955c15dfac2f64547e6f1b78e9642f35470516d6b",
       "sha256": "c13ce094e8efd4ff4c3578a955c15dfac2f64547e6f1b78e9642f35470516d6b",
       "size": 298,
@@ -3769,7 +2694,7 @@
       "path": "templates/omnicle-1/knowledge/GLOSSARY.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "knowledge/GLOSSARY.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "63528770c347d2e7bbc8fe535dc41fcc4ddbd5d9b305e4798b1d2bc5f905ec6b",
       "sha256": "63528770c347d2e7bbc8fe535dc41fcc4ddbd5d9b305e4798b1d2bc5f905ec6b",
       "size": 893,
@@ -3786,7 +2711,7 @@
       "path": "templates/omnicle-1/knowledge/STANDARDS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "knowledge/STANDARDS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "a008a5fe39ebd86cd23b8217d4152b293d443c208333e7c88959f2b9034f0179",
       "sha256": "a008a5fe39ebd86cd23b8217d4152b293d443c208333e7c88959f2b9034f0179",
       "size": 100,
@@ -3803,7 +2728,7 @@
       "path": "templates/omnicle-1/knowledge/decisions/_template.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "knowledge/decisions/_template.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "c2290c94443cb8877b1b966b2ab5017979721389ed581b8917c4119bd2d0cfd3",
       "sha256": "c2290c94443cb8877b1b966b2ab5017979721389ed581b8917c4119bd2d0cfd3",
       "size": 255,
@@ -3820,7 +2745,7 @@
       "path": "templates/omnicle-1/owner/CORRECTIONS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "owner/CORRECTIONS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "3f798a11b1defd4090bc41f499874064929fd10080a4031d2b2222e9a85f8402",
       "sha256": "3f798a11b1defd4090bc41f499874064929fd10080a4031d2b2222e9a85f8402",
       "size": 349,
@@ -3837,7 +2762,7 @@
       "path": "templates/omnicle-1/owner/PROMISES.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "owner/PROMISES.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "0d7f9bf77923285c645f4ef85665ac3d0711f71b0223b39346dbccf39a5db0b4",
       "sha256": "0d7f9bf77923285c645f4ef85665ac3d0711f71b0223b39346dbccf39a5db0b4",
       "size": 303,
@@ -3854,7 +2779,7 @@
       "path": "templates/omnicle-1/owner/WAITING.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "owner/WAITING.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "9f54f60b0adc84050770befc1819bcefa3b6c88c55a96547d3ac82d3fa2b571e",
       "sha256": "9f54f60b0adc84050770befc1819bcefa3b6c88c55a96547d3ac82d3fa2b571e",
       "size": 314,
@@ -3871,7 +2796,7 @@
       "path": "templates/omnicle-1/owner/orders/INDEX.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "owner/orders/INDEX.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "1037da0b38c43ff3074e1e3bfacb4c6427ee942766e470936090fe7752632dba",
       "sha256": "1037da0b38c43ff3074e1e3bfacb4c6427ee942766e470936090fe7752632dba",
       "size": 376,
@@ -3888,7 +2813,7 @@
       "path": "templates/omnicle-1/owner/orders/_template.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "owner/orders/_template.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "30cdf9603098ce6be6e47e7dad08588d009c8e4e5c1296cec0e51652d5c9fa8b",
       "sha256": "30cdf9603098ce6be6e47e7dad08588d009c8e4e5c1296cec0e51652d5c9fa8b",
       "size": 330,
@@ -3905,7 +2830,7 @@
       "path": "templates/omnicle-1/people/_template/PERSON.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "people/_template/PERSON.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "64e48160e76416700bb1f6c8a818f330906e5432937a18e8a1436e738e0be86c",
       "sha256": "64e48160e76416700bb1f6c8a818f330906e5432937a18e8a1436e738e0be86c",
       "size": 579,
@@ -3922,7 +2847,7 @@
       "path": "templates/omnicle-1/people/_template/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "people/_template/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "070e8bae4f06867c771f4d591b40da2f284326f3c663b0d466d4fe804e01597f",
       "sha256": "070e8bae4f06867c771f4d591b40da2f284326f3c663b0d466d4fe804e01597f",
       "size": 310,
@@ -3939,7 +2864,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/DATA-SAFETY.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/DATA-SAFETY.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "6c18d37d5391a74c2a944796194ce73dc9e54f0cbdb9570bddf8b6ceac9e48c4",
       "sha256": "6c18d37d5391a74c2a944796194ce73dc9e54f0cbdb9570bddf8b6ceac9e48c4",
       "size": 1476,
@@ -3956,7 +2881,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/FORMATS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/FORMATS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "8261ecebce33130428be2751f47e646d074ca578f0de74c3c3c52983bfb53040",
       "sha256": "8261ecebce33130428be2751f47e646d074ca578f0de74c3c3c52983bfb53040",
       "size": 1281,
@@ -3973,7 +2898,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/GLOSSARY.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/GLOSSARY.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "750e3a9e0a84547c55ab0f9242fbb79321a15b928558a50aa1286174dca20e55",
       "sha256": "750e3a9e0a84547c55ab0f9242fbb79321a15b928558a50aa1286174dca20e55",
       "size": 4294,
@@ -3990,7 +2915,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/LIFECYCLE.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/LIFECYCLE.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "18138237f11c069537299f78e8c8e17900b2b3547a289a806d8a64204fb0e89d",
       "sha256": "18138237f11c069537299f78e8c8e17900b2b3547a289a806d8a64204fb0e89d",
       "size": 2608,
@@ -4007,7 +2932,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "ccc5b7583414a5d4ff20d171d159a9ca30458949cb58d37acfc8f1ed28e63b3c",
       "sha256": "ccc5b7583414a5d4ff20d171d159a9ca30458949cb58d37acfc8f1ed28e63b3c",
       "size": 2310,
@@ -4024,7 +2949,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/RED-LINES.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/RED-LINES.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "d8fb08b040eccca1ba74e818215e4b55ccbc7ca263b5feebc44e70f253bb8fae",
       "sha256": "d8fb08b040eccca1ba74e818215e4b55ccbc7ca263b5feebc44e70f253bb8fae",
       "size": 793,
@@ -4041,7 +2966,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/STANDING.add.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/STANDING.add.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "dc7c68bff79a49e8d2c6b94fe37527a547c3572d8b830359397df3771d81f903",
       "sha256": "dc7c68bff79a49e8d2c6b94fe37527a547c3572d8b830359397df3771d81f903",
       "size": 770,
@@ -4058,7 +2983,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/overlay/company/SERVICES.geodesy.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/overlay/company/SERVICES.geodesy.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "af6b02b327fb001c9f74a457fbff4d53b91233af91892f25cd04a837e5b2a98f",
       "sha256": "af6b02b327fb001c9f74a457fbff4d53b91233af91892f25cd04a837e5b2a98f",
       "size": 1245,
@@ -4075,7 +3000,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/overlay/knowledge/STANDARDS.geodesy.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/overlay/knowledge/STANDARDS.geodesy.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "f7e901694b79e0aa758f242794f6d74668b5f72bcd45b1d13b715f1175a5b467",
       "sha256": "f7e901694b79e0aa758f242794f6d74668b5f72bcd45b1d13b715f1175a5b467",
       "size": 681,
@@ -4092,7 +3017,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/AGENTS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/overlay/projects/_template/AGENTS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "2fd76f4b79100c3db55e53a8252fb941724b2e7983bb7ebfde18cf01827cb038",
       "sha256": "2fd76f4b79100c3db55e53a8252fb941724b2e7983bb7ebfde18cf01827cb038",
       "size": 631,
@@ -4109,7 +3034,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/SURVEY.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/overlay/projects/_template/SURVEY.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "37b3df596386baf23d2c379cc4dd31116062c754812172531760d3a6bd262d98",
       "sha256": "37b3df596386baf23d2c379cc4dd31116062c754812172531760d3a6bd262d98",
       "size": 800,
@@ -4126,7 +3051,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/data/processed/STEPS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/overlay/projects/_template/data/processed/STEPS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "39332b99e60722709b7f82c2827124b0c8ebae5d4808bc2d9d478c8c05ebfba2",
       "sha256": "39332b99e60722709b7f82c2827124b0c8ebae5d4808bc2d9d478c8c05ebfba2",
       "size": 217,
@@ -4143,7 +3068,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/field/FIELD-LOG.template.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/overlay/projects/_template/field/FIELD-LOG.template.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "e685ed32bdaf3bfbc067257ac2153eb8341cb341224401054a5e8a964d47d4be",
       "sha256": "e685ed32bdaf3bfbc067257ac2153eb8341cb341224401054a5e8a964d47d4be",
       "size": 497,
@@ -4160,7 +3085,7 @@
       "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/qa/ACCURACY-REPORT.template.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "profiles/geodesy/overlay/projects/_template/qa/ACCURACY-REPORT.template.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "5111fc5d15ef683d9264cf34932127bc22796c037ccb7e165ae12efa20b971c8",
       "sha256": "5111fc5d15ef683d9264cf34932127bc22796c037ccb7e165ae12efa20b971c8",
       "size": 737,
@@ -4177,7 +3102,7 @@
       "path": "templates/omnicle-1/projects/_template/DELIVERABLES.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/DELIVERABLES.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "0bc15a046dce250c8c8c4b3817fdca33a798ce9826006e6e03a2eff582a2e55f",
       "sha256": "0bc15a046dce250c8c8c4b3817fdca33a798ce9826006e6e03a2eff582a2e55f",
       "size": 150,
@@ -4194,7 +3119,7 @@
       "path": "templates/omnicle-1/projects/_template/MILESTONES.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/MILESTONES.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "b04fe450ef518f3611da5a831b4771766344daeff8869313d23b0bc50167c074",
       "sha256": "b04fe450ef518f3611da5a831b4771766344daeff8869313d23b0bc50167c074",
       "size": 107,
@@ -4211,7 +3136,7 @@
       "path": "templates/omnicle-1/projects/_template/PROJECT.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/PROJECT.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "0f6a0fa3046494a68a3d843cefa0c9866c575da863a2eb629e5b4b00870fb28e",
       "sha256": "0f6a0fa3046494a68a3d843cefa0c9866c575da863a2eb629e5b4b00870fb28e",
       "size": 528,
@@ -4228,7 +3153,7 @@
       "path": "templates/omnicle-1/projects/_template/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "0cbefeba18c4d4d9c438f271a4e6ac2f80f391c12589567b67088b1fba184c57",
       "sha256": "0cbefeba18c4d4d9c438f271a4e6ac2f80f391c12589567b67088b1fba184c57",
       "size": 1098,
@@ -4245,7 +3170,7 @@
       "path": "templates/omnicle-1/projects/_template/SCOPE.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/SCOPE.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "e67471d8bbf6c3f05caf109027c25a948e714c623415b688159a9274d050995a",
       "sha256": "e67471d8bbf6c3f05caf109027c25a948e714c623415b688159a9274d050995a",
       "size": 176,
@@ -4262,7 +3187,7 @@
       "path": "templates/omnicle-1/projects/_template/data/processed/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/data/processed/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "f4ba8ba1cfcee24b2ac1ba1e62667f2a4f35b3ccedaff7b1a841b5b2fc339514",
       "sha256": "f4ba8ba1cfcee24b2ac1ba1e62667f2a4f35b3ccedaff7b1a841b5b2fc339514",
       "size": 217,
@@ -4279,7 +3204,7 @@
       "path": "templates/omnicle-1/projects/_template/data/raw/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/data/raw/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "6b8bccc7176f00d775a6d2d4dd0fb0fc49af827a604610929458b8d3d50a5a68",
       "sha256": "6b8bccc7176f00d775a6d2d4dd0fb0fc49af827a604610929458b8d3d50a5a68",
       "size": 347,
@@ -4296,7 +3221,7 @@
       "path": "templates/omnicle-1/projects/_template/deliverables/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/deliverables/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "9a2d3e8110d38afce708e9157afa66597496d21a086a900ffa64a6074d195b0c",
       "sha256": "9a2d3e8110d38afce708e9157afa66597496d21a086a900ffa64a6074d195b0c",
       "size": 146,
@@ -4313,7 +3238,7 @@
       "path": "templates/omnicle-1/projects/_template/field/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/field/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "da0322e26a04ffa3609cc6d32fffd41813b49469ee1febaf02285fb0984af96d",
       "sha256": "da0322e26a04ffa3609cc6d32fffd41813b49469ee1febaf02285fb0984af96d",
       "size": 219,
@@ -4330,7 +3255,7 @@
       "path": "templates/omnicle-1/projects/_template/invoicing/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/invoicing/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "b830a5c57ce709a0261059be7dcb0a6cb15a94dec63d9df01fb0f267cbdb6393",
       "sha256": "b830a5c57ce709a0261059be7dcb0a6cb15a94dec63d9df01fb0f267cbdb6393",
       "size": 228,
@@ -4347,7 +3272,7 @@
       "path": "templates/omnicle-1/projects/_template/qa/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "projects/_template/qa/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "fd2aec9238c23c5ecbf9054f7b81fa9a8d5ac561239a104a2e5850d53842b38c",
       "sha256": "fd2aec9238c23c5ecbf9054f7b81fa9a8d5ac561239a104a2e5850d53842b38c",
       "size": 236,
@@ -4364,7 +3289,7 @@
       "path": "templates/omnicle-1/state/cards/LEDGER.tsv",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/cards/LEDGER.tsv",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "06d50fb7ff91f77caac15e0e5b26dee3848941784e14a94da16678b50d9c480f",
       "sha256": "06d50fb7ff91f77caac15e0e5b26dee3848941784e14a94da16678b50d9c480f",
       "size": 31,
@@ -4381,7 +3306,7 @@
       "path": "templates/omnicle-1/state/cards/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/cards/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "eaf4ea1c1d8d647c470af4da476328b2ba3846a4e551231ef77be0da8396d9e2",
       "sha256": "eaf4ea1c1d8d647c470af4da476328b2ba3846a4e551231ef77be0da8396d9e2",
       "size": 356,
@@ -4398,7 +3323,7 @@
       "path": "templates/omnicle-1/state/cards/_template.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/cards/_template.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "88a0262a127e3cf064a58f9312c0de7e9ae15f529d8dd6288690fe08c1f004a7",
       "sha256": "88a0262a127e3cf064a58f9312c0de7e9ae15f529d8dd6288690fe08c1f004a7",
       "size": 543,
@@ -4415,7 +3340,7 @@
       "path": "templates/omnicle-1/state/main/HANDOVER.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/main/HANDOVER.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "a4a9cc17d519076beeaee6d90e1d2119ed17312f6c70c7779496309bbb2f736b",
       "sha256": "a4a9cc17d519076beeaee6d90e1d2119ed17312f6c70c7779496309bbb2f736b",
       "size": 376,
@@ -4432,7 +3357,7 @@
       "path": "templates/omnicle-1/state/main/JOURNAL.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/main/JOURNAL.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "39589db304533d481897d4ca1b32fd1856f1214e6a8de97b0f51653783fa4c9f",
       "sha256": "39589db304533d481897d4ca1b32fd1856f1214e6a8de97b0f51653783fa4c9f",
       "size": 109,
@@ -4449,7 +3374,7 @@
       "path": "templates/omnicle-1/state/main/NOW.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/main/NOW.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "35099ca968a3549870cd754e2ceae1ad9efd38d1d7807ac3da79df2265cff392",
       "sha256": "35099ca968a3549870cd754e2ceae1ad9efd38d1d7807ac3da79df2265cff392",
       "size": 288,
@@ -4466,7 +3391,7 @@
       "path": "templates/omnicle-1/state/main/QUEUE.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/main/QUEUE.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "b4a045a16627f53b70808af32cdf865bcc3279d63a8fa94f1349450e8534e1d8",
       "sha256": "b4a045a16627f53b70808af32cdf865bcc3279d63a8fa94f1349450e8534e1d8",
       "size": 251,
@@ -4483,7 +3408,7 @@
       "path": "templates/omnicle-1/state/main/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/main/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "f8e689ae44a7fa03a31515080143a6784aaf6ca62ca7e9d46fdd822a968dc71d",
       "sha256": "f8e689ae44a7fa03a31515080143a6784aaf6ca62ca7e9d46fdd822a968dc71d",
       "size": 365,
@@ -4500,7 +3425,7 @@
       "path": "templates/omnicle-1/state/programs/_template.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/programs/_template.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "8a91cdb251bc887570e181a153546cc4576e17f440fbd2486daa14e292e0602e",
       "sha256": "8a91cdb251bc887570e181a153546cc4576e17f440fbd2486daa14e292e0602e",
       "size": 250,
@@ -4517,7 +3442,7 @@
       "path": "templates/omnicle-1/state/registry/REGISTRY.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/registry/REGISTRY.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "2ed9d98810402f8ba7b9ff739a9b42188680d5a35a73e1729694246fc1d20e03",
       "sha256": "2ed9d98810402f8ba7b9ff739a9b42188680d5a35a73e1729694246fc1d20e03",
       "size": 871,
@@ -4534,7 +3459,7 @@
       "path": "templates/omnicle-1/state/rules/FACTORY.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/rules/FACTORY.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "e32d2b4dbdbef5f4ee4af912acdb458c36a9ba28830bbc2c414835e23315d9db",
       "sha256": "e32d2b4dbdbef5f4ee4af912acdb458c36a9ba28830bbc2c414835e23315d9db",
       "size": 2192,
@@ -4551,7 +3476,7 @@
       "path": "templates/omnicle-1/state/rules/IMPROVEMENTS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/rules/IMPROVEMENTS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "07d17ae4c47e3282aa7242a2701977f2eba4351dd4f2793769b75523a33fb518",
       "sha256": "07d17ae4c47e3282aa7242a2701977f2eba4351dd4f2793769b75523a33fb518",
       "size": 498,
@@ -4568,7 +3493,7 @@
       "path": "templates/omnicle-1/state/rules/LESSONS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/rules/LESSONS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "59d3a70abc632945f8efc39ec05b36ab127fcbe4c1430a56b0e8ec48bbe87608",
       "sha256": "59d3a70abc632945f8efc39ec05b36ab127fcbe4c1430a56b0e8ec48bbe87608",
       "size": 234,
@@ -4585,7 +3510,7 @@
       "path": "templates/omnicle-1/state/rules/LIMITS.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/rules/LIMITS.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "83ea7e4d255241f98312195a92854099470732895a3a5980242b9fb046250167",
       "sha256": "83ea7e4d255241f98312195a92854099470732895a3a5980242b9fb046250167",
       "size": 973,
@@ -4602,7 +3527,7 @@
       "path": "templates/omnicle-1/state/rules/MISTAKES.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/rules/MISTAKES.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "a480bb59f0581c9f760646b384e0a22dc01301680f8ea40c9f68939d1962e4ba",
       "sha256": "a480bb59f0581c9f760646b384e0a22dc01301680f8ea40c9f68939d1962e4ba",
       "size": 401,
@@ -4619,7 +3544,7 @@
       "path": "templates/omnicle-1/state/rules/MODE",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/rules/MODE",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "629c29cc1fa2ad4a670580ef5ac69edf7906a8c10c57830dbfdd191cd9049e4a",
       "sha256": "629c29cc1fa2ad4a670580ef5ac69edf7906a8c10c57830dbfdd191cd9049e4a",
       "size": 30,
@@ -4636,7 +3561,7 @@
       "path": "templates/omnicle-1/state/rules/STANDING.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/rules/STANDING.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "1b5c91fb27bd722f561860d611a93df2c3fbea2e0415b6c1042f9f036b911d88",
       "sha256": "1b5c91fb27bd722f561860d611a93df2c3fbea2e0415b6c1042f9f036b911d88",
       "size": 422,
@@ -4653,7 +3578,7 @@
       "path": "templates/omnicle-1/state/workers/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/workers/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "f1b758173a0d8f2da95ecba3570ecbadd6ed303c08568c27ebeb069eeeff2d1b",
       "sha256": "f1b758173a0d8f2da95ecba3570ecbadd6ed303c08568c27ebeb069eeeff2d1b",
       "size": 327,
@@ -4670,7 +3595,7 @@
       "path": "templates/omnicle-1/state/workers/results/.gitkeep",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "state/workers/results/.gitkeep",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "size": 0,
@@ -4687,7 +3612,7 @@
       "path": "templates/omnicle-1/tools/guards/README.md",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "tools/guards/README.md",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "269842b95f2942588e8be374297ec8a5e5ca62aaf34656dfd4525c5ae0c54be6",
       "sha256": "269842b95f2942588e8be374297ec8a5e5ca62aaf34656dfd4525c5ae0c54be6",
       "size": 1218,
@@ -4704,7 +3629,7 @@
       "path": "templates/omnicle-1/tools/guards/check-card.sh",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "tools/guards/check-card.sh",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "273fa60a44cbe8667f291656e251e01d0fc392ba5c301c0f7bb42f066bd78047",
       "sha256": "273fa60a44cbe8667f291656e251e01d0fc392ba5c301c0f7bb42f066bd78047",
       "size": 1319,
@@ -4721,7 +3646,7 @@
       "path": "templates/omnicle-1/tools/guards/check-placeholders.sh",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "tools/guards/check-placeholders.sh",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "7b93e65631421a1cd4c659acecc9ecd455423b89d6d3f342cce979aa37006a01",
       "sha256": "7b93e65631421a1cd4c659acecc9ecd455423b89d6d3f342cce979aa37006a01",
       "size": 794,
@@ -4738,7 +3663,7 @@
       "path": "templates/omnicle-1/tools/guards/check-raw-immutable.sh",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "tools/guards/check-raw-immutable.sh",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "fd7f4854b991cdaf771ff48d62e4258e9ccbc096f72ccb92e1dd9003b31ca0bc",
       "sha256": "fd7f4854b991cdaf771ff48d62e4258e9ccbc096f72ccb92e1dd9003b31ca0bc",
       "size": 1011,
@@ -4755,7 +3680,7 @@
       "path": "templates/omnicle-1/tools/guards/check-structure.sh",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "tools/guards/check-structure.sh",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "5d629c0caed4869376d0c8a7a8724f72c7a631881650f734f806b1a9a0a844f7",
       "sha256": "5d629c0caed4869376d0c8a7a8724f72c7a631881650f734f806b1a9a0a844f7",
       "size": 1194,
@@ -4772,7 +3697,7 @@
       "path": "templates/omnicle-1/tools/guards/test-guards.sh",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "tools/guards/test-guards.sh",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "ebca62d2c1dc9d315d4ee844b53fa6fc5c0ba2e3dbe7e9e583b10c6a7b6c62d0",
       "sha256": "ebca62d2c1dc9d315d4ee844b53fa6fc5c0ba2e3dbe7e9e583b10c6a7b6c62d0",
       "size": 2370,
@@ -4789,7 +3714,7 @@
       "path": "templates/omnicle-1/tools/privacy-scan.sh",
       "sourceRepository": "Eris-Margeta/omnicle-template",
       "sourcePath": "tools/privacy-scan.sh",
-      "sourceRevision": "58303915225f7dd2acb2e6b2d0ee9d8094e10aee",
+      "sourceRevision": "6406c62eb075b18fa20d5f9b659bd5476e715d34",
       "sourceSha256": "84b9d1e3cb420592cb0e4926a85263778d144f2f097bfdbbeae76acd32457f4d",
       "sha256": "84b9d1e3cb420592cb0e4926a85263778d144f2f097bfdbbeae76acd32457f4d",
       "size": 2939,
@@ -4889,7 +3814,7 @@
     {
       "path": "assets/brand/logo-black.svg",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourcePath": "assets/brand/logo-black.svg",
       "sourceSha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
       "sha256": "cef322e1bfb791257622a4dfddbdbdd5036e1f2ba6ad50c757b6707f193d9901",
@@ -4899,7 +3824,7 @@
     {
       "path": "assets/brand/logo-white.svg",
       "sourceRepository": "Eris-Margeta/mdaai-template-1",
-      "sourceRevision": "3263e95a30dee5c1699568f9f5bf8e493208d3b1",
+      "sourceRevision": "fc615e9e7aa646f614229821cf1f6d322f3f9ca9",
       "sourcePath": "assets/brand/logo-white.svg",
       "sourceSha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",
       "sha256": "11af95fd5bfcfae955139d6b44aff606798bcf99dc0e2147bc2c1d852c700b8d",

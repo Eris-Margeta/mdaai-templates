@@ -7,15 +7,21 @@ import sys
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import install_command
+
 ROOT = Path(__file__).resolve().parents[1]
 
-def safe_path(root, name):
+def template_ids(root):
+    return [t['id'] for t in json.loads((root / 'templates.json').read_text())['templates']]
+
+def safe_path(root, name, ids=None):
     p = PurePosixPath(name)
     if not isinstance(name, str) or '\\' in name or p.is_absolute() or '..' in p.parts or str(p) != name:
         raise ValueError('unsafe path')
     if p.name.casefold() == 'claude.md':
         raise ValueError('provider-specific entry payload is not allowed')
-    if len(p.parts) < 3 or p.parts[:2] not in [('templates', 'mdaai-1'), ('templates', 'mdaai-2'), ('templates', 'omnicle-1')]:
+    if len(p.parts) < 3 or p.parts[0] != 'templates' or p.parts[1] not in (template_ids(ROOT) if ids is None else ids):
         raise ValueError('path outside allowlisted template')
     target = root
     for part in p.parts:
@@ -49,6 +55,20 @@ def link_inventory(root, manifest):
                         missing.append({'path': f['path'], 'line': number, 'target': target})
     return sorted(missing, key=lambda e: (e['path'], e['line'], e['target']))
 
+def check_release(root, template):
+    """The index entry repeats the template's own identity, version and install command."""
+    base = root / 'templates' / template['id']
+    identity = json.loads((base / 'TEMPLATE-IDENTITY.json').read_text())
+    if not template['templateVersion'] == identity['releaseVersion'] == (base / 'VERSION').read_text().strip():
+        raise ValueError(template['id'] + ': templateVersion, TEMPLATE-IDENTITY.json and VERSION differ')
+    for field in install_command.FIELDS:
+        if identity.get(field) != template.get(field):
+            raise ValueError(template['id'] + ': ' + field + ' differs from TEMPLATE-IDENTITY.json')
+    try:
+        install_command.check_template(template, required=True)
+    except ValueError as error:
+        raise ValueError(template['id'] + ': ' + str(error)) from error
+
 def validate(root=ROOT):
     catalog = json.loads((root / 'templates.json').read_text())
     provenance = json.loads((root / 'export-manifest.json').read_text())
@@ -56,7 +76,8 @@ def validate(root=ROOT):
     assert catalog['repository'] == 'Eris-Margeta/mdaai-templates'
     assert 1 <= len(provenance['files']) <= 500
     assert catalog['catalogVersion'] == (root / 'VERSION').read_text().strip()
-    assert [t['id'] for t in catalog['templates']] == ['mdaai-1', 'mdaai-2', 'omnicle-1']
+    ids = [t['id'] for t in catalog['templates']]
+    assert ids and len(set(ids)) == len(ids) and all(re.fullmatch('[a-z0-9]+(?:-[a-z0-9]+)*', i) for i in ids)
     entries = {e['path']: e for e in provenance['files']}
     assert len(entries) == len(provenance['files'])
     seen = set()
@@ -64,11 +85,12 @@ def validate(root=ROOT):
         assert re.fullmatch('[0-9a-f]{40}', template['source']['revision'])
         paths = [f['path'] for f in template['files']]
         assert paths == sorted(paths) and template['entrypoint'] in paths
+        check_release(root, template)
         for file in template['files']:
             name = file['path']
             assert name not in seen
             seen.add(name)
-            target = safe_path(root, name)
+            target = safe_path(root, name, ids)
             assert name.startswith('templates/' + template['id'] + '/')
             assert target.is_file()
             b = target.read_bytes()

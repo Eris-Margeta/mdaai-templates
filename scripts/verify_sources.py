@@ -1,15 +1,20 @@
 import hashlib,json,re,urllib.request
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-def expected_repo(i):
- return "Eris-Margeta/omnicle-template" if i=="omnicle-1" else "Eris-Margeta/mdaai-template-"+i.split("-")[-1]
+def tag_commit(repo,version):
+ "Commit of the release tag as GitHub serves it; annotated tags are peeled."
+ url="https://github.com/"+repo+".git/info/refs?service=git-upload-pack"
+ text=urllib.request.urlopen(url,timeout=30).read().decode()
+ ref=re.escape("refs/tags/v"+version)
+ found=re.search("([0-9a-f]{40}) "+ref+r"\^\{\}\n",text) or re.search("([0-9a-f]{40}) "+ref+r"\n",text)
+ return found and found[1]
 
 def validate_registration(t):
  assert set(t["source"]) == {"repository", "revision"}
- assert re.fullmatch("mdaai-[12]|omnicle-1", t["id"])
- assert t["source"]["repository"] == expected_repo(t["id"])
+ assert re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", t["id"])
+ assert re.fullmatch("Eris-Margeta/[A-Za-z0-9_.-]+", t["source"]["repository"])
  assert re.fullmatch("[0-9a-f]{40}",t["source"]["revision"])
- assert t["license"]=="Apache-2.0" and (t["id"].startswith("omnicle") or t["pythonVersion"]=="3.13.14")
+ assert t["license"]=="Apache-2.0" and t.get("pythonVersion","3.13.14")=="3.13.14"
  assert len({e["path"] for e in t["files"]})==len(t["files"])
  for e in t["files"]:
   assert Path(e["path"]).name.casefold() != "claude.md"
@@ -23,8 +28,7 @@ def verify():
   validate_registration(t)
   assert t['id'] not in seen;seen.add(t['id'])
   repo=t['source']['repository'];rev=t['source']['revision']
-  assert repo==expected_repo(t['id'])
-  assert re.fullmatch('[0-9a-f]{40}',rev) and t['license']=='Apache-2.0' and (t['id'].startswith('omnicle') or t['pythonVersion']=='3.13.14')
+  assert tag_commit(repo,t['templateVersion'])==rev, t['id']+': release tag v'+t['templateVersion']+' is not the pinned commit'
   for e in t['files']:
    path=e['path'].removeprefix('templates/'+t['id']+'/')
    assert '..' not in Path(path).parts and not Path(path).is_absolute()

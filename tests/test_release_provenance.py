@@ -12,7 +12,7 @@ class ReleaseProvenanceTests(unittest.TestCase):
         manifest = json.loads((ROOT/'export-manifest.json').read_text())
         entries = {e['path']: e for e in manifest['files']}
         for template in catalog['templates']:
-            self.assertIn(template['templateVersion'], ['1.0.1','2.0.1','0.1.0','0.1.1'])
+            self.assertRegex(template['templateVersion'], r'^[0-9]+\.[0-9]+\.[0-9]+$')
             for f in template['files']:
                 e = entries[f['path']]
                 self.assertEqual(e['sourceRepository'], template['source']['repository'])

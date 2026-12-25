@@ -16,7 +16,7 @@ Reviewed, versioned governance-file bundles by **Eris Margeta Kurdali**: **MDAAI
 
 ## Protocol ≠ template
 
-The standalone protocol, named templates, constitution/internal revisions, catalog and website have independent versions. MDAAI 1.0 releases **1.0.1**; MDAAI 2.0 portable releases **2.0.1**. These are public package identities, not upstream tags or automatic laboratory VERSION inheritance.
+The standalone protocol, named templates, constitution/internal revisions, catalog and website have independent versions. Each template's current release is its `templateVersion` in `templates.json`. These are public package identities, not upstream tags or automatic laboratory VERSION inheritance.
 
 The **protocol** is the method and rules governing work, evidence, decisions and improvement. A **template** is a particular set of files implementing those rules in a repository. Templates can evolve through reviewed changes, manually or with an assistant, under the applicable protocol. Catalog updates do not authorize rewriting downstream repositories.
 

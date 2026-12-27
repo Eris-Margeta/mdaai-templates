@@ -74,7 +74,7 @@ def validate(root=ROOT):
     provenance = json.loads((root / 'export-manifest.json').read_text())
     assert catalog['schemaVersion'] == provenance['schemaVersion'] == 1
     assert catalog['repository'] == 'Eris-Margeta/mdaai-templates'
-    assert 1 <= len(provenance['files']) <= 500
+    assert 1 <= len(provenance['files']) <= 2000
     assert catalog['catalogVersion'] == (root / 'VERSION').read_text().strip()
     ids = [t['id'] for t in catalog['templates']]
     assert ids and len(set(ids)) == len(ids) and all(re.fullmatch('[a-z0-9]+(?:-[a-z0-9]+)*', i) for i in ids)

@@ -1,0 +1,11 @@
+[Unit]
+Description=MDAAI-HQ hold-check: every 10 minutes, each opening is one inbox line HOLD-ENDED
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+AccuracySec=30s
+Unit=mdaai-hold-check.service
+
+[Install]
+WantedBy=timers.target

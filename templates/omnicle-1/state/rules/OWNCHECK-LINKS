@@ -1,0 +1,12 @@
+# Parts a tree needs for its own check although git does not hold them. Read by bin/main-ops/cardgate.py. 6 columns, none empty.
+# The check runs in a fresh copy of the card's commit. A part listed here is linked into it; when it is not there, the card
+# gets WHY:OWNCHECK-SETUP with the path, and not a red test.
+#   repo    path of the main checkout
+#   path    where the tree expects the part; ../x = beside the checkout
+#   source  folder to link, seen from repo; {pin12} = the first 12 signs of the pin; "-" = never linked, only named
+#   pin     <toml file of the tree>:<key.key> with a full commit id; "-" with source "-"
+#   proof   git-tree:<git directory that holds that commit>; "-" with source "-"
+#   why     who needs it and how to get it
+# repo	path	source	pin	proof	why
+# /opt/mdaai/work/my-app	vendor/engine	vendor/.pinned/engine-{pin12}	versions.toml:engine.commit	git-tree:/opt/mdaai/work/mirrors/engine.git	the build compiles against it; get it with tools/fetch-engine
+# /opt/mdaai/work/my-app	data-local	-	-	-	the browser tests copy it as start data

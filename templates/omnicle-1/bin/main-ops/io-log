@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# io-log: Keeps a record of which job uses the disks and processors.
+"""io-log: which job uses the disks and the processors of host-main, on record.
+
+  io-log run            the loop (ops/host-main/io-log/mdaai-io-log.service): once a minute the ten jobs with the most disk
+                        operations and the ten with the most processor time -> state/io/<YYYY-MM-DD>.tsv; days older than
+                        14 days are removed. A job above 6 cores or 300 disk operations a second for 10 minutes in a row
+                        gets one inbox line (again only after it was below, or after 60 minutes).
+  io-log once [S]       one sample over S seconds (default 60) into the same file, then end
+  io-log top [MINUTES]  sums of the last MINUTES (default 60) per job
+
+Columns: time (local, ISO), kind (io|cpu), io pressure avg60 %, seconds, job, read ops, write ops, read bytes, written
+bytes, processor seconds (all sums over the seconds of the row). A job = a cgroup leaf that is a .service or .scope; its
+numbers come from io.stat and cpu.stat, no other program is started. A job that ends inside a minute is counted up to the
+last sample before its end. Only whole disks count (sd*, nvme*n*, vd*), so nothing is counted twice through md or dm.
+Env (tests): IO_LOG_CGROUP IO_LOG_DIR IO_LOG_INBOX IO_LOG_SECONDS IO_LOG_DISKS IO_LOG_KEEP_DAYS IO_LOG_NAME_MINUTES
+IO_LOG_CORES IO_LOG_OPS IO_LOG_ROUNDS
+"""
+
+import os
+import re
+import sys
+import time
+
+ENV = os.environ
+ROOT = ENV.get("MDAAI_ROOT", "/opt/mdaai/hq")
+CGROUP = ENV.get("IO_LOG_CGROUP", "/sys/fs/cgroup")
+DIR = ENV.get("IO_LOG_DIR", ROOT + "/state/io")
+INBOX = ENV.get("IO_LOG_INBOX", ROOT + "/state/inbox/inbox.tsv")
+SECONDS = float(ENV.get("IO_LOG_SECONDS", "60"))
+KEEP_DAYS = 14
+if ENV.get("IO_LOG_KEEP_DAYS", "").isdigit():
+    KEEP_DAYS = max(KEEP_DAYS, int(ENV["IO_LOG_KEEP_DAYS"]))
+NAME_S = 60 * float(ENV.get("IO_LOG_NAME_MINUTES", "10"))
+CORES = float(ENV.get("IO_LOG_CORES", "6"))
+OPS = float(ENV.get("IO_LOG_OPS", "300"))
+AGAIN_S = 3600
+TOP = 10
+DAY = re.compile(r"(\d{4}-\d\d-\d\d)\.tsv")
+
+
+def disks():
+    if ENV.get("IO_LOG_DISKS"):
+        return set(ENV["IO_LOG_DISKS"].split())
+    out = set()
+    for name in os.listdir("/sys/block"):
+        if re.match(r"(sd|vd|nvme)", name):
+            with open("/sys/block/%s/dev" % name) as f:
+                out.add(f.read().strip())
+    return out
+
+
+def leaves(top):
+    found, stack = [], [(top, None)]
+    inner = set()
+    while stack:
+        d, above = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                subs = [e.name for e in it if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+        if d.endswith((".service", ".scope")):
+            if above:
+                inner.add(above)
+            found.append(d)
+            above = d
+        stack += [(d + "/" + s, above) for s in subs]
+    return [d for d in found if d not in inner]
+
+
+def snap(devs):
+    out = {}
+    for d in leaves(CGROUP):
+        v = [0, 0, 0, 0, 0.0]
+        try:
+            with open(d + "/cpu.stat") as f:
+                v[4] = int(f.readline().split()[1]) / 1e6
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            with open(d + "/io.stat") as f:
+                for ln in f:
+                    p = ln.split()
+                    if p and p[0] in devs:
+                        k = dict(x.split("=", 1) for x in p[1:] if "=" in x)
+                        for i, n in enumerate(("rios", "wios", "rbytes", "wbytes")):
+                            v[i] += int(k.get(n, 0))
+        except (OSError, ValueError):
+            pass
+        out[d] = v
+    return out
+
+
+def diff(a, b):
+    out = {}
+    for d, v in b.items():
+        old = a.get(d, [0] * 5)
+        if any(x < y for x, y in zip(v, old)):
+            old = [0] * 5
+        w = [x - y for x, y in zip(v, old)]
+        if any(w):
+            out[d] = w
+    return out
+
+
+def pressure():
+    try:
+        with open("/proc/pressure/io") as f:
+            return f.read().split("avg60=")[1].split()[0]
+    except (OSError, IndexError):
+        return "-"
+
+
+def write(used, secs, now):
+    by_io = sorted((d for d in used if used[d][0] + used[d][1]), key=lambda d: -sum(used[d][:2]))
+    by_cpu = sorted((d for d in used if used[d][4] > 0), key=lambda d: -used[d][4])
+    t, p = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)), pressure()
+    text = ""
+    for kind, names in (("io", by_io), ("cpu", by_cpu)):
+        for d in names[:TOP]:
+            w = used[d]
+            job = re.sub(r"\s", "_", d.rsplit("/", 1)[1])
+            text += "%s\t%s\t%s\t%.0f\t%s\t%d\t%d\t%d\t%d\t%.2f\n" % (t, kind, p, secs, job, *w)
+    os.makedirs(DIR, exist_ok=True)
+    with open("%s/%s.tsv" % (DIR, t[:10]), "a") as f:
+        f.write(text)
+
+
+def prune(now):
+    oldest = time.strftime("%Y-%m-%d", time.localtime(now - KEEP_DAYS * 86400))
+    for name in os.listdir(DIR):
+        m = DAY.fullmatch(name)
+        if m and m[1] < oldest:
+            os.unlink(os.path.join(DIR, name))
+
+
+def name_heavy(used, secs, now, above, said):
+    seen = set()
+    for d, w in used.items():
+        for what, rate, limit in (
+            ("cores", w[4] / secs, CORES),
+            ("ops", (w[0] + w[1]) / secs, OPS),
+        ):
+            if rate <= limit:
+                continue
+            k = (d, what)
+            seen.add(k)
+            a = above.setdefault(k, [0.0, 0.0])
+            a[0] += secs
+            a[1] += rate * secs
+            if a[0] < NAME_S * 0.99 or now - said.get(k, -AGAIN_S) < AGAIN_S:
+                continue
+            said[k] = now
+            unit = "processor cores" if what == "cores" else "disk operations a second"
+            line = (
+                "HEAVY-JOB %s uses %.1f %s on host-main for %.0f min (limit %.0f); see: bin/main-ops/io-log top 15"
+                % (d.rsplit("/", 1)[1], a[1] / a[0], unit, a[0] / 60, limit)
+            )
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+            try:
+                with open(INBOX, "a") as f:
+                    f.write(
+                        "%s\tio-log\theavy-%s\tALARM\t-\t%s\t%s/%s.tsv\n"
+                        % (stamp, d.rsplit("/", 1)[1], line, DIR, stamp[:10])
+                    )
+            except OSError as e:
+                print("io-log: inbox: %s" % e, file=sys.stderr, flush=True)
+    for k in [k for k in above if k not in seen]:
+        del above[k]
+        said.pop(k, None)
+
+
+def loop(rounds, secs):
+    devs, above, said = disks(), {}, {}
+    a, t = snap(devs), time.monotonic()
+    while rounds:
+        time.sleep(max(0.0, secs - (time.monotonic() - t)))
+        b, n = snap(devs), time.monotonic()
+        used, span, now = diff(a, b), max(n - t, 0.001), time.time()
+        try:
+            write(used, span, now)
+            prune(now)
+        except OSError as e:
+            print("io-log: %s" % e, file=sys.stderr, flush=True)
+        name_heavy(used, span, now, above, said)
+        a, t, rounds = b, n, rounds - 1
+
+
+def top(minutes):
+    now = time.time()
+    first = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - minutes * 60))
+    sums, times = {}, {}
+    names = sorted(n for n in (os.listdir(DIR) if os.path.isdir(DIR) else []) if DAY.fullmatch(n))
+    for name in names:
+        if name[:10] < first[:10]:
+            continue
+        with open(os.path.join(DIR, name)) as f:
+            for ln in f:
+                p = ln.rstrip("\n").split("\t")
+                if len(p) != 10 or p[0] < first:
+                    continue
+                times[p[0]] = float(p[3])
+                sums.setdefault(p[4], {})[p[0]] = [float(x) for x in p[5:]]
+    if not times:
+        print("io-log: nothing on record in the last %g minutes (%s)" % (minutes, DIR))
+        return 1
+    span = sum(times.values())
+    rows = [(j, [sum(c) for c in zip(*m.values())]) for j, m in sums.items()]
+    print("last %g min, %d samples, %.0f s on record" % (minutes, len(times), span))
+    for title, key in (("DISK", lambda r: -(r[1][0] + r[1][1])), ("PROCESSOR", lambda r: -r[1][4])):
+        print(
+            "%s\n%10s %10s %9s %9s %9s %7s  job"
+            % (title, "read ops", "write ops", "ops/s", "read MB", "write MB", "cores")
+        )
+        for j, w in sorted(rows, key=key)[:TOP]:
+            print(
+                "%10d %10d %9.1f %9.0f %9.0f %7.2f  %s"
+                % (w[0], w[1], (w[0] + w[1]) / span, w[2] / 1e6, w[3] / 1e6, w[4] / span, j)
+            )
+    return 0
+
+
+def main(a):
+    try:
+        if a[:1] == ["run"] and len(a) == 1:
+            loop(int(ENV.get("IO_LOG_ROUNDS", "-1")), SECONDS)
+            return 0
+        if a[:1] == ["once"] and len(a) <= 2:
+            loop(1, float(a[1]) if len(a) == 2 else SECONDS)
+            return 0
+        if a[:1] == ["top"] and len(a) <= 2:
+            return top(float(a[1]) if len(a) == 2 else 60.0)
+    except ValueError:
+        pass
+    print(__doc__, file=sys.stderr)
+    return 64
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (KeyboardInterrupt, BrokenPipeError):
+        sys.exit(130)

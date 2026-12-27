@@ -1,0 +1,7 @@
+[Unit]
+Description=cards that wait for a folder, every 2 minutes
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=2min
+[Install]
+WantedBy=timers.target

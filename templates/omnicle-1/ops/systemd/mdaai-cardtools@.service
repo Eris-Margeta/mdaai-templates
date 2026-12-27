@@ -1,0 +1,10 @@
+[Unit]
+Description=mdaai card tools connection %i
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/opt/mdaai/hq/bin/main-ops/cardtools-serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStopSec=10

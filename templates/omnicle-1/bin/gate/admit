@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+# admit: checks the cards of a queue file before any of them starts: repository, branch, files, goal,
+# check, models.
+# Run by hand or by a queue runner with the queue file; state/rules/ADMIT.json holds the allowed
+# models and protected files.
+# Without it, a card without a check or with a protected file can start.
+"""admit QUEUE.json [--item ID]: pre-launch admission for ungoverned queue items. Exit 0 ADMIT, 3 REFUSED.
+Root override: env ADMIT_ROOT (repos.tsv, machines.tsv, banned.tsv, HOLD-DISK, lanes/*/LOG.md, policy.json)."""
+
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from r2_evidence import admission
+
+
+from _summary import summary
+
+with summary() as verdict:
+    import sys
+
+    if sys.argv[1:] == ["--help"]:
+        print(__doc__ or "Usage: safe-kill [--unit UNIT | -SIGNAL PID ...]")
+        verdict.counts = "checks=0"
+        sys.exit(0)
+    import csv, json, os, re, subprocess, sys, time
+    from pathlib import Path
+
+    ROOT = Path(os.environ.get("ADMIT_ROOT", "/opt/mdaai/hq"))
+    REAL = Path("/opt/mdaai/hq")
+
+    def tsv(p):
+        try:
+            return list(csv.DictReader(open(p), delimiter="\t"))
+        except OSError:
+            return []
+
+    def event(verdict, ms, reason):
+        try:
+            subprocess.run(
+                [str(REAL / "bin/gate/gate-event"), "admit", verdict, str(ms), reason[:200]],
+                capture_output=True,
+                timeout=10,
+            )
+        except Exception:
+            pass
+
+    def main():
+        a = sys.argv[1:]
+        only = a[a.index("--item") + 1] if "--item" in a else None
+        items = json.load(open(a[0]))
+        repos = {r["repo"]: r for r in tsv(ROOT / "state/repos.tsv")}
+        forb = [m["host"] for m in tsv(ROOT / "state/machines.tsv") if m.get("forbidden") == "true"]
+        banned = tsv(ROOT / "state/gates/banned.tsv")
+        rules = ROOT / "state/rules/ADMIT.json"
+        _pp = json.load(open(rules if rules.exists() else REAL / "state/rules/ADMIT.json"))
+        allow = set(_pp["models_allowlist"])
+        logs = "".join(p.read_text(errors="replace") for p in (ROOT / "lanes").glob("*/LOG.md"))
+        ids = [i.get("id") for i in items]
+        hold = (ROOT / "state/gates/HOLD-DISK").exists()
+        rc = 0
+        for it in items:
+            if only and it.get("id") != only:
+                continue
+            t0, iid, why = time.time(), it.get("id", "?"), []
+            r, goal = repos.get(it.get("repo")), it.get("goal") or ""
+            try:
+                worktree = Path(it.get("worktree") or (ROOT / r["path"] if r else ROOT))
+                revision = subprocess.run(
+                    ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                )
+                if revision.returncode:
+                    raise ValueError("cannot resolve admission base")
+                admission(
+                    {
+                        "ID": iid,
+                        "TITLE": it.get("title", ""),
+                        "REPO": it.get("repo"),
+                        "DO": goal,
+                        "CHECK": it.get("check", ""),
+                        "scope": it.get("scope", []),
+                        "base": revision.stdout.strip(),
+                    },
+                    worktree,
+                )
+            except (ValueError, KeyError, TypeError, OSError) as e:
+                why.append(str(e))
+            if ids.count(iid) > 1:
+                why.append("duplicate id in queue")
+            if re.search(r"\bDID %s:" % re.escape(iid), logs):
+                why.append("already DID in a lane LOG")
+            if not r:
+                why.append("repo not in repos.tsv")
+            if it.get("branch") != f"ug/{iid}":
+                why.append(f"branch != ug/{iid}")
+            sc = it.get("scope") or []
+            if not sc:
+                why.append("scope empty")
+            elif any(s.startswith("/") or ".." in Path(s).parts for s in sc):
+                why.append("scope absolute or contains ..")
+            import fnmatch
+
+            _prot = [
+                s
+                for s in sc
+                if any(fnmatch.fnmatch(s, g) for g in _pp["protected"])
+                and not any(fnmatch.fnmatch(s, g) for g in _pp["docs_ok"])
+            ]
+            if _prot and not it.get("allow_protected"):
+                why.append(
+                    "scope touches protected path(s) without allow_protected: " + ", ".join(_prot)
+                )
+            if (
+                r
+                and r["full_gate"] not in (it.get("gate") or "")
+                and not it.get("gate_partial_reason")
+            ):
+                why.append(f"gate lacks {r['full_gate']}")
+            if len(goal) < 200:
+                why.append("goal shorter than 200 chars")
+            if not re.search(r"^CHECK:", goal, re.M):
+                why.append("goal has no CHECK: line")
+            for b in banned:
+                if b["repo"] == it.get("repo") and re.search(b["regex"], goal):
+                    why.append("banned: " + b["reason"])
+            bad = [m for m in it.get("models", []) if m not in allow]
+            if bad:
+                why.append("model not allowlisted: " + ",".join(bad))
+            for h in forb:
+                if re.search(r"\b%s\b" % re.escape(h), goal, re.I):
+                    why.append(f"goal mentions forbidden host {h}")
+            if hold:
+                why.append("HOLD-DISK present")
+            ms = int((time.time() - t0) * 1000)
+            if why:
+                rc = 3
+                print(f"REFUSED {iid}: {'; '.join(why)}")
+            else:
+                print(f"ADMIT {iid}")
+            event("refuse" if why else "pass", ms, "; ".join(why) or iid)
+        sys.exit(rc)
+
+    if __name__ == "__main__":
+        main()

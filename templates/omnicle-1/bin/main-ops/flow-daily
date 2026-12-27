@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+# flow-daily: runs the long checks of each repository once a day on its last green commit.
+# Started by a timer at 22:00; the command stands in the daily column of state/rules/FLOW.tsv.
+# Without it, slow checks hold up every landing, or nobody runs them.
+"""flow-daily: the long checks run once a day on the last green tree.
+
+  flow-daily run <repo>          the `daily` command of the repo's row in state/rules/FLOW.tsv, on the last green base,
+                                 through bg and the thread door. rc 0 green, 1 red, 75 no verdict.
+  flow-daily run-all             `run` for every fast repo that has a command, one after another
+  flow-daily ok <repo> <commit>  rc 0 only when that commit's tree is the tree of the green daily; else 1 and why.
+                                 A release, a tag or a public push asks this first.
+  flow-daily --install           user timer mdaai-flow-daily (22:00, run-all), prints the row for state/fleet/REGISTRY.md
+
+<repo> = the path in FLOW.tsv or its folder name. Last green base = the newest commit of the base branch whose tree a
+train check passed (state/autoland/batch); a repo without a train check has a check per card, so its base tip.
+Records: state/flow/<name>.daily = the last green run (replaced only by a newer green one), <name>.daily.red = the last
+red one. Red: one inbox line and state/out/flow/daily-<name>.md (failed items, cards merged since the last green that
+touched their files). Logs: state/out/flow/daily/, 14 days, the green record's log always stays.
+Test hooks: FLOW_ROOT, FLOW_DAILY_BG, FLOW_DAILY_DOOR, FLOW_DAILY_TMP, FLOW_UNIT_DIR, FLOW_SYSTEMCTL."""
+
+import datetime
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import autoland_blame as BL
+
+ROOT = Path(os.environ.get("FLOW_ROOT") or HERE.parents[1])
+BG = os.environ.get("FLOW_DAILY_BG") or str(HERE / "bg")
+DOOR = shlex.split(os.environ.get("FLOW_DAILY_DOOR") or str(HERE / "fair-yield"))
+TMP = Path(os.environ.get("FLOW_DAILY_TMP") or "/opt/mdaai/work/tmp/flow-daily")
+OUT = ROOT / "state/out/flow"
+UNIT = "mdaai-flow-daily"
+KEEP = 14 * 86400
+NO_VERDICT = (75, 124, 126, 127, 130, 137, 143)
+
+
+def rows():
+    out = []
+    for ln in (ROOT / "state/rules/FLOW.tsv").read_text().splitlines():
+        if not ln.strip() or ln.startswith("#"):
+            continue
+        c = ln.split("\t") + [""] * 8
+        out.append({"repo": c[0], "road": c[1], "check": c[5].strip(), "daily": c[7].strip()})
+    return out
+
+
+def row_of(name):
+    for r in rows():
+        if name.rstrip("/") in (r["repo"], Path(r["repo"]).name):
+            return r
+    return None
+
+
+def git(repo, *args):
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def record(path):
+    try:
+        d = json.loads(path.read_text())
+        return d if all(d[k] for k in ("tree", "commit", "verdict", "log", "time")) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def put(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def paths(name):
+    d = ROOT / "state/flow"
+    return d / (name + ".daily"), d / (name + ".daily.red")
+
+
+def gitdir(repo):
+    if git(repo, "rev-parse", "--git-dir") is not None:
+        return repo
+
+    def find(x):
+        if isinstance(x, dict) and x.get("workdir") == repo and x.get("mirror"):
+            return x["mirror"]
+        for v in x.values() if isinstance(x, dict) else x if isinstance(x, list) else []:
+            m = find(v)
+            if m:
+                return m
+        return None
+
+    try:
+        return find(json.loads((ROOT / "ops/examplelib-places.json").read_text())) or repo
+    except (OSError, ValueError):
+        return repo
+
+
+def green_base(row):
+    repo = gitdir(row["repo"])
+    base = (
+        "origin/develop" if git(repo, "rev-parse", "-q", "--verify", "origin/develop") else "HEAD"
+    )
+    if not row["check"]:
+        sha = git(repo, "rev-parse", base + "^{commit}")
+        return (sha, None) if sha else (None, "the base of %s cannot be read" % repo)
+    green = set()
+    for f in (ROOT / "state/autoland/batch").rglob("*.json"):
+        try:
+            b = json.loads(f.read_text())
+            if b["repo"] != row["repo"]:
+                continue
+            for run in b["runs"]:
+                if run.get("state") == "green":
+                    green.add(run["prefix"][run["set"][-1]][1])
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            continue
+    for ln in (
+        git(repo, "log", "--first-parent", "-n", "2000", "--format=%H %T", base) or ""
+    ).splitlines():
+        sha, tree = ln.split()
+        if tree in green:
+            return sha, None
+    return None, "no commit of %s has a tree that a train check passed" % base
+
+
+def checkout(repo, name, commit):
+    wt = TMP / name
+    if not (wt / ".git").exists():
+        TMP.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(repo), str(wt)])
+        if r.returncode:
+            return None
+    return wt if git(wt, "checkout", "-q", "-f", "--detach", commit) is not None else None
+
+
+def exec_(name, wt, log, rcfile, cmd):
+    os.environ.pop("CI_LOCAL_PRIO", None)
+    with open(log, "w") as f:
+        rc = None
+        if rc is None:
+            ask = [*DOOR, "ask", "host-main", "daily-" + name, "--threads", "4"]
+            ask += ["--pid", str(os.getpid()), "--wait", "14400"]
+            r = subprocess.run(ask, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            said = r.stdout.split()
+            if r.returncode or len(said) != 3 or said[0] != "yes":
+                f.write("no threads (rc=%d): %s\n" % (r.returncode, r.stdout.strip()[:300]))
+                rc = 75
+            elif said[2] != "-":
+                os.environ["FAIR_GRANT"] = said[2]
+        if rc is None:
+            f.flush()
+            rc = subprocess.run(
+                ["bash", "-c", cmd], cwd=wt, stdin=subprocess.DEVNULL, stdout=f, stderr=f
+            ).returncode
+    put(Path(rcfile), "%d\n" % rc)
+    return rc
+
+
+def failed_items(log, tree, rc):
+    text = Path(log).read_text(errors="replace")
+    out = {}
+    for path, ln in BL.failed_in_text(text).items():
+        out[path] = ln
+    known = set(tree)
+    for m in re.finditer(r"^FAIL (\S+)$", text, re.M):
+        if m[1] in known:
+            out.setdefault(m[1], m[0])
+    if not out:
+        tail = [x for x in text.splitlines() if x.strip()][-1:]
+        out["the daily command (rc=%d)" % rc] = (tail[0] if tail else "no output")[:300]
+    return out
+
+
+def card_files(repo, since, commit):
+    out = {}
+    log = (
+        git(repo, "log", "--first-parent", "--merges", "--format=%H %s", "%s..%s" % (since, commit))
+        or ""
+    )
+    for ln in log.splitlines():
+        sha, _, subject = ln.partition(" ")
+        m = re.search(r"card/([A-Za-z0-9._-]+)", subject)
+        if m:
+            files = git(repo, "diff", "--name-only", sha + "^1", sha) or ""
+            out.setdefault(m[1], set()).update(files.splitlines())
+    return out
+
+
+def under_test(path):
+    p = Path(path)
+    if not (p.name.startswith("test-") and p.suffix == ".sh"):
+        return []
+    stem = str(p.parent / p.name[5:-3])
+    return [stem, stem + ".py", stem + ".sh"]
+
+
+def report_red(row, name, rec, green, rc):
+    repo = gitdir(row["repo"])
+    tree = (git(repo, "ls-tree", "-r", "--name-only", rec["commit"]) or "").splitlines()
+    items = failed_items(rec["log"], tree, rc)
+    files_of = card_files(repo, green["commit"], rec["commit"]) if green else {}
+    md = [
+        "# daily red: %s" % name,
+        "commit %s, tree %s, %s" % (rec["commit"], rec["tree"], rec["time"]),
+        "log %s" % rec["log"],
+        "last green: %s"
+        % (
+            "%s (%s)" % (green["commit"], green["time"])
+            if green
+            else "none yet, so no suspect cards"
+        ),
+        "",
+    ]
+    for item, line in items.items():
+        wanted = {p: line for p in [item, *under_test(item)]}
+        exact, area = BL.suspects(wanted, files_of, tree)
+        md += ["## %s" % item, "    %s" % line]
+        if exact:
+            md.append("cards that touched its files: " + " ".join(exact))
+        elif area:
+            md.append("no card touched its files; same folder: " + " ".join(area))
+        else:
+            md.append("no card since the last green touched its files")
+        md.append("")
+    out = OUT / ("daily-%s.md" % name)
+    put(out, "\n".join(md))
+    inbox("daily-" + name, "DIDNT", rc, "daily red: %s" % " ".join(items)[:300], out)
+
+
+def inbox(ident, verdict, rc, text, path):
+    stamp = datetime.datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC")).strftime("%F %T")
+    f = ROOT / "state/inbox/inbox.tsv"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f, "a") as h:
+        h.write(
+            "%s\tflow-daily\t%s\t%s\trc=%d\t%s\t%s\n"
+            % (stamp, ident, verdict, rc, " ".join(text.split()), path)
+        )
+
+
+def prune(name):
+    green = record(paths(name)[0])
+    keep = {green["log"]} if green else set()
+    for f in (OUT / "daily").glob(name + "-*"):
+        if re.fullmatch(re.escape(name) + r"-\d+\.(log|rc)", f.name) and str(f) not in keep:
+            if time.time() - f.stat().st_mtime > KEEP:
+                f.unlink()
+
+
+def run(arg):
+    row = row_of(arg)
+    if not row or not row["daily"]:
+        print("flow-daily: %s has no daily command in state/rules/FLOW.tsv" % arg)
+        return 1
+    name = Path(row["repo"]).name
+    (ROOT / "state/flow").mkdir(parents=True, exist_ok=True)
+    with open(ROOT / "state/flow" / (name + ".lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("flow-daily: a run of %s is already going" % name)
+            return 75
+        return run_locked(row, name)
+
+
+def run_locked(row, name):
+    repo = gitdir(row["repo"])
+    commit, why = green_base(row)
+    if not commit:
+        print("flow-daily: %s not run: %s" % (name, why))
+        return 75
+    tree = git(repo, "rev-parse", commit + "^{tree}")
+    gp, rp = paths(name)
+    green, red = record(gp), record(rp)
+    if green and green["tree"] == tree and not (red and red["tree"] == tree):
+        print(
+            "flow-daily: %s tree %s is already green (%s), not run again"
+            % (name, tree[:12], green["time"])
+        )
+        return 0
+    wt = checkout(repo, name, commit)
+    if not wt:
+        print("flow-daily: %s not run: no checkout of %s in %s" % (name, commit[:12], TMP / name))
+        return 75
+    ident = "daily-%s-%d" % (name, int(time.time()))
+    stem = OUT / "daily" / ("%s-%d" % (name, time.time_ns()))
+    log, rcfile = Path(str(stem) + ".log"), Path(str(stem) + ".rc")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    hooks = [
+        "FLOW_ROOT=%s" % ROOT,
+        "FLOW_DAILY_DOOR=%s" % shlex.join(DOOR),
+        "PATH=%s" % os.environ.get("PATH", ""),
+    ]
+    job = ["env", *hooks, sys.executable, "-I", str(Path(__file__).resolve()), "--exec"]
+    launched = subprocess.run(
+        [BG, ident, "--", *job, name, str(wt), str(log), str(rcfile), row["daily"]]
+    )
+    if launched.returncode == 0:
+        while subprocess.run([BG, "wait", ident]).returncode == 124:
+            pass
+    try:
+        rc = int(rcfile.read_text())
+    except (OSError, ValueError):
+        rc = 75
+    if rc in NO_VERDICT or rc < 0:
+        inbox(
+            ident,
+            "DIDNT",
+            rc,
+            "daily of %s has no verdict: the command did not run to its end" % name,
+            log,
+        )
+        print("flow-daily: %s no verdict (rc=%d), log %s" % (name, rc, log))
+        return 75
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%FT%TZ")
+    rec = {
+        "tree": tree,
+        "commit": commit,
+        "verdict": "green" if rc == 0 else "red",
+        "log": str(log),
+        "time": now,
+    }
+    if rc == 0:
+        older = green and green["commit"] != commit
+        if not (
+            older and git(repo, "merge-base", "--is-ancestor", commit, green["commit"]) is not None
+        ):
+            put(gp, json.dumps(rec) + "\n")
+        if red and red["tree"] == tree:
+            rp.unlink()
+    else:
+        put(rp, json.dumps(rec) + "\n")
+        report_red(row, name, rec, green, rc)
+    prune(name)
+    print("flow-daily: %s %s at %s, log %s" % (name, rec["verdict"], commit[:12], log))
+    return 0 if rc == 0 else 1
+
+
+def run_all():
+    worst = 0
+    for r in rows():
+        if r["road"] == "fast" and r["daily"]:
+            try:
+                rc = run(r["repo"])
+            except Exception as e:
+                inbox("daily-" + Path(r["repo"]).name, "DIDNT", 2, "flow-daily broke: %r" % e, "-")
+                rc = 2
+            worst = max(worst, rc)
+    return worst
+
+
+def ok(arg, commit):
+    def no(why):
+        print("no: " + why)
+        return 1
+
+    row = row_of(arg)
+    if not row:
+        return no("%s has no row in state/rules/FLOW.tsv" % arg)
+    if not row["daily"]:
+        return no("%s has no daily command in state/rules/FLOW.tsv" % arg)
+    tree = git(gitdir(row["repo"]), "rev-parse", "--verify", "-q", commit + "^{tree}")
+    if not tree:
+        return no("commit %s is not known in %s" % (commit, row["repo"]))
+    gp, rp = paths(Path(row["repo"]).name)
+    green, red = record(gp), record(rp)
+    if not green or green["verdict"] != "green":
+        return no("no readable green daily record (%s)" % gp)
+    if red and red["tree"] == tree:
+        return no("this tree is red in %s, log %s" % (rp, red["log"]))
+    if green["tree"] != tree:
+        return no(
+            "tree %s is not the green one (%s of %s)"
+            % (tree[:12], green["tree"][:12], green["time"])
+        )
+    print("yes: tree %s green %s, log %s" % (tree[:12], green["time"], green["log"]))
+    return 0
+
+
+def install():
+    units = Path(os.environ.get("FLOW_UNIT_DIR") or Path.home() / ".config/systemd/user")
+    systemctl = os.environ.get("FLOW_SYSTEMCTL") or "systemctl"
+    home = Path.home()
+    path = (
+        ":".join(str(home / d) for d in (".cargo/bin", ".local/bin", ".bun/bin"))
+        + ":/usr/local/bin:/usr/bin:/bin"
+    )
+    script = ROOT / "bin/main-ops/flow-daily"
+    put(
+        units / (UNIT + ".service"),
+        "[Unit]\nDescription=flow-daily: the long checks on the last green trees\n\n[Service]\nType=oneshot\n"
+        "Environment=PATH=%s\nExecStart=/usr/bin/python3 -I %s run-all\nTimeoutStartSec=infinity\n"
+        % (path, script),
+    )
+    put(
+        units / (UNIT + ".timer"),
+        "[Unit]\nDescription=flow-daily at 22:00\n\n[Timer]\nOnCalendar=*-*-* 22:00:00\n"
+        "Persistent=true\n\n[Install]\nWantedBy=timers.target\n",
+    )
+    for args in (["daemon-reload"], ["enable", "--now", UNIT + ".timer"]):
+        if subprocess.run([systemctl, "--user", *args]).returncode:
+            print("flow-daily: systemctl %s failed" % " ".join(args))
+            return 2
+    print(
+        "REGISTRY row (state/fleet/REGISTRY.md): host-main | user timer %s.timer (22:00) | %s run-all | "
+        "state/flow/*.daily, state/out/flow/daily/, %s | no port, no secret" % (UNIT, script, TMP)
+    )
+    return 0
+
+
+def main(a):
+    if a[:1] == ["run"] and len(a) == 2:
+        return run(a[1])
+    if a == ["run-all"]:
+        return run_all()
+    if a[:1] == ["ok"] and len(a) == 3:
+        return ok(a[1], a[2])
+    if a == ["--install"]:
+        return install()
+    if a[:1] == ["--exec"] and len(a) == 6:
+        return exec_(*a[1:])
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

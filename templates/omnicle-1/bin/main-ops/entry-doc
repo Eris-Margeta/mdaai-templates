@@ -1,0 +1,1884 @@
+#!/usr/bin/env python3
+# entry-doc: rebuilds the live start document of the main session from the state files.
+# Runs from a timer, when the main session stops, and at handover; also by hand.
+# Without it, a new session starts from stale notes and misses open questions or work.
+"""entry-doc: MAIN's living ENTRY document.
+
+The start prompt is CORE + fixed lines only (byte-stable, cache-friendly). Everything live is DERIVED from files into
+private/main/ENTRY.md (gitignored: it holds owner words), regenerated every 2 min (mdaai-entry-doc.timer), at every MAIN
+Stop when an input changed (bin/gate/entry-stop.py) and at handover (bin/main-handover.sh). MAIN writes only two things by
+hand: decisions (state/main/NOW via bin/main-ops/note) and todos (state/main/QUEUE.md via note --todo/--done).
+
+  entry-doc               regenerate ENTRY.md (+ ENTRY-more.md = the same document uncompressed, + entry-summary.json);
+                          prints 'ENTRY <bytes> B items=<n> level=<l> ms=<t>'
+  entry-doc --print       regenerate and print ENTRY.md
+  entry-doc --gate        handover gate on ENTRY: ENTRY must be < 3 min old and carry every handover-gate MUST-CARRY key
+                          (owner chat verbatim in ENTRY or ENTRY-more.md); UNFILED owner orders refuse. PASS writes the
+                          handover-gate snapshot (handover-gate --start keeps working). --no-snapshot for dry runs.
+  entry-doc --hidden [G]  every line the start does not show, whole (G = queue | promises-later | promises-undated)
+  entry-doc --delta       one line for the bell: what changed since the last --delta ('ENTRY: +2 cards cut, 1 landed, ...')
+
+The live state is FOUR files, each
+<= PART_CAP (< 4000 B, so one plain Read each, the whole state read in full at start):
+  ENTRY.md   1/4 header (you = MAIN vN, predecessor vN-1, MODE, ctx) ## 1 OWNER (open questions, unsorted messages + the
+             oldest open orders (bin/main-ops/orders; the same run writes OPEN-ORDERS.md), UNFILED/RULEDRIFT, new orders, owner chat verbatim newest first)
+  ENTRY-2.md 2/4 ## 2 ALARMS (open, last 1 h, deduped) ## 3 WORK (running workers: id model minutes/wall title + next on
+             DID, board, unlanded)
+  ENTRY-3.md 3/4 cards, Mac queue, inbox ## 4 NEXT (promises due in 24 h / without due, overdue promises, count of later
+             ones, programs Next 1)
+  ENTRY-4.md 4/4 QUEUE ## 5 JOURNAL (handover notes, your decisions, predecessor's)
+Only live work is shown. A to-do line stays while it was touched within 14 days or carries a date, OPEN or ON
+HOLD; a promise while it is overdue, due within 7 days, or undated and at most 2 days old. Every other line stands whole in the
+last section of ENTRY-more.md (## 7), which the start pack leaves out; one line per group says how many and names --hidden.
+Each part compresses lowest priority first: shorter lines, then the TOP N rows + '+K more' (never a bare count); owner
+questions and chat are never cut. ENTRY-more.md = everything uncompressed + WHERE THINGS LIVE; read only on a trigger. Lifecycle: only
+non-terminal items are derived (done/answered/landed drop out); lasting lessons go to their home via note --lesson. Stdlib only; never prints secrets. Test hooks: MDAAI_ROOT,
+ENTRY_DOC_NOW (epoch), the handover-gate / live-work hooks.
+"""
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+ROOT = Path(os.environ.get("MDAAI_ROOT") or Path(__file__).resolve().parents[2])
+HERE = Path(__file__).resolve().parent
+LOCAL_TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+ENTRY = Path("private/main/ENTRY.md")
+MORE = Path("private/main/ENTRY-more.md")
+SUMMARY = Path("private/main/entry-summary.json")
+SEEN = Path("private/main/entry-seen.json")
+NOTES = Path("private/main/handover-notes.md")
+
+
+def _donelib():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import donelib
+
+    return donelib
+
+
+CAP = 12 * 1024
+PART_CAP = 3900
+PARTS = (
+    ENTRY,
+    Path("private/main/ENTRY-2.md"),
+    Path("private/main/ENTRY-3.md"),
+    Path("private/main/ENTRY-4.md"),
+)
+CHAT_BUDGET = 1500
+COLLAPSIBLE = set(
+    "abcfgehlm"
+)
+LINKS = "WHERE THINGS LIVE"
+FRESH = 180
+WIDTHS = (None, 200, 140, 100)
+TOPN = (12, 8, 5, 3, 2)
+MAXLEVEL = len(WIDTHS) - 1 + len(TOPN)
+FULL_RENDER = [False]
+ALARMS = {
+    "URGENT",
+    "HOSTDISK",
+    "DRIFT",
+    "CI-RED",
+    "HOST2IDLE",
+    "HOSTSTALL",
+    "NOLANDER",
+    "UNFILED",
+    "CARDWAIT",
+    "HOLDDEADLINE",
+    "OKWAIT",
+    "BLOCKER",
+    "HOST2REGRESS",
+    "REGRESSION",
+    "HOSTIDLE",
+    "RULEDRIFT",
+    "ALERT",
+}
+CLEARS = {"RECOVERED", "CI-GREEN", "DID", "LANDED", "DONE", "OK", "GREEN"}
+ALARM_WINDOW = 3600
+JOURNAL_CAP = 3 * 1024
+
+
+def board_text():
+    import subprocess as _sp
+
+    board = Path(__file__).resolve().parent / "board"
+    root = Path(os.environ.get("MDAAI_ROOT") or Path(__file__).resolve().parents[2])
+    if not (root / "state/rules/WORKER-LIMITS").is_file():
+        return ""
+    try:
+        out = _sp.run(
+            [str(board), "--exceptions", "--totals"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=_sp.DEVNULL,
+        ).stdout.strip()
+    except Exception:
+        return ""
+    return "".join(f"- {l}\n" for l in out.splitlines()[:12])
+
+
+def now():
+    return float(os.environ.get("ENTRY_DOC_NOW") or time.time())
+
+
+def local_time(epoch, fmt="%d.%m %H:%M"):
+    return datetime.fromtimestamp(epoch, LOCAL_TZ).strftime(fmt)
+
+
+def text(rel):
+    try:
+        return (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def atomic(rel, body):
+    p = ROOT / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(body, encoding="utf-8")
+    os.chmod(tmp, 0o600 if str(rel).startswith("private/") else 0o644)
+    os.replace(tmp, p)
+
+
+_GATE = None
+
+
+def gate():
+    global _GATE
+    if _GATE is None:
+        loader = importlib.machinery.SourceFileLoader("handover_gate", str(HERE / "handover-gate"))
+        spec = importlib.util.spec_from_loader("handover_gate", loader)
+        _GATE = importlib.util.module_from_spec(spec)
+        loader.exec_module(_GATE)
+    return _GATE
+
+
+class Block:
+    def __init__(self, title, rows, rank, raw=None, src=None):
+        self.title, self.rows, self.rank, self.raw, self.level, self.src = (
+            title,
+            rows,
+            rank,
+            raw,
+            0,
+            src,
+        )
+        self.full_raw = None
+        self.keep_all, self.floor = (
+            False,
+            0,
+        )
+        self.more_only = False
+
+    def top(self, lv):
+        if self.keep_all:
+            return None
+        return TOPN[min(lv, MAXLEVEL) - len(WIDTHS)] if lv >= len(WIDTHS) else None
+
+    def hidden(self):
+        if self.more_only:
+            return bool(self.rows)
+        n = self.top(self.level)
+        return self.raw is None and n is not None and len(self.rows) > n
+
+    def render(self, level=None):
+        lv = self.level if level is None else level
+        if self.more_only and not FULL_RENDER[0]:
+            return (
+                (f"- {len(self.rows)} {self.title.lstrip('# ').split(' (')[0].lower()}: {MORE}\n")
+                if self.rows
+                else ""
+            )
+        out = [self.title] if self.title else []
+        if self.raw is not None:
+            return "\n".join(out + [self.raw.rstrip("\n")]) + "\n"
+        width = WIDTHS[min(lv, len(WIDTHS) - 1)]
+        width = max(width, self.floor) if width is not None and self.floor else width
+        n = self.top(lv)
+        rows = self.rows if n is None else self.rows[:n]
+        for (
+            key,
+            body,
+        ) in rows:
+            cut = width is not None and len(body) > width
+            if key is None:
+                out.append(f"- {body[:width]}…" if cut else f"- {body}")
+            elif body.startswith(key):
+                out.append(f"- {body[: max(width, len(key))]}…" if cut else f"- {body}")
+            else:
+                out.append(f"- {key} | {body[:width]}…" if cut else f"- {key} | {body}")
+        if len(rows) < len(self.rows):
+            out.append(
+                f"- +{len(self.rows) - len(rows)} more (top {len(rows)} shown; all in {MORE})"
+            )
+        if not self.rows:
+            out.append("- none")
+        return "\n".join(out) + "\n"
+
+
+REFUSED_WHY = re.compile(r"\[REFUSED: (.+)\]\s*$")
+
+
+class CardBlock(Block):
+
+    def hidden(self):
+        return False
+
+    def render(self, level=None):
+        lv = min(self.level if level is None else level, 3)
+        if lv == 0:
+            return super().render(0)
+        out, groups, reasons = [self.title], {}, {}
+        for key, body in self.rows:
+            m = re.match(r"CARD (\S+)( WAITING)? ", body)
+            if not m:
+                out.append(f"- {body}")
+                continue
+            tag = key + ("!" if m.group(2) else "")
+            groups.setdefault(m.group(1), []).append(tag)
+            if m.group(1) == "REFUSED":
+                rm = REFUSED_WHY.search(body)
+                if rm:
+                    reasons[tag] = rm.group(1)
+        for st, ids in groups.items():
+            if st == "REFUSED":
+                parts = []
+                for i in ids:
+                    why = reasons.get(i, "")
+                    if lv >= 3 and ": " in why:
+                        why = why.split(": ", 1)[0]
+                    elif len(why) > 60:
+                        why = why[:60] + "…"
+                    parts.append(f"{i} ({why})" if why else i)
+                out.append(f"- {st} ({len(ids)}): " + " ; ".join(parts))
+                continue
+            if lv < 3:
+                out.append(f"- {st} ({len(ids)}): " + " ".join(ids))
+                continue
+            pre = {}
+            for i in ids:
+                p, _, rest = i.partition("-")
+                pre.setdefault(p if rest else "", []).append(rest or p)
+            out.append(
+                f"- {st} ({len(ids)}): "
+                + " ".join(
+                    (f"{p}-{{{','.join(v)}}}" if len(v) > 1 else f"{p}-{v[0]}")
+                    if p
+                    else " ".join(v)
+                    for p, v in pre.items()
+                )
+            )
+        return "\n".join(out) + "\n"
+
+
+class OrdersBlock(Block):
+
+    def hidden(self):
+        return False
+
+    def render(self, level=None):
+        lv = 0 if FULL_RENDER[0] else self.level if level is None else level
+        width, n = WIDTHS[min(lv, len(WIDTHS) - 1)], self.top(lv) or TOPN[0]
+        out = [self.title]
+        for _, body in self.rows[:n]:
+            out.append(f"- {body[:width]}…" if width and len(body) > width else f"- {body}")
+        if len(self.rows) > n:
+            where = "" if FULL_RENDER[0] else f" (the first {TOPN[0]}: {MORE})"
+            out.append(f"- +{len(self.rows) - n} others: bin/main-ops/orders open{where}")
+        return "\n".join(out) + "\n"
+
+
+class OrdersView(threading.Thread):
+
+    WAIT = 5
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.tool = self.view = self.page = None
+        self.why = f"no answer in {self.WAIT} s (is private/chat/ORDERS.tsv locked?)"
+        self.at = datetime.fromtimestamp(now(), LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        self.start()
+
+    def run(self):
+        try:
+            loader = importlib.machinery.SourceFileLoader("orders", str(HERE / "orders"))
+            tool = importlib.util.module_from_spec(
+                importlib.util.spec_from_loader("orders", loader)
+            )
+            loader.exec_module(tool)
+            tool.ROOT, tool.CHAT = ROOT, ROOT / "private/chat"
+            tool.JOURNAL, tool.LOG = tool.CHAT / "ORDERS.tsv", tool.CHAT / "LOG.tsv"
+            self.tool = tool
+            view = tool.overview(self.at)
+            self.page = tool.page_text(view)
+            self.view = view
+        except Exception as e:
+            self.why = " ".join(f"{type(e).__name__}: {e}".split())
+
+    def finish(self):
+        self.join(self.WAIT)
+        v = self.view
+        if v is None:
+            page = self.tool.page_unreadable(self.at, self.why) if self.tool else None
+            return Block(
+                "### Open orders: UNKNOWN",
+                [],
+                0,
+                raw=f"- the register of orders cannot be read, this is no empty list: {self.why[:200]}",
+            ), page
+        rows = [
+            (None, f"UNSORTED {k} {self.tool.age(w, self.at)} | {t[:200]}")
+            for w, k, t in v["unsorted"]
+        ]
+        rows += [
+            (None, f"{k}.{n} {self.tool.age(w, self.at)} | {t[:200]} | {self.tool.says(who, lack)}")
+            for w, k, n, who, lack, t in v["open"]
+        ]
+        if v["bad"]:
+            rows.insert(
+                0,
+                (
+                    None,
+                    f"{len(v['bad'])} lines of the register cannot be read, orders may be missing here",
+                ),
+            )
+        return OrdersBlock(
+            f"### Open orders, oldest first: {len(v['open'])} open, {len(v['unsorted'])} unsorted, "
+            f"{v['done']} done in 24 h ({self.tool.PAGE})",
+            rows or [(None, "no open order")],
+            3,
+        ), self.page
+
+
+def hdr(title):
+    return Block(title, [], 0, raw="")
+
+
+def version():
+    try:
+        v = int(text("state/main/version").strip())
+    except ValueError:
+        v = 0
+    rl = [int(m) for m in re.findall(r"start fresh v(\d+)\b", text("state/main/restarts.log"))]
+    rl += [
+        int(m)
+        for m in re.findall(r"handover v\d+->v(\d+) requested", text("state/main/restarts.log"))
+    ]
+    return max([v, *rl])
+
+
+def mode_lines():
+    lines = text("state/rules/MODE").splitlines()
+    mode = next((l.strip() for l in lines if l.startswith("MODE=")), "MODE=unknown")
+    end = next((l.lstrip("# ").strip() for l in lines if "END condition" in l), "")
+    return mode, end
+
+
+def main_ctx():
+    p = ROOT / "state/gates/ctx-calls.tsv"
+    try:
+        with p.open("rb") as f:
+            f.seek(max(p.stat().st_size - 65536, 0))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(tail):
+        f = line.split("\t")
+        if len(f) >= 7 and f[1] == "main" and f[6].isdigit():
+            return f"ctx {int(f[6]) // 1000}k at {f[0][11:16]}"
+    return ""
+
+
+def journal(ver):
+    cur, prev = [], []
+    for line in text("state/main/NOW").splitlines():
+        m = re.match(r"(\d\d\.\d\d \d\d:\d\d) v(\d+):", line)
+        if m and int(m.group(2)) == ver:
+            cur.append((line[: m.end() - 1], " ".join(line.split())))
+        elif m and int(m.group(2)) == ver - 1:
+            prev.append((line[: m.end() - 1], " ".join(line.split())))
+    return cur[::-1], prev[::-1]
+
+
+def alarms():
+    p = ROOT / "state/inbox/inbox.tsv"
+    try:
+        with p.open("rb") as f:
+            f.seek(max(p.stat().st_size - 400000, 0))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        lines = []
+    t0, hits, cleared = now() - ALARM_WINDOW, [], {}
+    mac_down = False
+    try:
+        rp = os.environ.get("MAC_REACH_FILE") or str(ROOT / "state/out/mac-reach")
+        mac_down = Path(rp).read_text(errors="replace").splitlines()[0].split("\t")[1] == "down"
+    except (OSError, IndexError):
+        pass
+    for line in lines:
+        f = line.split("\t")
+        if len(f) < 4:
+            continue
+        try:
+            epoch = (
+                datetime.strptime(f[0][:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=LOCAL_TZ).timestamp()
+            )
+        except ValueError:
+            continue
+        if epoch < t0:
+            continue
+        if f[3] in CLEARS:
+            cleared[f[2]] = epoch
+        elif f[3] in ALARMS and not (mac_down and f[3] == "HOSTIDLE"):
+            hits.append((epoch, f[3], f[1], f[2], " ".join(" ".join(f[5:6] or f[4:5]).split())))
+    groups = {}
+    for epoch, st, src, ident, body in hits:
+        if cleared.get(ident, 0) > epoch:
+            continue
+        g = groups.setdefault(f"{st} {src}", {"n": 0, "ids": [], "last": 0, "body": ""})
+        g["n"] += 1
+        if ident not in g["ids"]:
+            g["ids"].append(ident)
+        if epoch >= g["last"]:
+            g["last"], g["body"] = epoch, body
+    rows = []
+    for k, g in sorted(groups.items(), key=lambda kv: -kv[1]["last"]):
+        ids = f" [{len(g['ids'])} ids: {' '.join(g['ids'][-6:])}]" if len(g["ids"]) > 1 else ""
+        rows.append((k, f"{k} x{g['n']} last {local_time(g['last'], '%H:%M')}: {g['body'][:160]}{ids}"))
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import okwait
+
+        for line in okwait.lines(ROOT):
+            rows.insert(0, (line.split()[1], line))
+    except Exception:
+        pass
+    drift = text("state/fleet/DRIFT.md").splitlines()
+    m = next(
+        (re.search(r"(\d+) finding\(s\), (\d+) new", l) for l in drift[:5] if "finding(s)" in l),
+        None,
+    )
+    if m and int(m.group(1)):
+        rows.append(
+            (
+                "FLEET-DRIFT",
+                f"FLEET-DRIFT {m.group(1)} finding(s), {m.group(2)} new: state/fleet/DRIFT.md",
+            )
+        )
+    return rows
+
+
+def chat_text(g, msgs, since):
+    if not msgs:
+        return f"- no owner chat since {local_time(since)}\n"
+    keep, used = [], 0
+    for m in reversed(msgs):
+        n = len(m["body"].encode()) + len(m["stamp"]) + len(m["key"]) + 12
+        if keep and used + n > CHAT_BUDGET:
+            break
+        keep.append(m)
+        used += n
+    out = g.chat_block(
+        keep, since
+    )
+    old = msgs[: len(msgs) - len(keep)]
+    if old:
+        ids = " ".join(m["key"] for m in old)
+        head, _, rest = out.partition("\n")
+        out = (
+            head
+            + f"\n- {len(old)} older message(s) not shown (verbatim in private/chat/<date>.md + {MORE}): {ids[:400]}\n"
+            + rest
+        )
+    return out
+
+
+WHERE = f"""
+## 6 {LINKS} (links, not contents: read one only when its trigger fires)
+- state/rules/STANDING.md + MODE: rules/limits (CORE already carries them) | state/rules/WORKER-LIMITS, PROGRESS: worker limits
+- MAIN.md "MISTAKE #n" + section list: repeat errors and their guards; read the section of the tool you are about to use
+- state/packs/<topic>.md (<= 8 KB, state/packs/INDEX.tsv): topic know-how (one pack per topic)
+- state/fleet/REGISTRY.md: ports, services, folders, repos, hooks, secret names; read before touching any of them
+- private/orders/INDEX.md (+ ORDERS-INDEX.md in memory): owner decisions verbatim; private/chat/<date>.md: all owner chat
+- state/main/NOW: all decisions (ENTRY shows yours + the predecessor's); {MORE}: uncompressed ENTRY + this index
+- state/main/QUEUE-ARCHIVE.md: archived to-dos, whole; never read at start (search it when an old to-do comes up)
+- state/main/handover-notes/v<N>-from-v<N-1>.md: durable copy of every handover notes source
+- bin/main-ops/board (workers), card-ledger (cards), live-work (running/unlanded), mac-queue (Mac), inbox-wait (bell)
+- WRITE: note "<decision>" | note --todo/--done | note --lesson <topic|rule|mistake|fleet> "<text>" (lasting lessons never stay here)
+"""
+
+
+CLOSED_Q = re.compile(r"^(?:\S+ \| )?(?:\d\d\.\d\d \d\d:\d\d )?(SUPERSEDED|DONE|ANSWERED)\b")
+
+
+def open_question_rows(rows):
+    keep = [(k, b) for k, b in rows if not CLOSED_Q.match(b)]
+    closed = [k for k, b in rows if CLOSED_Q.match(b)]
+    if closed:
+        keep.append(
+            (
+                "closed-questions",
+                f"{len(closed)} closed (SUPERSEDED/DONE/ANSWERED) hidden: {' '.join(closed[:5])}",
+            )
+        )
+    return keep
+
+
+def _sysctl_units():
+    import subprocess
+
+    out = {}
+    try:
+        r = subprocess.run(
+            [
+                "systemctl",
+                "list-units",
+                "mdaai-w-*",
+                "mdaai-bg-*",
+                "--state=active",
+                "--no-legend",
+                "--plain",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        names = [l.split()[0] for l in r.stdout.splitlines() if l.split()]
+        for n in names:
+            q = subprocess.run(
+                ["systemctl", "show", n, "-p", "ActiveEnterTimestamp", "--timestamp=unix"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout.strip()
+            m = re.search(r"=@?(\d+)", q)
+            out[n.removesuffix(".service")] = int(m.group(1)) if m else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+ACTIVE_UNITS = _sysctl_units
+
+
+def unit_since(ident):
+    units = ACTIVE_UNITS()
+    for name in (f"mdaai-w-{ident}", f"mdaai-bg-land-{ident}"):
+        if name in units:
+            return units[name] or 0
+    return None
+
+
+def result_info(ident):
+    f = ROOT / f"state/workers/{ident}.result"
+    try:
+        lines = [
+            l for l in f.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()
+        ]
+        return (lines[-1] if lines else ""), f.stat().st_mtime
+    except OSError:
+        return None
+
+
+def stale_result_note(ident):
+    ri, since = result_info(ident), unit_since(ident)
+    if ri and since and ri[1] < since:
+        return f"STALE (unit active since {local_time(since, '%H:%M')})"
+    return ""
+
+
+def lander_fix(body):
+    m = re.search(r"lander=(\S+)", body)
+    if not m:
+        return body
+    parts = m.group(1).split(",")
+    auto = [p for p in parts if p.startswith("autoland:")]
+    if len(auto) == len(parts) or m.group(1) == "NO":
+        return body
+    if not auto:
+        ident = re.search(r"UNLANDED DID (\S+)", body)
+        stage = "pending"
+        if ident:
+            try:
+                stage = (
+                    json.loads((ROOT / f"state/autoland/{ident.group(1)}.json").read_text()).get(
+                        "step"
+                    )
+                    or stage
+                )
+            except (OSError, ValueError):
+                pass
+        auto = [f"autoland:{stage}"]
+    return body[: m.start()] + "lander=" + ",".join(auto) + body[m.end() :]
+
+
+def launched_fix(body):
+    m = re.match(r"(CARD LAUNCHED )(\S+)", body)
+    if not m:
+        return body
+    ri = result_info(m.group(2))
+    if not ri:
+        return body
+    stale = stale_result_note(m.group(2))
+    shown = f"result {local_time(ri[1], '%H:%M')} {ri[0][:60]}" + (f" {stale}" if stale else "")
+    return f"{body} [{shown}]"
+
+
+def unreconciled_ids(line):
+    if " UNRECONCILED " not in line:
+        return line
+    try:
+        import subprocess
+
+        r = subprocess.run(
+            [
+                sys.executable,
+                str(HERE / "wtcap_lib.py"),
+                "unreconciled",
+                os.environ.get("BRANCH_LEDGER_REPO", "/opt/mdaai/work/shopapp"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        ids = [i.removeprefix("card/") for i in r.stdout.split()[1:]]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return line
+    return re.sub(
+        r"UNRECONCILED (\d+)",
+        lambda m: (
+            f"UNRECONCILED {m.group(1)}: {' '.join(ids[:5])}"
+            + (f" +{len(ids) - 5} more" if len(ids) > 5 else "")
+        ),
+        line,
+    )
+
+
+def brief_is_mock(ident):
+    if "MOCK" in ident:
+        return True
+    try:
+        head = (
+            (ROOT / f"state/workers/{ident}.brief.md")
+            .read_text(encoding="utf-8", errors="replace")
+            .splitlines()[:12]
+        )
+    except OSError:
+        return False
+    return any(re.match(r"^\W*ROLE:\s*mock\b", l, re.I) for l in head)
+
+
+def land_unit_rows(rows):
+    have = " ".join(b for _, b in rows)
+    out = []
+    for name, since in sorted(ACTIVE_UNITS().items()):
+        if name.startswith("mdaai-bg-land-") and name not in have:
+            ident = name.removeprefix("mdaai-bg-land-")
+            out.append(
+                (
+                    f"land-{ident}",
+                    f"autoland landing {ident} (since {local_time(since, '%H:%M') if since else '?'}) {name}",
+                )
+            )
+    return out
+
+
+def worker_row(key, body):
+    row = _worker_row(key, body)
+    stale = stale_result_note(key) if body.startswith("RUNNING worker ") else ""
+    if stale:
+        row += f" | old .result {stale}"
+    if brief_is_mock(key):
+        row = "MOCK (not real work) " + row
+    return row
+
+
+def _worker_row(key, body):
+    if not body.startswith("RUNNING worker "):
+        return body
+    brief = ROOT / f"state/workers/{key}.brief.md"
+    try:
+        lines = brief.read_text(encoding="utf-8", errors="replace").splitlines()
+        mins = int((now() - (ROOT / f"state/workers/{key}.run.sh").stat().st_mtime) // 60)
+    except OSError:
+        return body
+    m = re.match(r"#\s*\S+\s*\(([^)]*)\)\s*(.*)", lines[0] if lines else "")
+    wall = None
+    if m:
+        wm = re.search(r"\bwall (\d+)", m.group(1))
+        wall = wm.group(1) if wm else None
+        mo = re.match(r"\s*([A-Za-z][\w.-]*)\s*(?:[,;]|$)", m.group(1))
+        model, title = (mo.group(1) if mo else "?"), m.group(2)
+    else:
+        model, title = "?", (lines[0] if lines else "")
+    if model == "?" or not title.strip() or re.fullmatch(r"(ID\s+)?\S+", title.strip()):
+        mm = next(
+            (
+                re.search(r"\b(opus|sonnet|haiku|fable)\b", l, re.I)
+                for l in lines[:12]
+                if re.search(r"\b(opus|sonnet|haiku|fable)\b", l, re.I)
+            ),
+            None,
+        )
+        if mm and model == "?":
+            model = mm.group(1).lower()
+        t2 = next(
+            (
+                l
+                for l in lines[1:]
+                if l.strip() and not re.match(r"^\W*(ROLE|DATASAFE|FILES|LESSONS)\b", l)
+            ),
+            "",
+        )
+        title = re.sub(r"^\W*(TASK|GOAL)\W*", "", t2) or title
+    nxt = next(
+        (
+            re.sub(r"^\W*(ON DID|NEXT|THEN|AFTER DID)\W*", "", l, flags=re.I)
+            for l in lines[1:]
+            if re.match(r"^\W*(ON DID|NEXT|THEN|AFTER DID)\b", l, re.I)
+        ),
+        "",
+    )
+    return (
+        f"{model} {mins}m"
+        + (f"/{wall}m" if wall else "/wall ?")
+        + f": {' '.join(title.split())[:110]}"
+        + (f" | on DID: {' '.join(nxt.split())[:80]}" if nxt else "")
+    )
+
+
+DUE_RE = re.compile(r"\bDUE (\d\d)\.(\d\d)(?:\.(\d{4}|\d{2})(?!\d))?\.?(?: (\d\d):(\d\d))?")
+PROMISE_PREFIX = re.compile(
+    r"^(?:(?:\d\d\.\d\d(?: \d\d:\d[\dx])?\s+)?(?:OPEN|ON HOLD|RESCHEDULED|WAITING):?(?:\s+\d\d\.\d\d(?: \d\d:\d[\dx])?)?\s*)"
+)
+LEAD_DUE = re.compile(r"^(?:v\d+\s+)?" + DUE_RE.pattern + r"\s*")
+TRAIL_START = re.compile(
+    r"(?:\s*\|\s*|\s+)"
+    r"(?:"
+    r"(?:\(\s*)?RESCHEDULED\b"
+    r"|\(\s*v\d+\s+resched(?:uled)?\b"
+    r"|"
+    + DUE_RE.pattern
+    + r"(?=\s*(?:\((?:[^()]|\([^()]*\))*\)\s*)*(?:\|\s*)?(?:\(?\s*(?:RESCHEDULED|v\d+\s+resched)|DUE\b|\Z))"
+    r")",
+    re.I,
+)
+
+
+def _skip_parens(s, i):
+    if i >= len(s) or s[i] != "(":
+        return None
+    depth = 0
+    for j in range(i, len(s)):
+        if s[j] == "(":
+            depth += 1
+        elif s[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return None
+
+
+def promise_short(body):
+    ms = list(DUE_RE.finditer(body))
+    if not ms:
+        return body
+    last_due = ms[-1].group(0)
+    pm = PROMISE_PREFIX.match(body)
+    prefix = pm.group(0) if pm else ""
+    rest = body[len(prefix) :]
+    has_hist = (
+        len(ms) > 1
+        or bool(re.search(r"\b(?:RESCHEDULED|resched(?:uled)?)\b", rest, re.I))
+        or (prefix.rstrip(": ").endswith("RESCHEDULED") and bool(LEAD_DUE.match(rest)))
+    )
+    if not has_hist:
+        return body
+    m_lead = LEAD_DUE.match(rest)
+    if m_lead:
+        pos = m_lead.end()
+        while pos < len(rest) and rest[pos] == "(":
+            end = _skip_parens(rest, pos)
+            if end is None:
+                break
+            if re.search(r"\b(?:RESCHEDULED|resched|superseded|v\d+\s*:)", rest[pos:end], re.I):
+                pos = end
+                while pos < len(rest) and rest[pos].isspace():
+                    pos += 1
+            else:
+                break
+        after = rest[pos:]
+        if after and not re.match(
+            r"^(?:\|\s*)?(?:\(?\s*(?:RESCHEDULED|v\d+\s+resched)|DUE\b)", after, re.I
+        ):
+            rest = after
+    m_trail = TRAIL_START.search(rest)
+    text_part = rest[: m_trail.start()].rstrip(" ;|") if m_trail else rest.rstrip(" ;|")
+    if not text_part.strip():
+        return body
+    return f"{prefix}{text_part} {last_due}"
+
+
+def promise_due_epoch(body, t):
+    ms = list(DUE_RE.finditer(body))
+    if not ms:
+        return None
+    m = ms[-1]
+    day, month = int(m.group(1)), int(m.group(2))
+    yr_s = m.group(3)
+    hour, minute = int(m.group(4) or 23), int(m.group(5) or 59)
+    now_dt = datetime.fromtimestamp(t, LOCAL_TZ)
+    if yr_s:
+        year = int(yr_s) if len(yr_s) == 4 else 2000 + int(yr_s)
+        try:
+            due = datetime(year, month, day, hour, minute, 0, tzinfo=LOCAL_TZ)
+        except ValueError:
+            return None
+    else:
+        cands = []
+        for y in (now_dt.year - 1, now_dt.year, now_dt.year + 1):
+            try:
+                cands.append(datetime(y, month, day, hour, minute, 0, tzinfo=LOCAL_TZ))
+            except ValueError:
+                pass
+        if not cands:
+            return None
+        due = min(cands, key=lambda d: abs((d - now_dt).total_seconds()))
+    return due.timestamp()
+
+
+def promise_due(body, t):
+    if "[STALE" in body:
+        return "over"
+    due = promise_due_epoch(body, t)
+    if due is None:
+        cm = re.search(r"\b(\d\d)\.(\d\d)\b", body[:45])
+        if cm:
+            now_dt = datetime.fromtimestamp(t, LOCAL_TZ)
+            try:
+                c = now_dt.replace(
+                    month=int(cm.group(2)), day=int(cm.group(1)), hour=0, minute=0, second=0
+                )
+                if c > now_dt:
+                    c = c.replace(year=c.year - 1)
+                if (now_dt.date() - c.date()).days > 2:
+                    return "nodue-old"
+            except ValueError:
+                pass
+        return "soon"
+    left = due - t
+    return "over" if left < 0 else "soon" if left <= 86400 else "later"
+
+
+def promise_sort(rows, t):
+
+    def key(row):
+        due = promise_due_epoch(row[1], t)
+        return (0, due) if due is not None else (1, 0)
+
+    return sorted(rows, key=key)
+
+
+QDATE = re.compile(r"(?<![\d.])(\d\d)\.(\d\d)(?:\.(\d{4}))?(?![\d])")
+
+
+def queue_date(body, t):
+    now_dt = datetime.fromtimestamp(t, LOCAL_TZ)
+    for m in QDATE.finditer(body):
+        try:
+            d = now_dt.replace(
+                year=int(m.group(3) or now_dt.year),
+                month=int(m.group(2)),
+                day=int(m.group(1)),
+                hour=0,
+                minute=0,
+                second=0,
+            )
+        except ValueError:
+            continue
+        if not m.group(3) and d.timestamp() > t + 30 * 86400:
+            d = d.replace(year=d.year - 1)
+        return d.timestamp()
+    return None
+
+
+def queue_sort(rows, t):
+    idx = {id(r): n for n, r in enumerate(rows)}
+
+    def key(row):
+        d = queue_date(row[1], t)
+        return (0, -d, 0) if d is not None else (1, 0, -idx[id(row)])
+
+    return sorted(rows, key=key)
+
+
+LIVE_DAYS = 14
+DUE_DAYS = 7
+NEW_DAYS = 2
+TOUCHED = Path("state/out/line-touched.json")
+NOT_SHOWN = "## 7 NOT SHOWN AT THE START"
+LIVE_WORDS = re.compile(r"\b(?:OPEN|ON HOLD)\b")
+
+
+def line_hash(line):
+    return hashlib.sha256(re.sub(r"^- ", "", line.strip()).encode()).hexdigest()[:16]
+
+
+def blame(rel):
+    try:
+        out = subprocess.run(
+            ["git", "blame", "--line-porcelain", "--", rel],
+            cwd=ROOT,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if out.returncode:
+        return {}
+    got, epoch = {}, None
+    for line in out.stdout.decode("utf-8", "replace").split("\n"):
+        if line.startswith("committer-time "):
+            epoch = int(line.split()[1])
+        elif line.startswith("\t") and epoch is not None:
+            h = line_hash(line[1:])
+            got[h] = max(epoch, got.get(h, 0))
+    return got
+
+
+def line_touched(rel, bodies):
+    try:
+        cache = json.loads(text(TOUCHED) or "{}")
+    except ValueError:
+        cache = {}
+    old = cache.get(rel) or {}
+    want = {line_hash(b) for b in bodies}
+    have = {h: e for h, e in old.items() if h in want}
+    if want - set(have):
+        have.update((h, e) for h, e in blame(rel).items() if h in want)
+    if have != old:
+        atomic(TOUCHED, json.dumps({**cache, rel: have}, sort_keys=True))
+    return have
+
+
+def queue_live(body, touched, t):
+    return (
+        touched is None
+        or t - touched <= LIVE_DAYS * 86400
+        or bool(LIVE_WORDS.search(body))
+        or queue_date(body, t) is not None
+    )
+
+
+def count_line(group, what, rows):
+    return Block(
+        None,
+        [],
+        0,
+        raw=f"- {len(rows)} {what} not shown; list them: bin/main-ops/entry-doc --hidden {group}",
+    )
+
+
+def not_shown(groups):
+    out = [f"\n{NOT_SHOWN} ({sum(len(r) for _, r in groups)} lines)"]
+    for group, rows in groups:
+        out.append(f"### {group} ({len(rows)})")
+        out += [f"- {b}" if b.startswith(k) else f"- {k} | {b}" for k, b in rows]
+    return "\n".join(out) + "\n"
+
+
+def show_hidden(group):
+    if group not in ("all", *GROUPS):
+        print(f"REFUSE unknown group {group}; one of: {' '.join(GROUPS)}")
+        return 2
+    body = text(MORE)
+    at = body.rfind(f"\n{NOT_SHOWN} (")
+    if at < 0:
+        print(f"REFUSE {MORE} has no list of hidden lines; run bin/main-ops/entry-doc")
+        return 1
+    on = False
+    for line in body[at + 1 :].splitlines()[1:]:
+        m = re.match(r"### (\S+) \(\d+\)$", line)
+        if m:
+            on = group in ("all", m[1])
+        if on:
+            print(line)
+    return 0
+
+
+GROUPS = ("queue", "promises-later", "promises-undated")
+
+OVER_CARD = re.compile(r"CARD ABANDONED-UNMERGED \S+ .*\babandoned\.txt: (?!;)\S")
+CUT_CARD = re.compile(r"^CARD CUT( WAITING)? (\S+)(.*)$")
+REPAIR_ROUND = re.compile(r"^(.+)-(?:AF|ACI|AC|R|r)\d+$")
+CARD_STATE_RE = re.compile(r"^CARD (\S+)( WAITING)? ")
+
+
+def over_line(what, keys):
+    return [(None, f"{len(keys)} {what}: " + " ; ".join(keys))] if keys else []
+
+
+def rejected_cards():
+    by_card, bad = {}, []
+    for line in text("state/cards/REJECTED.tsv").splitlines():
+        if not line.strip():
+            continue
+        f = line.split("\t")
+        if len(f) >= 4 and f[0].strip().lower() == "time" and f[2].strip().lower() == "card":
+            continue
+        if len(f) < 4 or not f[2].strip() or not f[3].strip():
+            bad.append(line)
+            continue
+        detail = " ".join(f[4].split())[:80] if len(f) > 4 and f[4].strip() else ""
+        by_card[f[2].strip()] = (f[3].strip(), detail)
+    return by_card, bad
+
+
+def landed_cards():
+    landed, bad = set(), []
+    for line in text("state/cards/LEDGER.tsv").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        f = line.split("\t")
+        if len(f) >= 2 and f[0].strip().lower() == "id" and f[1].strip().lower() == "state":
+            continue
+        if len(f) < 2 or not f[0].strip() or not f[1].strip():
+            bad.append(line)
+            continue
+        if f[1].strip() == "LANDED":
+            landed.add(f[0].strip())
+    if _GATE is not None:
+        for r in getattr(_GATE, "CARD_ROWS", ()):
+            if isinstance(r, dict) and r.get("state") == "LANDED" and r.get("id"):
+                landed.add(r["id"])
+    return landed, bad
+
+
+def repair_landed_parent(card_id, landed):
+    cur = card_id
+    while True:
+        m = REPAIR_ROUND.match(cur)
+        if not m:
+            return None
+        parent = m.group(1)
+        if parent in landed:
+            return parent
+        cur = parent
+
+
+def adjust_cards_summary(body, dropped_rows):
+    if not dropped_rows or not body.startswith("CARDS "):
+        return body
+    dec = {}
+    for _, b in dropped_rows:
+        m = CARD_STATE_RE.match(b)
+        if m:
+            st = m.group(1).lower()
+            dec[st] = dec.get(st, 0) + 1
+            if m.group(2):
+                dec["waiting"] = dec.get("waiting", 0) + 1
+    if not dec:
+        return body
+
+    def sub(m):
+        k, v = m.group(1), int(m.group(2))
+        return f"{k}={max(0, v - dec[k])}" if k in dec else m.group(0)
+
+    return re.sub(r"\b([a-z][a-z-]*)=(\d+)\b", sub, body)
+
+
+def refused_fix(key, body, rejected):
+    m = CUT_CARD.match(body)
+    if not m or key not in rejected:
+        return body
+    reason, detail = rejected[key]
+    why = f"{reason}: {detail}" if detail else reason
+    return f"CARD REFUSED{m.group(1) or ''} {m.group(2)}{m.group(3)} [REFUSED: {why}]"
+
+
+def card_rows(rows):
+    rejected, bad_rej = rejected_cards()
+    landed, bad_led = landed_cards()
+    over = [k for k, b in rows if OVER_CARD.match(b)]
+    over_set = set(over)
+    over_round_rows = [
+        (k, b)
+        for k, b in rows
+        if k not in over_set and b.startswith("CARD ") and repair_landed_parent(k, landed)
+    ]
+    over_rounds = [k for k, _ in over_round_rows]
+    drop = over_set | set(over_rounds)
+    return (
+        [
+            (
+                k,
+                adjust_cards_summary(
+                    unreconciled_ids(launched_fix(refused_fix(k, b, rejected))),
+                    over_round_rows,
+                )
+                if k == "CARDS"
+                else unreconciled_ids(launched_fix(refused_fix(k, b, rejected))),
+            )
+            for k, b in rows
+            if k not in drop
+        ]
+        + over_line(
+            "over, ABANDONED-UNMERGED with a reason (rows: state/cards/LEDGER.tsv, reasons: state/main/abandoned.txt)",
+            over,
+        )
+        + over_line(
+            "over, repair rounds of landed cards (state/cards/LEDGER.tsv)",
+            over_rounds,
+        )
+        + [(None, f"state/cards/REJECTED.tsv unreadable: {raw}") for raw in bad_rej]
+        + [(None, f"state/cards/LEDGER.tsv unreadable: {raw}") for raw in bad_led]
+    )
+
+
+def open_demands_path():
+    out_dir = ROOT / "state/out"
+    cands = (
+        sorted(out_dir.glob("*ORDOPEN*/OPEN.tsv"), key=lambda p: (p.stat().st_mtime, str(p)))
+        if out_dir.is_dir()
+        else []
+    )
+    if cands:
+        return cands[-1]
+    p = ROOT / "state/out/W9999-CARD8388/OPEN.tsv"
+    return p if p.is_file() else None
+
+
+def demand_times():
+    times = {}
+    for line in text("private/chat/LOG.tsv").splitlines():
+        f = line.split("\t")
+        if len(f) >= 3 and len(f[0]) >= 16 and f[2].strip():
+            k = f[2].strip()
+            if k not in times or f[0] < times[k]:
+                times[k] = f[0]
+    for line in text("private/chat/ORDERS.tsv").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        f = line.split("\t")
+        if len(f) >= 2 and len(f[0]) >= 16 and f[1].strip():
+            k = f[1].strip()
+            if k not in times:
+                times[k] = f[0]
+    return times
+
+
+def open_demands_block():
+    p = open_demands_path()
+    if p is None:
+        return None
+    rel = str(p.relative_to(ROOT))
+    valid, bad, saw_nonempty = [], [], False
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as e:
+        return Block(None, [], 0, raw=f"- Open demands: unreadable ({e}); read: cat {rel}")
+    for line in lines:
+        if not line.strip():
+            continue
+        f = line.split("\t")
+        if not saw_nonempty and len(f) >= 2 and f[0].strip().lower() == "row":
+            saw_nonempty = True
+            continue
+        saw_nonempty = True
+        if len(f) >= 2 and f[0].strip() and f[1].strip():
+            valid.append((f[0].strip(), " ".join(f[1].split())))
+        else:
+            bad.append(line)
+    if valid:
+        times = demand_times()
+        timed = [
+            (times[rid.split(".")[0]], i, rid, txt)
+            for i, (rid, txt) in enumerate(valid)
+            if rid.split(".")[0] in times
+        ]
+        if timed:
+            ts, _, rid, txt = min(timed)
+            short = txt[:45] + "…" if len(txt) > 45 else txt
+            oldest = f"{ts[:16]} {rid} ({short})"
+        else:
+            rid, txt = valid[0]
+            short = txt[:45] + "…" if len(txt) > 45 else txt
+            oldest = f"{rid} ({short})"
+        raw = f"- Open demands: {len(valid)}, oldest {oldest}; read: cat {rel}"
+    else:
+        raw = f"- Open demands: 0; read: cat {rel}"
+    if bad:
+        raw += "\n" + "\n".join(f"- {rel} unreadable: {line}" for line in bad)
+    return Block(None, [], 0, raw=raw)
+
+
+def feeder_waits():
+    got = []
+    for line in text("state/cards/LEDGER.tsv").splitlines():
+        f = line.split("\t")
+        m = re.search(r"HOLD: FEED waits for ([^\s;]+)", f[-1])
+        if m and len(f) > 2 and f[1] == "HOLD":
+            got.append(f"{f[0]} after {m[1]}")
+    return (
+        [
+            (
+                None,
+                f"{len(got)} wait for their turn; the feeder removes the line 'HOLD: FEED waits for' and launches them, "
+                "never abandon or launch them by hand: " + " ; ".join(got),
+            )
+        ]
+        if got
+        else []
+    )
+
+
+def build():
+    g = gate()
+    ver = version()
+    start = g.session_start(ver)
+    since = g.chat_since(ver, start)
+    pool = ThreadPoolExecutor(1)
+    board = pool.submit(board_text)
+    orders_view = OrdersView()
+    collected = (
+        now()
+    )
+    items = g.collect(ver, start)
+    by = {}
+    for it in items:
+        by.setdefault(it["src"], []).append(it)
+    t = now()
+    mode, end = mode_lines()
+    ctx = main_ctx()
+    stamp = local_time(t, "%d.%m %H:%M:%S")
+    head = [
+        f"# ENTRY 1/4 - MAIN live state (OWNER) (generated {stamp} local time by bin/main-ops/entry-doc; "
+        f"refresh: 2 min timer + every MAIN Stop + handover)",
+        f"- You are MAIN v{ver} (started {local_time(start)}); your predecessor was v{ver - 1}"
+        f"{'; ' + ctx if ctx else ''}; {mode}" + (f"; {end[:90]}" if end else ""),
+        "- state/main/silent present: no status chat until the owner speaks"
+        if (ROOT / "state/main/silent").exists()
+        else "- not silent",
+        f"- READ ALL 4 in full now, one plain Read each (< 4 KB): this file (owner) -> {PARTS[1].name} (alarms, "
+        f"running, unlanded) -> {PARTS[2].name} (cards, promises due, programs) -> {PARTS[3].name} (queue, journal, "
+        f"handover notes). At a handover read private/main/pack/current/ whole instead ({MORE.name} is in it).",
+    ]
+    _dl = _donelib()
+    _ents = _dl.entries()
+    rows = lambda src: [
+        (it["key"], it["text"])
+        for it in by.get(src, [])
+        if src != "l" or not _dl.match(it["text"], _ents)
+    ]
+    msgs = [it["msg"] for it in by.get("i", [])]
+    unf = [g.unfiled_line(m) for m in g.unfiled(msgs)] if msgs else []
+    chat = chat_text(g, msgs, since)
+    questions = Block(
+        "### Open questions (state/owner/WAITING.md)", open_question_rows(rows("d")), 1
+    )
+    questions.keep_all, questions.floor = True, 130
+    orders, orders_page = orders_view.finish()
+    demands = open_demands_block()
+    p1 = [
+        Block(None, [], 0, raw="\n".join(head)),
+        hdr("\n## 1 OWNER"),
+        *([demands] if demands else []),
+        questions,
+        orders,
+        Block(
+            "### UNFILED owner orders + RULEDRIFT (file them: private/orders/ + INDEX.md, or private/chat/FILED.tsv)",
+            [(l.split()[1] if len(l.split()) > 1 else l, l) for l in unf] + rows("k"),
+            0,
+        ),
+        Block(
+            f"### New owner orders / corrections since you (v{ver}) started (newest first)",
+            rows("f")[::-1],
+            2,
+            src="f",
+        ),
+        Block(
+            f"### Owner chat since {local_time(since)} (verbatim, NEWEST FIRST within {CHAT_BUDGET} B; older: id + link)",
+            [],
+            0,
+            raw=chat,
+        ),
+    ]
+    p1[-1].full_raw = g.chat_block(msgs, since) if msgs else chat
+
+    arows = alarms()
+    a_rows = rows("a")
+    w_rows = [(k, worker_row(k, b)) for k, b in a_rows if not b.startswith("RUNNING bg ")]
+    h_rows = [
+        (k, worker_row(k, b)) for k, b in a_rows if b.startswith("RUNNING bg ")
+    ] + land_unit_rows(a_rows)
+    running = Block(
+        "### Running workers (id | model minutes/wall: title | on DID; mdaai-w-* units)",
+        w_rows,
+        1,
+        src="a",
+    )
+    running.keep_all, running.floor = True, 60
+    unlanded = Block(
+        "### Unlanded DID cards (live-work: land or abandon each)",
+        [(k, lander_fix(b)) for k, b in rows("b")],
+        1,
+        src="b",
+    )
+    helpers = Block(
+        "### Helper jobs (mdaai-bg-* units)",
+        h_rows,
+        3,
+        src="a",
+    )
+    p2 = [
+        Block(
+            None, [], 0, raw=f"# ENTRY 2/4 - ALARMS + WORK (generated {stamp}; you = MAIN v{ver})"
+        ),
+        hdr(
+            "\n## 2 ALARMS (open, last 1 h, deduped by status+source; cleared by a later RECOVERED/CI-GREEN/DID line)"
+        ),
+        Block(None, arows, 2),
+        hdr("\n## 3 WORK"),
+        running,
+        unlanded,
+        Block(
+            "### Worker board (bin/main-ops/board --exceptions --totals)",
+            [],
+            0,
+            raw=board.result() or "- n/a",
+        ),
+        helpers,
+    ]
+
+    soon, over, later, resched = (
+        [],
+        [],
+        [],
+        [],
+    )
+    undated = []
+    donec = []
+    seen_p = set()
+    ptouched = line_touched("state/owner/PROMISES.md", [b for _, b in rows("c")])
+    for key, body in rows("c"):
+        seen_p.add(body)
+        if _dl.match(body, _ents):
+            donec.append(key)
+            continue
+        pd = promise_due(body, t)
+        if pd == "soon" and promise_due_epoch(body, t) is None:
+            pd = "nodue-old" if t - ptouched.get(line_hash(body), t) > NEW_DAYS * 86400 else pd
+        short = promise_short(body)
+        if pd == "nodue-old":
+            undated.append((key, short))
+            continue
+        if pd == "over" and re.match(r"(?:\d\d\.\d\d(?: \d\d:\d[\dx])? )?RESCHEDULED\b", body):
+            pd = "resched"
+        {"soon": soon, "over": over, "later": later, "resched": resched}[pd].append((key, short))
+    for line in text("state/owner/PROMISES.md").splitlines():
+        m = re.match(r"- (?:(\d\d\.\d\d(?: \d\d:\d[\dx])?) )?(?:RESCHEDULED|WAITING)\b", line)
+        if not m:
+            continue
+        body = " ".join(line[2:].split())
+        if body in seen_p or _dl.match(body, _ents):
+            continue
+        if promise_due(body, t) == "over":
+            key = m.group(1) or " ".join(body.split()[:4])
+            (
+                resched
+                if re.match(r"- (?:\d\d\.\d\d(?: \d\d:\d[\dx])? )?RESCHEDULED\b", line)
+                else over
+            ).append((key, promise_short(body)))
+    far = [r for r in later if promise_due_epoch(r[1], t) - t > DUE_DAYS * 86400]
+    later = [r for r in later if r not in far]
+    prows = []
+    for pdoc in (
+        sorted((ROOT / "state/programs").glob("*.md")) if (ROOT / "state/programs").is_dir() else []
+    ):
+        sec, nxt = None, []
+        for line in pdoc.read_text(encoding="utf-8").splitlines():
+            if line.startswith("## "):
+                sec = "Next" if line.startswith("## Next") else None
+            elif sec == "Next" and line.strip():
+                nxt.append(" ".join(line.split()))
+        prows.append((None, f"{pdoc.stem}: " + (nxt[0][:170] if nxt else "no Next line")))
+    programs = Block(
+        "### PROGRAMS Next 1 (state/programs/<NAME>.md; rules state/GOVERNANCE.md)", prows, 1
+    )
+    programs.keep_all, programs.floor = True, 120
+    p3 = [
+        Block(
+            None,
+            [],
+            0,
+            raw=f"# ENTRY 3/4 - CARDS + PROMISES + PROGRAMS (generated {stamp}; you = MAIN v{ver})",
+        ),
+        CardBlock(
+            "### Cards (card-ledger: summary + every non-terminal id; ! = WAITING: MAIN decides now)",
+            card_rows(rows("l")),
+            3,
+            src="l",
+        ),
+        Block("### Cards the feeder holds (state/cards/LEDGER.tsv)", feeder_waits(), 3),
+        Block("### Mac queue (bin/main-ops/mac-queue)", rows("m"), 3, src="m"),
+        Block("### Inbox unread (past state/inbox/cursor)", rows("h"), 4, src="h"),
+        hdr("\n## 4 NEXT"),
+        Block(
+            "### OVERDUE promises (past DUE: mark DONE / DROPPED with owner order / RESCHEDULED)",
+            promise_sort(over, t),
+            4,
+            src="c",
+        ),
+        Block(
+            "### RESCHEDULED promises (new DUE passed; not overdue, re-plan)",
+            promise_sort(resched, t),
+            4,
+            src="c",
+        ),
+        Block(
+            "### Owner promises due within 24 h, or new without a due date (state/owner/PROMISES.md)",
+            promise_sort(soon, t),
+            2,
+            src="c",
+        ),
+        Block(
+            f"### Promises due later than 24 h, within {DUE_DAYS} days (state/owner/PROMISES.md)",
+            promise_sort(later, t),
+            4,
+            src="c",
+        ),
+        count_line("promises-later", f"promises due in more than {DUE_DAYS} days", far),
+        count_line(
+            "promises-undated",
+            f"promises without a due date, older than {NEW_DAYS} days (set DUE or close),",
+            undated,
+        ),
+        Block(
+            "### Promises matching the DONE ledger (state/owner/PROMISES.md)",
+            over_line(
+                "in state/owner/PROMISES.md match state/main/DONE.md (verify + close there)", donec
+            ),
+            4,
+        ),
+        programs,
+    ]
+
+    qrows = []
+    gkeys = [it["key"] for it in by.get("e", [])]
+    for line in text("state/main/QUEUE.md").splitlines():
+        if line.strip() and not line.startswith("#"):
+            body = line[2:] if line.startswith("- ") else line.strip()
+            qrows.append((" ".join(body.split())[:60], body))
+    qopen = [r for r in qrows if not _dl.match(r[1], _ents)]
+    qdone = [r for r in qrows if _dl.match(r[1], _ents)]
+    qtouched = line_touched("state/main/QUEUE.md", [b for _, b in qopen])
+    qold = [r for r in qopen if not queue_live(r[1], qtouched.get(line_hash(r[1])), t)]
+    qopen = [r for r in qopen if r not in qold]
+    cur, prev = journal(ver)
+    jrows, used, rest = [], 0, []
+    for key, body in cur:
+        if not rest and used + len(body) + 3 <= JOURNAL_CAP:
+            jrows.append((key, body))
+            used += len(body) + 3
+        else:
+            rest.append(key)
+    if rest:
+        jrows.append((None, "older (full lines in state/main/NOW): " + " ; ".join(rest)))
+    pvrows = prev[:5] + (
+        [(None, f"older v{ver - 1} (state/main/NOW): " + " ; ".join(k for k, _ in prev[5:]))]
+        if prev[5:]
+        else []
+    )
+    p4 = [
+        Block(
+            None,
+            [],
+            0,
+            raw=f"# ENTRY 4/4 - QUEUE + JOURNAL (generated {stamp}; you = MAIN v{ver})"
+            + '\n- write state with ONE command: bin/main-ops/note "<decision>" | --todo "<trigger> -> <action>" | '
+            '--done "<substring>"; everything else in ENTRY is derived.'
+            + ("\n- " + _dl.keys_line() if _dl.keys_line() else ""),
+        ),
+        Block(
+            "### QUEUE (state/main/QUEUE.md; your todo; newest first, old lines behind +N more)",
+            queue_sort(qopen, t),
+            3,
+            src="e",
+        ),
+        count_line("queue", f"to-do lines not touched for {LIVE_DAYS} days, without a date,", qold),
+        Block(
+            "### QUEUE lines matching the DONE ledger (state/main/QUEUE.md: verify + close)",
+            over_line(
+                "in state/main/QUEUE.md match state/main/DONE.md (verify + close there)",
+                [k for k, _ in qdone],
+            ),
+            4,
+        ),
+        hdr("\n## 5 JOURNAL"),
+    ]
+    notes = text(NOTES)
+    nl = [l for l in notes.splitlines() if l.strip()]
+    if nl and nl[0].startswith("# Handover notes") and len(nl) > 1:
+        nbody = nl[1:]
+        if nbody and nbody[0].startswith("# MAIN CORE"):
+            keep_from = next(
+                (
+                    i
+                    for i, l in enumerate(nbody)
+                    if l.startswith(("tmux sessions:", "NOTE:", "LIVE STATE"))
+                ),
+                len(nbody),
+            )
+            nbody = nbody[keep_from:]
+        if nbody:
+            p4.append(
+                Block(
+                    "### "
+                    + nl[0].lstrip("# ")
+                    + " | shortened here; whole: private/main/handover-notes.md",
+                    [(f"notes{n}", " ".join(l.split())) for n, l in enumerate(nbody[:40])],
+                    3,
+                )
+            )
+    p4 += [
+        Block(
+            f"### Your decisions (you = v{ver}; state/main/NOW, newest first)", jrows, 4, src="g"
+        ),
+        Block(f"### Predecessor v{ver - 1} decisions (last 5)", pvrows, 5, src="g"),
+    ]
+    missing = [k for k in gkeys if k not in {q[0] for q in qrows}]
+    if missing:
+        p4.append(
+            Block(
+                "### QUEUE lines seen by the gate but changed since", [(k, k) for k in missing], 0
+            )
+        )
+    p4.append(
+        Block(
+            None, [], 0, raw=f"- {LINKS}: index of where everything lives = last section of {MORE}"
+        )
+    )
+    meta = {
+        "unfiled": len(unf),
+        "alarms": sorted(k for k, _ in arows),
+        "collected": collected,
+        "orders_page": (orders_view.tool, orders_page),
+        "left_out": [
+            ("queue", queue_sort(qold, t)),
+            ("promises-later", promise_sort(far, t)),
+            ("promises-undated", undated),
+        ],
+    }
+    return [p1, p2, p3, p4], items, since, meta
+
+
+def compose(blocks):
+    return "\n".join(b.render().rstrip("\n") for b in blocks) + "\n"
+
+
+def fit(blocks, cap=PART_CAP):
+    ranks = sorted({b.rank for b in blocks if b.rank}, reverse=True)
+    for step in range(1, MAXLEVEL + 1):
+        for r in ranks:
+            if len(compose(blocks).encode()) <= cap:
+                return max(b.level for b in blocks)
+            for b in blocks:
+                if b.rank == r:
+                    b.level = max(b.level, step)
+    return max(b.level for b in blocks)
+
+
+def hard_cap(body, cap=PART_CAP):
+    if len(body.encode()) <= cap:
+        return body
+    note = f"\n(CUT at {cap} B; full text: {MORE})\n"
+    lines, out, used = body.splitlines(), [], len(note.encode())
+    for line in lines:
+        n = len(line.encode()) + 1
+        if used + n > cap:
+            break
+        out.append(line)
+        used += n
+    return "\n".join(out) + note
+
+
+def counts_of(meta, items):
+    by, cards = {}, {}
+    for it in items:
+        if it["src"] == "l" and it["key"] == "CARDS":
+            cards = {k: int(v) for k, v in re.findall(r"([a-z][a-z-]*)=(\d+)", it["text"])}
+    for it in items:
+        by.setdefault(it["src"], []).append(it["key"])
+    return {
+        "t": now(),
+        "collected": meta.get("collected"),
+        "ver": version(),
+        "running": sorted(by.get("a", [])),
+        "unlanded": sorted(by.get("b", [])),
+        "chat": sorted(by.get("i", [])),
+        "promises": len(by.get("c", [])),
+        "waiting": len(by.get("d", [])),
+        "queue": len(by.get("e", [])),
+        "inbox": len(by.get("h", [])),
+        "cards_total": sum(v for k, v in cards.items() if k != "waiting") if cards else None,
+        "cards_landed": cards.get("landed") if cards else None,
+        "cards_waiting": cards.get("waiting") if cards else None,
+        "alarms": meta["alarms"],
+        "unfiled": meta["unfiled"],
+        "collapsed": meta.get("collapsed", []),
+        "not_shown": {g: len(r) for g, r in meta.get("left_out", [])},
+    }
+
+
+def generate():
+    t0 = time.monotonic()
+    parts, items, since, meta = build()
+    blocks = [b for p in parts for b in p]
+    saved = [(b, b.raw) for b in blocks if b.full_raw is not None]
+    for b, _ in saved:
+        b.raw = b.full_raw
+    FULL_RENDER[0] = True
+    full = "\n".join(compose(p) for p in parts) + WHERE + not_shown(meta["left_out"])
+    FULL_RENDER[0] = False
+    for b, raw in saved:
+        b.raw = raw
+    level, bodies = 0, []
+    p3_later = next(b for b in parts[2] if b.title and b.title.startswith("### Promises due later"))
+    p3_later.more_only = True
+    for p in parts:
+        level = max(level, fit(p))
+        bodies.append(hard_cap(compose(p)))
+    meta["collapsed"] = sorted({b.src for b in blocks if b.src in COLLAPSIBLE and b.hidden()})
+    tool, page = meta["orders_page"]
+    if page:
+        tool.save_page(page)
+    atomic(MORE, full)
+    for rel, body in list(zip(PARTS, bodies))[
+        ::-1
+    ]:
+        atomic(rel, body)
+    atomic(SUMMARY, json.dumps(counts_of(meta, items), sort_keys=True))
+    return bodies, items, since, level, int((time.monotonic() - t0) * 1000)
+
+
+def expand(body):
+    return re.sub(
+        r"([\w]+)-\{([^{}\s]+)\}",
+        lambda m: " ".join(f"{m.group(1)}-{x}" for x in m.group(2).split(",")),
+        body,
+    )
+
+
+def job_born(key):
+    import subprocess
+
+    for unit in (f"mdaai-w-{key}", f"mdaai-bg-{key}"):
+        try:
+            out = subprocess.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    unit,
+                    "-p",
+                    "ActiveEnterTimestamp",
+                    "--timestamp=unix",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        m = re.search(r"=@(\d+)", out)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+JOB_BORN = job_born
+
+
+def split_new(miss):
+    try:
+        collected = json.loads(text(SUMMARY) or "{}").get("collected")
+    except ValueError:
+        collected = None
+    old, new = [], []
+    for it in miss:
+        born = JOB_BORN(it["key"]) if collected and it["src"] == "a" else None
+        if born is not None and born >= int(collected):
+            new.append((it, born))
+        else:
+            old.append(it)
+    return old, new
+
+
+def gate_entry(no_snapshot=False):
+    g = gate()
+    p = ROOT / ENTRY
+    try:
+        age = now() - p.stat().st_mtime
+    except OSError:
+        print(f"FAIL entry-gate: {ENTRY} missing; run bin/main-ops/entry-doc")
+        return 1
+    if age > FRESH:
+        print(
+            f"FAIL entry-gate: {ENTRY} is {int(age)} s old (> {FRESH} s); run bin/main-ops/entry-doc"
+        )
+        return 1
+    ver = version()
+    start = g.session_start(ver)
+    since = g.chat_since(ver, start)
+    items = g.collect(ver, start)
+    body = expand("".join(text(rel) for rel in PARTS))
+    big = [
+        f"{rel.name}={(ROOT / rel).stat().st_size}"
+        for rel in PARTS
+        if (ROOT / rel).exists() and (ROOT / rel).stat().st_size > PART_CAP
+    ]
+    if big:
+        print(f"FAIL entry-gate: part above {PART_CAP} B: {' '.join(big)}")
+        return 1
+    more = text(MORE)
+    chat_ok = [it for it in items if it["src"] == "i" and it["body"] in body + more]
+    try:
+        collapsed = set(json.loads(text(SUMMARY) or "{}").get("collapsed", [])) & COLLAPSIBLE
+    except ValueError:
+        collapsed = set()
+    linked = [
+        it for it in items if it["key"] in more or (it["src"] in collapsed and it["key"] in more)
+    ]
+    miss = [
+        m for m in g.missing([it for it in items if it not in chat_ok and it not in linked], body)
+    ]
+    miss, new = split_new(miss)
+    for m, born in new:
+        print(
+            f"NEW {g.SOURCES[m['src']]} {m['key']} (started {local_time(born, '%H:%M:%S')}, after this ENTRY)"
+        )
+    for m in miss:
+        print(f"MISSING {g.SOURCES[m['src']]} {m['key']}")
+    if any(it["key"] == "LIVE-WORK-ERROR" for it in items):
+        print("FAIL live-work error: running/unlanded could not be collected")
+        return 1
+    late = g.unfiled(g.chat_messages(since))
+    for m in late:
+        print(g.unfiled_line(m))
+    if late:
+        print(
+            f"REFUSE {len(late)} UNFILED owner message(s): file each verbatim in private/orders/ + an INDEX.md line "
+            "(same HH:MM), or add '<key>\tchat-only\t<reason>' to private/chat/FILED.tsv"
+        )
+    if miss or late:
+        return 1
+    if not no_snapshot:
+        g.write_snapshot(items, ver, start)
+    print(
+        f"PASS entry-gate items={len(items)} entry={len(body.encode())} B ({len(PARTS)} parts) age={int(age)} s"
+    )
+    return 0
+
+
+def delta():
+    try:
+        cur = json.loads(text(SUMMARY))
+    except ValueError:
+        cur = {}
+    if not cur:
+        return "ENTRY: no summary yet (bin/main-ops/entry-doc)"
+    try:
+        old = json.loads(text(SEEN) or "{}")
+    except ValueError:
+        old = {}
+    parts = []
+    if old:
+        if old.get("ver") != cur.get("ver"):
+            parts.append(f"new MAIN v{cur.get('ver')}")
+        if cur.get("cards_total") is not None and old.get("cards_total") is not None:
+            n = cur["cards_total"] - old["cards_total"]
+            if n:
+                parts.append(f"{n:+d} cards cut")
+            n = cur["cards_landed"] - old["cards_landed"]
+            if n:
+                parts.append(f"{n} landed")
+        st = sorted(set(cur.get("running", [])) - set(old.get("running", [])))
+        en = sorted(set(old.get("running", [])) - set(cur.get("running", [])))
+        if st:
+            parts.append(f"{len(st)} started ({' '.join(st[:4])}{' ...' if len(st) > 4 else ''})")
+        if en:
+            parts.append(f"{len(en)} ended ({' '.join(en[:4])}{' ...' if len(en) > 4 else ''})")
+        nu = sorted(set(cur.get("unlanded", [])) - set(old.get("unlanded", [])))
+        if nu:
+            parts.append(f"{len(nu)} new unlanded ({' '.join(nu[:4])})")
+        nc = len(set(cur.get("chat", [])) - set(old.get("chat", [])))
+        if nc:
+            parts.append(f"owner msg +{nc}")
+        na = sorted(set(cur.get("alarms", [])) - set(old.get("alarms", [])))
+        if na:
+            parts.append(f"alarms +{len(na)} ({' ; '.join(na[:3])})")
+        for k in ("promises", "waiting"):
+            if cur.get(k) != old.get(k):
+                parts.append(f"{k} {old.get(k)}->{cur.get(k)}")
+    else:
+        parts.append("first delta")
+    if cur.get("unfiled"):
+        parts.append(f"{cur['unfiled']} UNFILED owner msg")
+    parts.append(f"queue {cur.get('queue')}")
+    parts.append(f"running {len(cur.get('running', []))}")
+    atomic(SEEN, json.dumps(cur, sort_keys=True))
+    age = int((now() - cur.get("t", now())) // 60)
+    return "ENTRY: " + ", ".join(parts) + f" (doc {age} min old: private/main/ENTRY.md)"
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--print", action="store_true")
+    ap.add_argument("--gate", action="store_true")
+    ap.add_argument("--no-snapshot", action="store_true")
+    ap.add_argument("--delta", action="store_true")
+    ap.add_argument("--hidden", nargs="?", const="all", metavar="GROUP")
+    a = ap.parse_args()
+    os.umask(0o077)
+    if a.gate:
+        return gate_entry(a.no_snapshot)
+    if a.hidden:
+        return show_hidden(a.hidden)
+    if a.delta:
+        print(delta())
+        return 0
+    bodies, items, since, level, ms = generate()
+    if a.print:
+        sys.stdout.write("\n".join(bodies))
+    else:
+        sizes = "+".join(str(len(b.encode())) for b in bodies)
+        print(
+            f"ENTRY {sizes} B items={len(items)} level={level} ms={ms} -> {' '.join(str(p) for p in PARTS)}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as error:
+        print(f"FAIL entry-doc {type(error).__name__}: {error}"[:300])
+        sys.exit(1)

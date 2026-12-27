@@ -1,0 +1,16 @@
+{
+  "_doc": "topic packs for bin/main-ops/pack-build; add a topic when you have one",
+  "topics": {
+    "cards": {
+      "pull_when": "any card: write, start, judge or land one",
+      "globs": [
+        "state/rules/CARD-CONTRACT.md",
+        "state/rules/FACTORY.md"
+      ],
+      "match": [
+        "card",
+        "land"
+      ]
+    }
+  }
+}

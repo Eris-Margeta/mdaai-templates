@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# full-chain: runs a project's whole check on a fresh clone of one commit and records a pass.
+# Run by hand with a project name and a commit, before pushing.
+# Without it, files that exist only in your own folder can make broken code look fine.
+source "$(dirname -- "${BASH_SOURCE[0]}")/_summary.sh"
+gate_setup "$@"
+ROOT=${LAND_ROOT:-/opt/mdaai/hq}
+GE=/opt/mdaai/hq/bin/gate/gate-event
+ev() { "$GE" full-chain "$@" >/dev/null 2>&1 || true; }
+repo=$1 commit=$2 keep=0
+[ "$3" = "--keep" ] && keep=1
+[ -n "$repo" ] && [ -n "$commit" ] || {
+  gate_error 'usage: full-chain REPO COMMIT [--keep]'
+  echo "$gate_first_error" >&2; exit 2
+}
+t0=$(date +%s%N)
+ms() { echo $((($(date +%s%N) - t0) / 1000000)); }
+row=$(awk -F'\t' -v r="$repo" 'NR>1&&$1==r{print $2"\t"$4}' "$ROOT/state/repos.tsv")
+[ -n "$row" ] || {
+  gate_error "unknown repo $repo"
+  echo "$gate_first_error" >&2
+  ev refuse "$(ms)" "unknown repo"; exit 2
+}
+path=${row%%$'\t'*}
+gate=${row##*$'\t'}
+[ -e "$ROOT/state/gates/HOLD-DISK" ] && {
+  gate_error HOLD-DISK
+  echo "refused: HOLD-DISK" >&2
+  ev refuse "$(ms)" HOLD-DISK; exit 3
+}
+full=$(git -C "$path" rev-parse --verify -q "$commit^{commit}") || {
+  gate_error 'bad commit'
+  echo "bad commit" >&2
+  ev refuse "$(ms)" "bad commit"; exit 2
+}
+sha12=${full:0:12}
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  case "$CARGO_TARGET_DIR" in "${LAND_WORK:-/opt/mdaai/data/work/gates}/$repo-$sha12"/*) ;; *)
+    gate_error 'CARGO_TARGET_DIR preset outside clone'
+    echo "refused: $gate_first_error" >&2
+    ev refuse "$(ms)" "CARGO_TARGET_DIR preset"; exit 3
+    ;;
+  esac
+fi
+umask 022
+clone=${LAND_WORK:-/opt/mdaai/data/work/gates}/$repo-$sha12
+mkdir -p "$(dirname "$clone")" "$ROOT/state/gates/logs" "$ROOT/state/gates/markers/$repo"
+log=$ROOT/state/gates/logs/$repo-$sha12.log
+nuke() { [ -e "$1" ] && {
+  chmod -R u+w "$1" 2>/dev/null
+  rm -rf "$1"
+}; }
+nuke "$clone"
+rc=1
+if git clone -q --no-hardlinks --no-local "file://$path" "$clone" >"$log" 2>&1 && git -C "$clone" checkout -q --detach "$full" >>"$log" 2>&1; then
+  GOFLAGS="${GOFLAGS:+$GOFLAGS }-modcacherw" CARGO_TARGET_DIR="$clone/target" bash "$ROOT/$gate" "$clone" >>"$log" 2>&1
+  rc=$?
+fi
+secs=$((($(date +%s%N) - t0) / 1000000000))
+[ $keep -eq 0 ] && nuke "$clone"
+if [ $rc -eq 0 ]; then
+  printf '%s wall=%ss\n' "$(TZ=${TZ:-UTC} date '+%F %T')" "$secs" >"$ROOT/state/gates/markers/$repo/$full.ok"
+  echo "FULL-CHAIN $repo $sha12 GREEN ${secs}s log=$log"
+  ev pass "$(ms)" "$repo $sha12"; exit 0
+fi
+gate_error "$(awk '/^(FAIL |error:|error\[|fatal:|Error:)/ {print; exit}' "$log")"
+gate_error "full-chain exit $rc"
+echo "FULL-CHAIN $repo $sha12 RED ${secs}s log=$log"
+ev refuse "$(ms)" "$repo $sha12 rc=$rc"; exit 1

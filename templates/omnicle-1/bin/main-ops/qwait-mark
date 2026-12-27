@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# qwait-mark: notes when a job starts and stops waiting in a queue.
+# Called by tools that wait for a lock or a free slot.
+# Without it, waiting time looks like run time and a healthy worker can be stopped.
+main() {
+  k=${BG_ID:-${EXAMPLETOOL_CALLER:-}}
+  [ -n "$k" ] || exit 0
+  ev=${1:-}
+  case "$ev" in B | E | H | T) ;; *) exit 0 ;; esac
+  shift
+  [[ $k =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$ ]] || exit 0
+  f="${MDAAI_GATE_ROOT:-/opt/mdaai/hq}/state/out/bg-$k.qwait"
+  if [ "$ev" = T ]; then
+    [ -s "$f" ] || exit 0
+    [ "$(grep -E '^[BE] ' "$f" 2>/dev/null | tail -n 1 | cut -d' ' -f1)" = B ] && touch "$f" 2>/dev/null
+    exit 0
+  fi
+  h=$(printf '%s' "$*" | tr -c 'A-Za-z0-9_.:/@=+,-' '_' | cut -c1-120)
+  if [ "$ev" = B ] && [ -s "$f" ]; then
+    last=$(grep -E '^[BE] ' "$f" 2>/dev/null | tail -n 1 | cut -d' ' -f1)
+    [ "$last" = B ] && printf 'E %s\n' "$(stat -c %Y "$f")" >>"$f" 2>/dev/null
+  fi
+  printf '%s %s%s\n' "$ev" "$(date +%s)" "${h:+ $h}" >>"$f" 2>/dev/null
+  exit 0
+}
+main "$@"; exit $?

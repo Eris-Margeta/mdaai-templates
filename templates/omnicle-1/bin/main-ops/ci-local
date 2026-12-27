@@ -1,0 +1,4177 @@
+#!/usr/bin/env python3
+# ci-local: runs a project's CI checks on your own machines and records a pass for the tested code.
+# Run by hand or by a worker before landing; the landing tools look for that pass.
+# Without it, broken code is only found after it has been pushed to the shared CI.
+"""ci-local parity <repo> [--sha SHA]   (remote push-gating jobs vs local plan, see ci_local_parity.py; rc 0 green, 1 red, 2 unknown repo/rev)
+ci-local <worktree> [--smoke|--full|--mode quick|gate|final] [--no-cache] [--where split|host-main|host-b|host-c] [--jobs a,b] [--id ID] [--base SHA] [--parallel N] [--keep]
+
+Runs the Shopapp CI (ci.yml + stack.yml, parsed from the shipped commit)
+locally BEFORE anything is pushed to GitHub CI.
+  --where split (default): asks place-run's numbers (state/rules/MACHINES.md) and the free memory of host-b and
+    host-c. Every heavy part goes to the one of the two that ends sooner and has the memory for it. host-main takes only
+    generate and stack, and those only below its limits; a heavy part only when no other machine that can hold it answers,
+    one at a time, with a disk limit and one line in the inbox.
+    The parts of host-b, host-c and every other machine wait in one list (PartPool): a part its machine has no
+    place for now goes to the first one that has; a part that has begun stays; one without a result goes back once.
+  --where host-main: run all selected jobs locally on host-main in a transient systemd user scope
+    (MemoryMax/CPUQuota from CI_LOCAL_MEMORY_MAX / CI_LOCAL_CPU_QUOTA, nice 10, io.max).
+  --where host-b: folders on its cache disk /opt/mdaai/cicache. Refused while state/fleet/host-b.retired exists.
+  --where host-c: folders in memory (tmpfs), refused while too little memory is free.
+Green (exit 0) writes state/ci-local/<ID>.ok (tree, head, mode); land-card.sh gates on it.
+A part red only by 1 to 5 failed tests runs just these again, alone, twice, when it declares CI_ALONE_TEST and CI_ALONE_RAN_ALL
+Green twice and its package untouched by the group = LOAD-RED: the part counts as green, load_red=<test>
+stands in the summary, and the test gets a repair card in the feed.
+Exit: 0 green, 1 red, 2 usage/infra, 3 refused (a step ci-local cannot reproduce).
+"""
+
+import argparse, collections, ctypes, datetime, fcntl, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import ci_local_core as core
+import ci_infra
+
+if __name__ == "__main__" and not os.environ.get(
+    "HTIM_STEP"
+):
+    os.environ["HTIM_STEP"] = "1"
+    os.execv(
+        "/opt/mdaai/hq/bin/main-ops/step-time",
+        ["step-time", "ci-local", "--"] + [sys.executable] + sys.argv,
+    )
+
+if len(sys.argv) > 1 and sys.argv[1] == "parity":
+    import ci_local_parity
+
+    sys.exit(ci_local_parity.main(sys.argv[2:]))
+
+MDAAI = os.path.realpath(os.path.join(HERE, "..", ".."))
+STATE = os.environ.get("CI_LOCAL_STATE", os.path.join(MDAAI, "state"))
+HOST_B_HOST = os.environ.get("CI_LOCAL_HOST_B_HOST", "host-b")
+HOST_B_MIRROR = core.CACHE + "/mirror.git"
+HOST_C_HOST = os.environ.get("CI_LOCAL_HOST_C_HOST", "host-c")
+HOSTS = ("host-main", *dict.fromkeys(("host-b", "host-c") + core.OTHER_MACHINES))
+HOST_B_RETIRED = (
+    os.environ.get("CI_LOCAL_HOST_B_RETIRED") or "/opt/mdaai/hq/state/fleet/host-b.retired"
+)
+HOST_C_RULES = os.environ.get("CI_LOCAL_HOST_C_RULES", "/opt/mdaai/hq/state/rules/HOST_C-RAMDISK")
+HOST_C_MIN_AVAIL_GB = 8
+HOST_MAIN_MIRROR = core.HOST_MAIN_CACHE + "/mirror.git"
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
+HOST_C_SSH_OWN = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+SSH_PROBE = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+PRINT_LOCK = threading.Lock()
+NO_CACHE = [False]
+NO_FF = [False]
+PART_REUSE = [
+    None
+]
+
+
+def part_reuse_on():
+    try:
+        with open(os.path.join(MDAAI, "state", "rules", "CI-PART-REUSE")) as f:
+            return f.read().split()[:1] == ["on"]
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def part_reuse_files():
+    return [PART_REUSE[0]] if PART_REUSE[0] else []
+
+
+def part_reuse_prepare(out, repo, mode, cid):
+    PART_REUSE[0] = None
+    if not part_reuse_on():
+        return
+    read = mode != "full" and not NO_CACHE[0] and not core.PART_NEVER_READ.search(cid)
+    try:
+        doc = core.part_snapshot(
+            os.path.join(STATE, "ci-local", "parts"),
+            repo,
+            os.path.join(MDAAI, "state", "rules", "CI-PART-INPUTS.tsv"),
+            read,
+        )
+    except Exception as e:
+        print("ci-local: part store unreadable, every part runs: %r" % e, flush=True)
+        doc = {"read": False, "repo": repo, "rows": {}, "green": {}}
+    path = os.path.join(out, "part-reuse.json")
+    with open(path, "w") as f:
+        json.dump(doc, f)
+    PART_REUSE[0] = path
+
+
+def part_reuse_finish(out, repo, results, sha):
+    if not PART_REUSE[0]:
+        return
+    for x in results:
+        if core.is_kept(x):
+            print("  REUSED %s from %s" % (x["job"], x.get("log")))
+    try:
+        store = os.path.join(STATE, "ci-local", "parts")
+        core.part_store(store, repo, results, os.path.relpath(out, MDAAI), sha)
+        core.part_prune(store)
+    except Exception as e:
+        print("ci-local: part store not written: %r" % e, flush=True)
+
+
+def sh(*a, **kw):
+    r = subprocess.run(list(a), text=True, capture_output=True, **kw)
+    if r.returncode:
+        raise RuntimeError(
+            "%s -> rc=%d: %s" % (" ".join(a[:4]), r.returncode, r.stderr.strip()[-400:])
+        )
+    return r.stdout.strip()
+
+
+def remote(cmd, host=HOST_B_HOST, **kw):
+    return subprocess.run(SSH + [host, cmd], text=True, **kw)
+
+
+def snapshot(wt):
+    head = sh("git", "-C", wt, "rev-parse", "HEAD")
+    with tempfile.TemporaryDirectory() as d:
+        idx = os.path.join(d, "index")
+        env = dict(os.environ, GIT_INDEX_FILE=idx)
+        sh("git", "-C", wt, "read-tree", head, env=env)
+        sh("git", "-C", wt, "add", "-A", env=env)
+        tree = sh("git", "-C", wt, "write-tree", env=env)
+    if tree == sh("git", "-C", wt, "rev-parse", head + "^{tree}"):
+        return head, head, tree
+    env = dict(
+        os.environ,
+        GIT_AUTHOR_NAME="ci-local",
+        GIT_AUTHOR_EMAIL="ci-local@localhost",
+        GIT_COMMITTER_NAME="ci-local",
+        GIT_COMMITTER_EMAIL="ci-local@localhost",
+    )
+    commit = sh(
+        "git",
+        "-C",
+        wt,
+        "commit-tree",
+        tree,
+        "-p",
+        head,
+        "-m",
+        "ci-local snapshot of %s" % wt,
+        env=env,
+    )
+    return head, commit, tree
+
+
+def _term(
+    sig, frame
+):
+    raise KeyboardInterrupt
+
+
+QUEUE = os.environ.get("CI_LOCAL_QUEUE", "/tmp/ci-local-queue")
+QUEUE_PRIO_FILE = os.environ.get("CI_LOCAL_PRIO_FILE", "/opt/mdaai/hq/state/ci-local/PRIO")
+
+
+def is_prio(cid):
+    if os.environ.get("CI_LOCAL_PRIO") == "1":
+        return True
+    try:
+        return cid in open(QUEUE_PRIO_FILE).read().split()
+    except OSError:
+        return False
+
+
+def _alive(tag):
+    try:
+        pid, st = tag.split(":")
+        with open("/proc/%s/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[19] == st
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _tag(pid):
+    with open("/proc/%d/stat" % pid) as f:
+        return "%d:%s" % (pid, f.read().rsplit(")", 1)[1].split()[19])
+
+
+_TICKET = None
+
+
+def _write_ticket(path):
+    d = os.path.dirname(path)
+    tmp = os.path.join(os.path.dirname(d), ".ticket-" + os.path.basename(path))
+    with open(tmp, "w") as f:
+        f.write(_tag(os.getpid()) + "\n")
+    os.rename(tmp, path)
+
+
+def acquire(cid, slots):
+    import atexit
+
+    os.makedirs(QUEUE, mode=0o777, exist_ok=True)
+    prio = is_prio(cid)
+    mine = "%020d-%d-%s" % (time.time_ns() - (10**18 if prio else 0), os.getpid(), cid)
+    if prio:
+        print("ci-local: PRIO ticket for %s" % cid, flush=True)
+    path = os.path.join(QUEUE, mine)
+    global _TICKET
+    _TICKET = path
+    _write_ticket(path)
+    atexit.register(lambda: os.path.exists(path) and os.unlink(path))
+    last = None
+    waiting = False
+    t_hb = t_print = 0.0
+    while True:
+        live = []
+        for t in sorted(os.listdir(QUEUE)):
+            try:
+                tag = open(os.path.join(QUEUE, t)).read().strip()
+            except OSError:
+                continue
+            if t == mine or _alive(tag):
+                live.append(t)
+            else:
+                try:
+                    os.unlink(os.path.join(QUEUE, t))
+                except OSError:
+                    pass
+        pos = live.index(mine)
+        if pos < slots:
+            if waiting:
+                _qwait("E")
+            return
+        holder = live[0].split("-", 2)[2]
+        now = time.time()
+        if (
+            not waiting
+        ):
+            waiting = True
+            _qwait("B", holder)
+            t_hb = t_print = now
+        elif now - t_hb >= 60:
+            _qwait("T")
+            t_hb = now
+        if (pos, holder) != last or now - t_print >= 300:
+            t_print = now
+            print(
+                "WAIT ci-local %s behind %s (position %d, slots %d)"
+                % (cid, holder, pos - slots + 1, slots),
+                flush=True,
+            )
+            last = (pos, holder)
+        time.sleep(float(os.environ.get("CI_LOCAL_QUEUE_POLL", "2")))
+
+
+HOSTQ = os.environ.get("CI_LOCAL_HOSTQ", "/tmp/ci-local-hostq")
+CAP_FILE = os.environ.get("CI_LOCAL_CAPACITY", "/opt/mdaai/hq/state/rules/CI-CAPACITY")
+
+
+def read_capacity():
+    caps, heavy = {"host-main": 2, "host-b": 1}, {"rust-backend", "stack"}
+    try:
+        for line in open(CAP_FILE):
+            w = line.split("#")[0].split()
+            if len(w) >= 2 and w[0] == "heavy":
+                heavy = set(w[1:])
+            elif len(w) == 2 and w[1].isdigit():
+                caps[w[0]] = max(1, int(w[1]))
+    except OSError:
+        pass
+    caps["host-c"] = read_host_c_concurrency()
+    return caps, heavy
+
+
+MODE_FILE = os.environ.get("CI_LOCAL_MODE_FILE", "/opt/mdaai/hq/state/rules/MODE")
+
+
+def crunch_active():
+    try:
+        for line in open(os.environ.get("CI_LOCAL_MODE_FILE", MODE_FILE)):
+            m = re.match(r"\s*MODE\s*[= ]\s*([A-Za-z]+)", line)
+            if m:
+                return m.group(1).upper() == "CRUNCH"
+    except OSError:
+        pass
+    return False
+
+
+def read_crunch_capacity():
+    caps, heavy_only = {}, False
+    try:
+        for line in open(CAP_FILE):
+            w = line.split("#")[0].split()
+            if len(w) == 3 and w[0] == "crunch" and w[2].isdigit():
+                caps[w[1]] = max(1, int(w[2]))
+            elif len(w) == 2 and w[0] == "heavy-excludes":
+                heavy_only = w[1] == "heavy"
+    except OSError:
+        pass
+    return caps, heavy_only
+
+
+def read_host_c_concurrency(path=None):
+    n = 1
+    try:
+        for line in open(path or HOST_C_RULES):
+            m = re.match(r"\s*CI_CONCURRENCY\s*=\s*(\d+)", line)
+            if m:
+                n = max(1, int(m.group(1)))
+    except OSError:
+        pass
+    return n
+
+
+def host_c_guard_script(min_gb=HOST_C_MIN_AVAIL_GB):
+    return (
+        "test \"$(findmnt -no FSTYPE -T %(root)s)\" = tmpfs || { echo 'host-c: %(root)s is not tmpfs, refusing'; exit 6; }; "
+        "a=$(awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo); "
+        'test "$a" -ge %(g)d || { echo "host-c: MemAvailable ${a}G < %(g)dG, refusing"; exit 5; }; '
+        "/usr/local/bin/host-c-cache-prune %(root)s || true; " % {"root": core.ROOT, "g": min_gb}
+    )
+
+
+def _qwait_file():
+    k = os.environ.get("BG_ID") or os.environ.get("EXAMPLETOOL_CALLER") or ""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", k):
+        return None
+    return os.path.join(
+        os.environ.get("MDAAI_GATE_ROOT", "/opt/mdaai/hq"), "state", "out", "bg-%s.qwait" % k
+    )
+
+
+def _qwait(ev, holder=""):
+    f = _qwait_file()
+    if not f:
+        return
+    try:
+        if ev == "T":
+            os.utime(f)
+        else:
+            h = re.sub(r"[^A-Za-z0-9_.:/@=+,-]", "_", holder)[:120]
+            if ev == "B" and os.path.exists(
+                f
+            ):
+                evs = [l.split()[0] for l in open(f) if l[:2] in ("B ", "E ")]
+                if evs and evs[-1] == "B":
+                    with open(f, "a") as fh:
+                        fh.write("E %d\n" % int(os.stat(f).st_mtime))
+            with open(f, "a") as fh:
+                fh.write("%s %d%s\n" % (ev, int(time.time()), " " + h if h else ""))
+    except OSError:
+        pass
+
+
+_DOOR = {}
+_GRANTS = {}
+_DOOR_LOCK = threading.Lock()
+MEM_WAIT = [
+    0
+]
+USE_CLASS = {}
+
+
+def door():
+    with _DOOR_LOCK:
+        if "mod" not in _DOOR:
+            _DOOR["mod"] = None
+            if HOSTQ != "/tmp/ci-local-hostq" and not os.environ.get("FAIR_STATE"):
+                return None
+            try:
+                import importlib.machinery
+                import importlib.util
+
+                loader = importlib.machinery.SourceFileLoader(
+                    "fair_yield", os.path.join(HERE, "fair-yield")
+                )
+                mod = importlib.util.module_from_spec(
+                    importlib.util.spec_from_loader("fair_yield", loader)
+                )
+                loader.exec_module(mod)
+                place = mod.load_place()
+                if mod.door_here(place):
+                    _DOOR["mod"] = (mod, place)
+            except Exception as e:
+                print("ci-local: no door (%r), runs without asking" % e, flush=True)
+        return _DOOR["mod"]
+
+
+def slice_class(heavy):
+    return "shopapp-rust" if heavy else "ci-light"
+
+
+def door_ask(path, host, cid, heavy, prio):
+    d = door()
+    if not d:
+        return ""
+    key = _GRANTS[path] = re.sub(r"\W", "_", os.path.basename(path))[-120:]
+    try:
+        ref, why = d[0].ask(d[1], host, cid, slice_class(heavy), prio=prio, key=key, fresh=True)
+        return "" if ref else why
+    except Exception as e:
+        print("ci-local: the door failed (%r), runs without asking" % e, flush=True)
+        return ""
+
+
+def door_jobs(host, ids, heavy_ids, par, cjobs):
+    d = door()
+    rust = len(set(ids) & set(heavy_ids))
+    if not d or not rust or "CI_LOCAL_CARGO_JOBS" in os.environ:
+        return cjobs
+    return max(1, d[0].width(d[1], host, slice_class(True)) // min(max(1, par), rust))
+
+
+def door_used(cls, host, cpu, secs):
+    d = door()
+    if d and cls and cpu is not None:
+        d[0].used(cls, host, cpu, secs)
+
+
+def scope_cpu(p, out):
+    while p.poll() is None:
+        try:
+            with open("/proc/%d/cgroup" % p.pid) as f:
+                g = f.read().strip().split("::", 1)[1]
+            if "/run-cilocal-" in g:
+                with open("/sys/fs/cgroup%s/cpu.stat" % g) as f:
+                    out[0] = int(f.readline().split()[1]) / 1e6
+        except (OSError, IndexError, ValueError):
+            pass
+        time.sleep(1)
+
+
+def host_acquire(host, cid, heavy_me, prio, abort=None):
+    import atexit
+
+    caps, _ = read_capacity()
+    n = caps.get(host, 1)
+    heavy_only = False
+    if (
+        crunch_active()
+    ):
+        ccaps, heavy_only = read_crunch_capacity()
+        n = max(n, ccaps.get(host, n))
+    d = os.path.join(HOSTQ, host)
+    os.makedirs(d, mode=0o777, exist_ok=True)
+    mine = "%020d-%d-%s-%s" % (
+        time.time_ns() - (10**18 if prio else 0),
+        os.getpid(),
+        "H" if heavy_me else "L",
+        cid,
+    )
+    path = os.path.join(d, mine)
+    _write_ticket(path)
+    atexit.register(lambda: os.path.exists(path) and os.unlink(path))
+    last = None
+    while True:
+        live = []
+        for t in sorted(os.listdir(d)):
+            try:
+                tag = open(os.path.join(d, t)).read().strip()
+            except OSError:
+                continue
+            if t == mine or _alive(tag):
+                live.append(t)
+            else:
+                try:
+                    os.unlink(os.path.join(d, t))
+                except OSError:
+                    pass
+        if abort is not None and abort():
+            host_release(path)
+            return None
+        ahead = live[: live.index(mine)]
+        ahead_heavy = any(t.split("-", 3)[2] == "H" for t in ahead)
+        if (
+            len(ahead) < n
+            and (heavy_only or not ahead_heavy)
+            and (not heavy_me or (not ahead_heavy if heavy_only else not ahead))
+        ):
+            no = door_ask(path, host, cid, heavy_me, prio)
+            if not no:
+                if last is not None:
+                    _qwait("E")
+                return path
+            now = -1
+            head = "door:" + no
+        else:
+            no, now = "", len(ahead)
+            head = "ci-host:%s:%s" % (host, ahead[0].split("-", 3)[-1] if ahead else "?")
+        if last is None:
+            _qwait("B", head)
+        elif now != last:
+            _qwait("H", head)
+        else:
+            _qwait("T")
+        if no and now != last:
+            print("WAIT %s %s for threads: %s" % (host, cid, no), flush=True)
+            last = now
+        elif now != last:
+            print(
+                "WAIT %s %s%s: %d ahead (slots %d)"
+                % (host, cid, " [heavy]" if heavy_me else "", len(ahead), n),
+                flush=True,
+            )
+            last = now
+        time.sleep(float(os.environ.get("CI_LOCAL_QUEUE_POLL", "2")))
+
+
+def queue_ahead(host):
+    d = os.path.join(HOSTQ, host)
+    n = 0
+    try:
+        for t in os.listdir(d):
+            try:
+                if _alive(open(os.path.join(d, t)).read().strip()):
+                    n += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return n
+
+
+def host_release(path):
+    key = _GRANTS.get(path)
+    if key and door():
+        try:
+            door()[0].withdraw(os.getpid(), key)
+        except OSError:
+            pass
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _psi_some(text):
+    for line in text.splitlines():
+        if line.startswith("some "):
+            for tok in line.split():
+                if tok.startswith("avg10="):
+                    return float(tok.split("=", 1)[1])
+    return 0.0
+
+
+def probe_host_main():
+    try:
+        cpu = _psi_some(open("/proc/pressure/cpu").read())
+        mem = _psi_some(open("/proc/pressure/memory").read())
+        avail_kb = int(
+            [l.split()[1] for l in open("/proc/meminfo") if l.startswith("MemAvailable:")][0]
+        )
+        disk_root = core.HOST_MAIN_ROOT if os.path.isdir(core.HOST_MAIN_ROOT) else "/opt/mdaai/data"
+        disk_gb = shutil.disk_usage(disk_root).free / float(1 << 30)
+        gh = subprocess.run(["pgrep", "-fc", "Runner.Worker"], capture_output=True, text=True)
+        gh_busy = int((gh.stdout.strip() or "0").splitlines()[0]) if gh.returncode in (0, 1) else 0
+        return {
+            "ok": os.path.isdir(core.HOST_MAIN_ROOT),
+            "cpu_psi": cpu,
+            "mem_psi": mem,
+            "avail_gb": avail_kb / 1048576.0,
+            "disk_gb": disk_gb,
+            "gh_busy": gh_busy,
+            "night": core.is_host_main_night(),
+            "reason": "" if os.path.isdir(core.HOST_MAIN_ROOT) else ("missing " + core.HOST_MAIN_ROOT),
+        }
+    except Exception as e:
+        return {"ok": False, "reason": str(e)[:80]}
+
+
+def probe_host_b(host=HOST_B_HOST):
+    script = (
+        "cat /proc/pressure/cpu; echo @; cat /proc/pressure/memory; echo @; "
+        "awk '/^MemAvailable:/{print $2}' /proc/meminfo; echo @; "
+        "df -Pk /opt/mdaai/data | awk 'NR==2{print $4}'; echo @; "
+        "(pgrep -fc Runner.Worker || true); echo @; "
+        "(test -d /opt/mdaai/work/ci-local && echo 1 || echo 0)"
+    )
+    try:
+        r = subprocess.run(SSH_PROBE + [host, script], capture_output=True, text=True, timeout=8)
+        if r.returncode != 0:
+            return {"ok": False, "reason": "ssh rc=%d" % r.returncode}
+        parts = r.stdout.split("@")
+        if len(parts) < 6 or parts[5].strip() != "1":
+            return {"ok": False, "reason": "missing /opt/mdaai/work/ci-local"}
+        return {
+            "ok": True,
+            "cpu_psi": _psi_some(parts[0]),
+            "mem_psi": _psi_some(parts[1]),
+            "avail_gb": int(parts[2].strip()) / 1048576.0,
+            "disk_gb": int(parts[3].strip()) / 1048576.0,
+            "gh_busy": int((parts[4].strip() or "0").splitlines()[0]),
+            "night": False,
+            "reason": "",
+        }
+    except Exception as e:
+        return {"ok": False, "reason": str(e)[:80]}
+
+
+def probe_second():
+    if os.path.exists("/opt/mdaai/hq/state/ci-local/HOST_C_OFF"):
+        return {"ok": False, "reason": "HOST_C_OFF"}
+    r = probe_host_c()
+    if r.get("ok") and r.get("avail_gb", 0) < HOST_C_MIN_AVAIL_GB + 4:
+        return {
+            "ok": False,
+            "reason": "host-c RAM %dG < %dG" % (r["avail_gb"], HOST_C_MIN_AVAIL_GB + 4),
+        }
+    return r
+
+
+def _hostcap_run(host, cmd):
+    if host == "host-main":
+        return subprocess.run(["bash", "-c", cmd], capture_output=True, timeout=15).returncode
+    return subprocess.run(SSH_PROBE + [host, cmd], capture_output=True, timeout=15).returncode
+
+
+HOST_C_MEM_PROBE = r"""
+D=@DISK@
+L=$HOME/shopapp-host-c/limits.env; [ -r "$L" ] && . "$L"
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+mb() { [ -r "$1/memory.stat" ] || { echo 0; return; }; awk '$1 == "anon" || $1 == "shmem" || $1 == "kernel" {s += $2} END {print int(s / 1048576)}' "$1/memory.stat"; }
+group() { g=$(systemctl --user show "$1" -p ControlGroup --value 2>/dev/null); [ -n "$g" ] && echo "/sys/fs/cgroup$g" || echo /none; }
+echo "limit ${HOST_C_SLICES:-1} ${HOST_C_PART_MAX:-${HOST_C_CARD_RUN_MAX:-8G}} ${HOST_C_CARDS_MAX_GB:-16} ${HOST_C_FLOOR_GB:-8} ${HOST_C_RUNNER_GB:-16}"
+awk '/^MemAvailable:/{print "avail " int($2 / 1024)}' /proc/meminfo
+c=$(group cards.slice)
+echo "cards $(mb "$c")"
+echo "ci $(mb "$(group ci.slice)")"
+for d in "$c"/cards-*.scope; do
+  [ -d "$d" ] || continue
+  n=$(systemctl --user show "${d##*/}" -p Description --value 2>/dev/null | sed -n 's/^need=\([0-9][0-9]*\) .*/\1/p')
+  echo "scope ${d##*/} $(mb "$d") ${n:-0}"
+done
+# build folders go to the disk (core.shopapp_target asks the same); how full one is does not matter then
+[ -d "${D%/*}" ] && echo "disk $D" && exit 0
+for i in 0 1 2 3 4 5 6 7; do
+  w=@CACHE@/ws/rust-backend.$i
+  if [ -e "$w.lock" ]; then flock -n "$w.lock" true || continue; fi
+  h=$(printf %s "$w" | sha256sum | cut -c1-16)
+  echo "target $(timeout 10 du -sm "@TOOL@/shopapp-rust/$h/target/." 2>/dev/null | cut -f1)"
+  break
+done
+"""
+
+
+def host_c_room(own=None):
+    script = HOST_C_MEM_PROBE.replace("@CACHE@", core.CACHE).replace("@DISK@", core.HOST_C_CARDS_DISK)
+    script = script.replace("@TOOL@", os.path.join(core.CACHE, core.TOOLCACHE_DIR))
+    try:
+        r = subprocess.run(
+            SSH_PROBE + [HOST_C_HOST, "bash -c " + shlex.quote(script)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        text = r.stdout
+    except (subprocess.SubprocessError, OSError):
+        text = ""
+    return core.host_c_mem_room(text, own)
+
+
+HOST_B_MEM_PROBE = r"""
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+mb() { awk '$1 == "anon" || $1 == "shmem" || $1 == "kernel" {s += $2} END {print int(s / 1048576)}' "$1/memory.stat" 2>/dev/null || echo 0; }
+@READY@ || exit 4
+systemctl --user show -p Version >/dev/null || exit 5 # no memory groups there
+one=@ONE@ cards=@CARDS@
+all=$(awk '/^MemTotal:/{print int($2 / 1048576)}' /proc/meminfo) # no LIMIT line: all its memory but the floor
+[ "$one" -gt 0 ] || one=$((all - @FLOOR@))
+[ "$cards" -gt 0 ] || cards=$((all - @FLOOR@))
+echo "limit 1 ${one}G $cards @FLOOR@ 0"
+echo "cores $(nproc)"
+awk '/^MemAvailable:/{print "avail " int($2 / 1024)}' /proc/meminfo
+sum=0
+for u in $(systemctl --user list-units --plain --no-legend --state=active 'cards-*.scope' | awk '{print $1}'); do
+  d=/sys/fs/cgroup$(systemctl --user show "$u" -p ControlGroup --value)
+  m=$(mb "$d"); sum=$((sum + m))
+  n=$(systemctl --user show "$u" -p Description --value | sed -n 's/^need=\([0-9][0-9]*\) .*/\1/p')
+  echo "scope $u $m ${n:-0}"
+done
+echo "cards $sum"
+echo "ci 0"
+"""
+
+HOST_B_RUN = r"""
+id=$1 need=$2; shift 2
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+unit=cards-$id-$$.scope
+systemd-run --user --scope --quiet --unit="$unit" --description="need=$need ci-local" -p MemoryMax=$((need + 3))G \
+  -p MemorySwapMax=0 -p OOMPolicy=kill -p CPUWeight=50 -- nice -n 10 bash -c '"$@"; rc=$?
+g=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+echo "host-b-run: peak $(($(cat "$g/memory.peak") / 1048576)) MB cpu $(awk "/^usage_usec/{print int(\$2 / 1000000)}" "$g/cpu.stat") s"
+[ $rc -ne 0 ] && grep -q "^oom_kill [1-9]" "$g/memory.events" && exit 75
+exit $rc' host-b-run "$@" <&0 &
+pid=$!
+trap 'systemctl --user stop "$unit" 2>/dev/null; wait $pid; exit 143' TERM INT HUP
+wait $pid
+rc=$?
+if [ $rc -ne 0 ]; then
+  [ $rc -eq 75 ] && r=oom-kill || for _ in $(seq 25); do
+    r=$(systemctl --user show "$unit" -p Result --value 2>/dev/null)
+    [ "$r" = oom-kill ] && break
+    [ $rc -lt 128 ] && break
+    sleep 0.2
+  done
+  systemctl --user reset-failed "$unit" 2>/dev/null
+  [ "$r" = oom-kill ] && { echo "WHY:MEM host-b cards: $id stopped at the limit ($((need + 3)) GB)"; exit 75; }
+fi
+exit $rc
+"""
+
+
+def place_mod():
+    if "place" not in _DOOR:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("place_run", os.path.join(HERE, "place-run"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("place_run", loader))
+        loader.exec_module(mod)
+        _DOOR["place"] = mod
+    return _DOOR["place"]
+
+
+def ssh_name(host):
+    return {"host-b": HOST_B_HOST, "host-c": HOST_C_HOST}.get(host, host)
+
+
+def room_of(host, own=None):
+    if host == "host-c":
+        return host_c_room(own)
+    return host_b_room(own) if host == "host-b" else vm_room(host, own)
+
+
+def machine_limit(key, default, host="host-b"):
+    try:
+        return int(place_mod().limits()[0].get((host, key), default))
+    except OSError:
+        return default
+
+
+def host_b_room(own=None):
+    return vm_room("host-b", own)
+
+
+def vm_room(host, own=None):
+    on_host_b = host == "host-b"
+    ready = "mountpoint -q /opt/mdaai/cicache" if on_host_b else "[ -w %s ]" % os.path.dirname(core.ROOT)
+    script = HOST_B_MEM_PROBE.replace("@READY@", ready)
+    script = script.replace("@ONE@", str(machine_limit("part_gb", 12 if on_host_b else 0, host)))
+    script = script.replace("@CARDS@", str(machine_limit("cards_gb", 14 if on_host_b else 0, host)))
+    script = script.replace("@FLOOR@", str(machine_limit("floor_gb", 3 if on_host_b else 8, host)))
+    try:
+        r = subprocess.run(
+            SSH_PROBE + [ssh_name(host), "bash -c " + shlex.quote(script)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        room = core.host_c_mem_room(r.stdout if r.returncode == 0 else "", own)
+    except (subprocess.SubprocessError, OSError):
+        room = {"known": False}
+    return room if room["known"] else {"one": 0.0, "free": 0.0, "warm": False, "known": False}
+
+
+def look_at_places():
+    place = place_mod()
+    lim, _ = place.limits()
+    held = core.pool_guard_status()
+    caps, _ = read_capacity()
+    med = float(os.environ.get("CI_LOCAL_MEDIAN_S", "150"))
+    box = {}
+    ask = {
+        "states": lambda: dict(
+            place.remote_states(
+                [(h, core.HOST_B_DISK if h == "host-b" else core.ROOT) for h in core.OTHER_MACHINES]
+            )
+        ),
+        "png": lambda: {h: core.probe_medialib(h, _hostcap_run) for h in core.OTHER_MACHINES},
+        **{h: lambda h=h: room_of(h) for h in core.OTHER_MACHINES},
+    }
+    ths = [threading.Thread(target=lambda k=k, f=f: box.update({k: f()})) for k, f in ask.items()]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    out, budget = {}, place.threads()[0]
+    for h in core.OTHER_MACHINES:
+        st, room = box.get("states", {}).get(h), box.get(h) or {"known": False}
+        why = ""
+        if h == "host-c" and os.path.exists("/opt/mdaai/hq/state/ci-local/HOST_C_OFF"):
+            why = "HOST_C_OFF"
+        elif h == "host-b" and os.path.exists(HOST_B_RETIRED):
+            why = "retired"
+        elif h in held["held"]:
+            why = held["held"][h]
+        elif not st:
+            why = "not reachable"
+        elif not room["known"]:
+            why = "no clear answer about its memory"
+        elif st["disk_gb"] < lim.get((h, "disk_gb"), lim[("remote", "disk_gb")]):
+            why = "disk %d GB free" % st["disk_gb"]
+        out[h] = {
+            "answers": not why,
+            "why": why,
+            "over": place.over(st, lim, h) if st else "",
+            "room": room,
+            "par": host_parallel(h, 0, False)[0],
+            "delay": core.queue_start_delay(caps.get(h, 1), queue_ahead(h), med),
+            "png": box.get("png", {}).get(h, False),
+            "threads": (budget.get(h) or room.get("cores") or 0)
+            * max(0.05, 1 - (st or {}).get("load_pct", 0) / 100.0),
+        }
+    host_main = held["held"].get("host-main", "")
+    if not host_main and held["host_main_root_gb"] is not None and held["host_main_root_gb"] < core.HOST_MAIN_ROOT_MIN_GB:
+        host_main = "/ has %.0fG free" % held["host_main_root_gb"]
+    over = place.over(place.local_state(), lim)
+    out["host-main"] = {"ok": os.path.isdir(core.HOST_MAIN_ROOT) and not over, "over": over, "held": host_main}
+    return out
+
+
+def may_take(host, sl, planned_run, places, rules):
+    parts = core.slice_parts(sl, planned_run)
+    p = places.get(host) or {}
+    if host == "host-main":
+        return bool(p.get("ok")) and all(jid in core.SMALL_JOBS for jid, _, _, _ in parts)
+    return bool(p.get("answers")) and all(
+        not core.part_barred(host, jid, label, p, rules["only"])
+        and core.host_c_fits(core.part_mem_gb(jid, m, host=host, disk=p["room"].get("disk")), p["room"])
+        for jid, _, label, m in parts
+    )
+
+
+SCREENS_GB = 8
+SCREENS_FILES = ("screens-bundle", "layout-invariants.mjs", "png-delta.mjs", "ui-gate")
+PW_CORE = "/opt/mdaai/work/tools/playwright-1.65.1/node_modules/playwright-core"
+SCREENS_SH = r"""
+cd "$1/mdaai" || exit 2
+v=$(tr -d 'v \n' <../src/.node-version 2>/dev/null)
+[ -x "$2/node/$v/bin/node" ] && PATH=$2/node/$v/bin:$PATH
+export PATH PLAYWRIGHT_CORE_DIR=$1/playwright-core PLAYWRIGHT_BROWSERS_PATH=$2/tc/ms-playwright-1.65.1 TMPDIR=$1/tmp
+exec 3<&0
+"$HOME/shopapp-host-c/host-c-run" cards "$3" -- bin/main-ops/screens-bundle "${@:4}" </dev/null &
+p=$!
+(cat <&3 >/dev/null; kill -TERM $p 2>/dev/null) &
+w=$!
+wait $p
+rc=$?
+kill $w 2>/dev/null
+exit $rc
+"""
+
+
+def screens_place(cid, places, rules, active_procs, proc_lock):
+    if not places:
+        return None
+    p = places.get("host-c") or {}
+    if p.get("answers") and SCREENS_GB <= p["room"]["one"]:
+        return lambda *a: screens_on_host_c(cid, active_procs, proc_lock, *a)
+
+    def here(*a):
+        raise RuntimeError("host-c " + (p.get("why") or "has no memory for it"))
+
+    if any(p.get("answers") for h, p in places.items() if h != "host-main"):
+        return here
+    core.inbox_alarm("CI-PLACE", "screens of %s on host-main: no other machine answers" % cid)
+    return None
+
+
+def screens_on_host_c(cid, active_procs, proc_lock, run_id, changed, wt, sha, base):
+    import tarfile
+
+    until = time.time() + max(MEM_WAIT[0], 60)
+    while not STOPPING.is_set():
+        room = host_c_room()
+        if core.host_c_fits(SCREENS_GB, room):
+            break
+        if time.time() > until:
+            raise RuntimeError("no memory on host-c (%d GB free)" % room["free"])
+        STOPPING.wait(float(os.environ.get("CI_LOCAL_HOST_C_POLL", "30")))
+    scratch = "%s/%s-sc-%s" % (core.ROOT, cid[:17], time.strftime("%m%dT%H%M%S"))
+    state = os.path.join(HERE, "..", "..", "state")
+    tree = sh("git", "-C", wt, "rev-parse", base + "^{tree}") if base else ""
+    ssh = SSH + HOST_C_SSH_OWN + [HOST_C_HOST]
+
+    def unpack(folder, fill):
+        q = "mkdir -p {0} && tar -x -C {0}".format(shlex.quote(scratch + "/" + folder))
+        t = subprocess.Popen(ssh + [q], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        fill(t.stdin)
+        t.stdin.close()
+        err = t.stderr.read().decode("utf-8", "replace")
+        if t.wait():
+            raise RuntimeError("copy of %s to host-c: %s" % (folder, err[-200:]))
+
+    def tool(pipe):
+        with tarfile.open(fileobj=pipe, mode="w|") as t:
+            for f in SCREENS_FILES:
+                t.add(os.path.realpath(os.path.join(HERE, f)), "mdaai/bin/main-ops/" + f)
+            t.add(os.path.join(state, "rules"), "mdaai/state/rules")
+            t.add(PW_CORE, "playwright-core")
+            for d in ("screens-base-cache", "screens-base-cache-shots"):
+                full = os.path.join(state, d)
+                for f in os.listdir(full) if tree and os.path.isdir(full) else []:
+                    if f.startswith(tree) and ".tmp" not in f:
+                        t.add(os.path.join(full, f), "mdaai/state/%s/%s" % (d, f))
+            for f, text in (("changed.txt", "\n".join(changed) + "\n"), ("tmp/.keep", "")):
+                info = tarfile.TarInfo(f)
+                info.size = len(text.encode())
+                t.addfile(info, __import__("io").BytesIO(text.encode()))
+
+    def source(commit):
+        def fill(pipe):
+            if subprocess.run(["git", "-C", wt, "archive", commit], stdout=pipe).returncode:
+                raise RuntimeError("git archive of %s failed" % commit[:12])
+
+        return fill
+
+    try:
+        unpack(".", tool)
+        unpack("src", source(sha))
+        args = [run_id, "-", "--changed-file", scratch + "/changed.txt"]
+        args += ["--checkout", scratch + "/src", "--canonical-id", cid]
+        if tree:
+            unpack("base", source(base))
+            args += ["--base-checkout", scratch + "/base", "--base-tree", tree]
+        uid = "cilocal-" + os.path.basename(scratch)
+        words = ["bash", "-c", SCREENS_SH, "screens", scratch, core.CACHE, uid, *args]
+        p = subprocess.Popen(
+            ssh + ["HOST_C_NEED_GB=%d %s" % (SCREENS_GB, shlex.join(words))],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        with proc_lock:
+            active_procs.append(p)
+        errs = []
+        th = threading.Thread(target=lambda: errs.append(p.stderr.read()))
+        th.start()
+        text = p.stdout.read()
+        rc = p.wait()
+        th.join()
+        note = "screens ran on host-c, peak memory %s\n" % place_run("host-c-peak", uid, timeout=60)[1]
+        if rc not in (
+            0,
+            1,
+        ):
+            os.makedirs(os.path.join(state, "screens", run_id), exist_ok=True)
+            subprocess.run(
+                ["rsync", "-a", "--ignore-missing-args", "-e", " ".join(SSH + HOST_C_SSH_OWN)]
+                + [
+                    "%s:%s/mdaai/state/screens/%s/" % (HOST_C_HOST, scratch, run_id),
+                    os.path.join(state, "screens", run_id, ""),
+                ],
+                capture_output=True,
+                text=True,
+            )
+        if rc in (0, 1):
+            back = [("screens/", "screens/")]
+            back += [(d + "/", d + "/") for d in ("screens-base-cache", "screens-base-cache-shots")]
+            for a, b in back:
+                os.makedirs(os.path.join(state, b), exist_ok=True)
+                r = subprocess.run(
+                    ["rsync", "-a", "--ignore-missing-args", "-e", " ".join(SSH + HOST_C_SSH_OWN)]
+                    + (["--ignore-existing"] if a.startswith("screens-base") else [])
+                    + ["%s:%s/mdaai/state/%s" % (HOST_C_HOST, scratch, a), os.path.join(state, b)],
+                    capture_output=True,
+                    text=True,
+                )
+                if r.returncode and a == "screens/":
+                    raise RuntimeError("pictures not brought back: " + r.stderr[-200:])
+        return subprocess.CompletedProcess([], rc, note + text, "".join(errs))
+    finally:
+        remote_core(HOST_C_HOST, "cleanup --scratch %s" % shlex.quote(scratch))
+
+
+def alarm_host_main(cid, left, places):
+    text = "heavy parts on host-main, one at a time, for %s: %s (%s)" % (
+        cid,
+        ", ".join(left),
+        core.away_note({h: places[h] for h in core.OTHER_MACHINES if h in places}) or "too small",
+    )
+    print("ci-local: " + text, flush=True)
+    core.inbox_alarm("CI-PLACE", text)
+
+
+STOPPING = threading.Event()
+
+
+class PartPool:
+
+    def __init__(self, hosts_map, planned_run, places, rules, delay=None):
+        self.delay = (
+            float(os.environ.get("CI_LOCAL_STEAL_DELAY", "10")) if delay is None else float(delay)
+        )
+        self.lock, self.t0 = threading.RLock(), time.time()
+        self.planned_run = planned_run
+        self.parts, self.plan, self.can, secs = {}, {}, {}, {}
+        away = {h: sl for h, sl in hosts_map.items() if h != "host-main"}
+        up = [h for h, p in places.items() if h != "host-main" and p.get("answers")]
+        for home, sl in away.items():
+            for jid, i, label, m in core.slice_parts(sl, planned_run):
+                self.parts[label], self.plan[label] = (jid, i, m), home
+                secs[label] = core.part_seconds(jid, label, m, rules.get("times") or {})
+                self.can[label] = {home}
+                for h in up:
+                    room = places[h]["room"]
+                    need = core.part_mem_gb(jid, m, host=h, disk=room.get("disk"))
+                    if core.part_barred(h, jid, label, places[h], rules["only"]):
+                        continue
+                    if need <= room["one"] or h == "host-c":
+                        self.can[label].add(h)
+        self.waiting = sorted(self.parts, key=lambda x: (-secs[x], x))
+        self.hosts = sorted(set(away).union(*self.can.values()))
+        self.at = dict.fromkeys(self.hosts, "idle")
+        self.wake = {h: threading.Event() for h in self.hosts}
+        self.since = {}
+        self.ran = {x: [] for x in self.parts}
+        self.live, self.moved = set(), []
+
+    def poke(self):
+        for e in self.wake.values():
+            e.set()
+
+    def go(self, host, state):
+        with self.lock:
+            if self.at[host] != "gone":
+                self.at[host] = state
+        if state == "gone":
+            self.poke()
+
+    def offer(self, host, age=0.0):
+        now = time.time()
+        with self.lock:
+            if self.at[host] == "gone" or STOPPING.is_set():
+                return []
+            own, others = [], []
+            for x in self.waiting:
+                home = self.plan[x]
+                if host not in self.can[x]:
+                    continue
+                if home == host:
+                    own.append(x)
+                elif (
+                    (x in self.since and now - self.since[x] >= age)
+                    or self.at[home] == "gone"
+                    or (self.at[home] in ("idle", "line") and now - self.t0 >= self.delay)
+                ):
+                    others.append(x)
+            return own + others
+
+    def kept(self, label):
+        with self.lock:
+            home = self.plan[label]
+            return self.at[home] != "gone" and home in self.can[label]
+
+    def coming(self, host):
+        with self.lock:
+            return self.at[host] != "gone" and any(host in self.can[x] for x in self.waiting)
+
+    def leave(self, host, busy):
+        with self.lock:
+            if busy or self.coming(host):
+                return False
+            self.at[host] = "gone"
+        self.poke()
+        return True
+
+    def jobs(self, host):
+        with self.lock:
+            return {self.parts[x][0] for x in self.waiting if host in self.can[x]}
+
+    def claim(self, label, host):
+        with self.lock:
+            if label not in self.waiting or self.at[host] == "gone" or host not in self.can[label]:
+                return False
+            self.waiting.remove(label)
+            self.live.add(label)
+            self.ran[label].append(host)
+            if host != self.plan[label]:
+                self.moved.append("%s:%s->%s" % (label, self.plan[label], host))
+            if not self.waiting:
+                self.poke()
+            return True
+
+    def looked(self, host):
+        with self.lock:
+            new = [x for x in self.waiting if self.plan[x] == host and x not in self.since]
+            self.since.update(dict.fromkeys(new, time.time()))
+        if new:
+            self.poke()
+
+    def bar(self, label, host):
+        with self.lock:
+            self.can[label].discard(host)
+            self.since.setdefault(label, time.time())
+        self.poke()
+
+    def end(self, label, host, rc):
+        with self.lock:
+            self.live.discard(label)
+            if rc == 255:
+                for x in self.waiting:
+                    if any(h != host and self.at[h] != "gone" for h in self.can[x]):
+                        self.can[x].discard(host)
+                        self.since.setdefault(x, 0.0)
+            back = rc not in (0, 1, 3) and len(self.ran[label]) == 1 and not STOPPING.is_set()
+            if back:
+                self.can[label].discard(host)
+                back = any(self.at[h] != "gone" for h in self.can[label])
+            if back:
+                self.since[label] = 0.0
+                self.waiting.insert(0, label)
+        self.poke()
+        return back
+
+    def over(self):
+        with self.lock:
+            return not self.live and not any(self.coming(h) for h in self.hosts)
+
+    def stale(self):
+        with self.lock:
+            return not self.live and all(x in ("idle", "gone") for x in self.at.values())
+
+    def quit(self, host):
+        with self.lock:
+            if not self.stale():
+                return False
+            self.at[host] = "gone"
+        self.poke()
+        return True
+
+    def holds(self, host):
+        with self.lock:
+            return [x for x in self.parts if (self.ran[x] or [self.plan[x]])[-1] == host]
+
+    def slice(self, labels):
+        out = {}
+        for x in labels:
+            out.setdefault(self.parts[x][0], []).append(self.parts[x][1])
+        return {j: sorted(ix) for j, ix in out.items()}
+
+    def settle(self, hosts_map, host_out):
+        for h in self.hosts:
+            mine, got = self.holds(h), host_out.pop(h, None)
+            hosts_map.pop(h, None)
+            if not mine:
+                continue
+            hosts_map[h] = self.slice(mine)
+            rc, res, ship_s, note = got or (2, {}, -1, "missing")
+            res = dict(res or {})
+            res["results"] = [
+                x
+                for x in res.get("results", [])
+                if x.get("job") in mine or x.get("job") not in self.parts
+            ]
+            miss = core.missing_slice(hosts_map[h], self.planned_run, res["results"])
+            if rc != 3 and miss:
+                names = ", ".join(x[2] for x in core.slice_parts(miss, self.planned_run))
+                rc, note = 2, "%s%sno result of %s" % (note, "; " if note else "", names)
+            elif rc == 2:
+                rc, note = 0 if all(core.gating_pass(x) for x in res["results"]) else 1, ""
+            host_out[h] = (rc, res, ship_s, note)
+
+
+def busy_now(host, jobs=()):
+    try:
+        place = place_mod()
+        lim, cores = place.limits()[0], place.threads()[0].get(host)
+        root = core.HOST_B_DISK if host == "host-b" else core.ROOT
+        st = dict(place.remote_states([(host, root)])).get(host)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "no answer (%r)" % e
+    if not st:
+        return "not reachable"
+    if cores:
+        own = 100.0 * sum(map(core.part_threads, jobs)) / cores
+        st = dict(st, load_pct=max(0.0, st.get("load_pct", 0) - own))
+    return place.over(st, lim, host)
+
+
+def guest_free(pool, host, labels):
+    room = room_of(host, {})
+    for x in labels:
+        jid, i, m = pool.parts[x]
+        need = core.part_mem_gb(jid, m, host=host, disk=room.get("disk"))
+        part = (need, need, "", {jid: [i]}, x)
+        if core.host_c_fits(core.need_now(part, room, host), room):
+            return not busy_now(host)
+    return False
+
+
+def pool_station(pool, host, sl, cid, heavy_ids, prio, run_slice, info, free):
+    poll = float(os.environ.get("CI_LOCAL_HOST_C_POLL", "30"))
+    stale = None
+    while not (STOPPING.is_set() or pool.over()):
+        pool.wake[host].clear()
+        labels = pool.offer(host, 0 if sl else pool.delay)
+        own = any(pool.plan[x] == host for x in labels)
+        if not labels or not (own or free(pool, host, labels)):
+            stale = (stale or time.time()) if pool.stale() else None
+            if stale and time.time() - stale >= 2 * max(poll, pool.delay) and pool.quit(host):
+                return
+            pool.wake[host].wait(poll if labels else min(poll, max(0.05, pool.delay)))
+            continue
+        stale = None
+        pool.go(host, "line")
+        t0 = time.time()
+        tk = host_acquire(
+            host, cid, bool(pool.jobs(host) & heavy_ids), prio, abort=lambda: not pool.offer(host)
+        )
+        if tk is None or not pool.offer(host):
+            if tk:
+                host_release(tk)
+            pool.go(host, "idle")
+            continue
+        t1 = time.time()
+        try:
+            pool.go(host, "ship")
+            run_slice(host, host, sl, False)
+        finally:
+            info[host] = {
+                "host": host,
+                "wait": int(t1 - t0),
+                "run": int(time.time() - t1),
+                "stolen": not sl,
+            }
+            pool.go(host, "gone")
+            host_release(tk)
+        return
+    pool.go(host, "gone")
+
+
+def run_parts(
+    parts, par, launch, room, say, poll=None, wait=0, host="host-c", pool=None, busy=None
+):
+    until, told = time.time() + wait, False
+    poll = float(os.environ.get("CI_LOCAL_HOST_C_POLL", "30")) if poll is None else poll
+    left, live, ended = list(parts), {}, {}
+    lock, wake = threading.Lock(), pool.wake[host] if pool else threading.Event()
+
+    def work(part):
+        got = (2, ["not started"])
+        try:
+            got = launch(part, 0)
+            if got[0] == 255:
+                time.sleep(int(os.environ.get("CI_LOCAL_SSH_RETRY_WAIT", "5")))
+                say("transient ssh failure of %s: retrying once" % part[4])
+                got = launch(part, 1)
+        except Exception as e:
+            got = (2, ["%r" % e])
+        finally:
+            back = pool is not None and pool.end(part[4], host, got[0])
+            if back:
+                say(
+                    "%s has no result here (rc %s): back to the waiting list, once"
+                    % (part[4], got[0])
+                )
+            with lock:
+                if not back:
+                    ended[part[4]] = got
+                live.pop(part[4], None)
+            wake.set()
+
+    threads = []
+    while (not pool.leave(host, bool(live)) if pool else left) and not STOPPING.is_set():
+        wake.clear()
+        with lock:
+            own = {p[2]: need for p, need in live.values()}
+            jobs = [next(iter(p[3]), "") for p, _ in live.values()]
+        if pool:
+            may = pool.offer(host)
+            left = [p for p in parts if p[4] in may]
+        if left and len(own) < max(1, par):
+            now = room(own)
+            started, full = False, None
+            for p in left:
+                need = core.need_now(p, now, host)
+                home = pool.plan[p[4]] if pool else host
+                if core.host_c_fits(need, now):
+                    if home != host and busy and pool.kept(p[4]):
+                        full = busy(jobs) if full is None else full
+                        if full:
+                            continue
+                    if pool and not pool.claim(p[4], host):
+                        continue
+                    if home != host:
+                        say("MOVED %s: %s has no place for it now, %s has" % (p[4], home, host))
+                    if not pool:
+                        left.remove(p)
+                    with lock:
+                        live[p[4]] = (p, need)
+                    th = threading.Thread(target=work, args=(p,))
+                    threads.append(th)
+                    th.start()
+                    started = True
+                    break
+                may_fit = need <= now["one"] or (pool and not now.get("known", True))
+                if may_fit and not own and time.time() < until:
+                    if not told and home == host:
+                        say(
+                            "WAIT memory: %s needs %d GB, %d free"
+                            % (p[4], need, max(0, now["free"]))
+                        )
+                        told = True
+                    continue
+                if need > now["one"] or not own:
+                    if pool and own and not now.get("known", True):
+                        continue
+                    if home == host:
+                        say(
+                            "WHY:MEM %s needs %d GB; %s allows %d for one run and has %d free: not sent"
+                            % (p[4], need, host, min(now["one"], 9999), max(0, now["free"]))
+                        )
+                    if pool:
+                        pool.bar(p[4], host)
+                    else:
+                        left.remove(p)
+                        ended[p[4]] = (None, [])
+                    started = True
+                    break
+            if started:
+                continue
+        if pool:
+            pool.looked(host)
+        wake.wait(poll)
+    for th in threads:
+        th.join()
+    return ended
+
+
+def probe_host_c(host=None):
+    host = host or HOST_C_HOST
+    script = (
+        "echo $(findmnt -no FSTYPE -T %s); awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; "
+        "head -1 /proc/pressure/memory; (pgrep -xc Runner.Worker || true); head -1 /proc/pressure/cpu; "
+        "df -Pk %s | awk 'NR==2{print $4}'" % (core.ROOT, core.ROOT)
+    )
+    try:
+        r = subprocess.run(SSH_PROBE + [host, script], capture_output=True, text=True, timeout=8)
+        if r.returncode != 0:
+            return {"ok": False, "reason": "ssh rc=%d" % r.returncode}
+        ln = [x.strip() for x in r.stdout.splitlines()]
+        fs, avail, psi, gh = ln[0], int(ln[1]), _psi_some(ln[2]), int(ln[3] or 0)
+        if fs != "tmpfs":
+            return {"ok": False, "reason": "root not tmpfs"}
+        try:
+            queued = [
+                t
+                for t in os.listdir(os.path.join(HOSTQ, "host-c"))
+                if _alive(open(os.path.join(HOSTQ, "host-c", t)).read().strip())
+            ]
+        except OSError:
+            queued = []
+        return {
+            "ok": True,
+            "avail_gb": avail,
+            "mem_psi": psi,
+            "cpu_psi": _psi_some(ln[4]) if len(ln) > 4 else 0.0,
+            "disk_gb": (int(ln[5]) / 1048576.0) if len(ln) > 5 and ln[5].isdigit() else 99.0,
+            "gh_busy": gh,
+            "queued": len(queued),
+            "reason": "",
+        }
+    except Exception as e:
+        return {"ok": False, "reason": str(e)[:80]}
+
+
+def host_c_night_single_ok(night, jobs_arg, host_c, min_gb=HOST_C_MIN_AVAIL_GB):
+    ids = [j for j in re.split(r"[,\s]+", jobs_arg or "") if j]
+    if os.path.exists(
+        "/opt/mdaai/hq/state/ci-local/HOST_C_OFF"
+    ):
+        return False
+    if not night or len(ids) != 1 or not host_c or not host_c.get("ok"):
+        return False
+    return (
+        host_c.get("avail_gb", 0) >= min_gb + 4
+        and host_c.get("mem_psi", 100) < 35.0
+        and host_c.get("gh_busy", 1) == 0
+        and host_c.get("queued", 1) == 0
+    )
+
+
+def host_b_heavy_busy_route(job_ids, heavy_ids, host_c, hostq=None, slots=None):
+    if (
+        os.path.exists("/opt/mdaai/hq/state/ci-local/HOST_C_OFF")
+        or not job_ids
+        or not set(job_ids) <= set(heavy_ids)
+    ):
+        return False
+    if not host_c or not host_c.get("ok") or host_c.get("gh_busy", 1) != 0:
+        return False
+    if host_c.get("avail_gb", 0) < HOST_C_MIN_AVAIL_GB + 4 or host_c.get("mem_psi", 100) >= 35.0:
+        return False
+    if host_c.get("queued", 1) >= (slots or read_host_c_concurrency()):
+        return False
+    d = os.path.join(hostq or HOSTQ, "host-b")
+    try:
+        live = [t for t in os.listdir(d) if _alive(open(os.path.join(d, t)).read().strip())]
+    except OSError:
+        live = []
+    return len(live) > 0
+
+
+def plan_locally(wt, snap, mode, changed, jobs_filter):
+    with tempfile.TemporaryDirectory() as tmp:
+        p1 = subprocess.Popen(
+            ["git", "-C", wt, "archive", snap, ".github"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        p2 = subprocess.Popen(
+            ["tar", "-x", "-C", tmp],
+            stdin=p1.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        p1.stdout.close()
+        p2.communicate()
+        if p1.wait() != 0 or p2.returncode != 0:
+            raise core.Unreproducible(".github workflows missing in commit %s" % snap[:12])
+        return core.plan(tmp, mode, changed, jobs_filter)
+
+
+def _copy_logs(src_logs, out, host, multi):
+    if not os.path.isdir(src_logs):
+        return {}
+    res = {}
+    rp = os.path.join(src_logs, "results.json")
+    if os.path.isfile(rp):
+        try:
+            res = json.load(open(rp))
+        except (OSError, ValueError):
+            res = {}
+    for fn in os.listdir(src_logs):
+        sp = os.path.join(src_logs, fn)
+        if not os.path.isfile(sp):
+            continue
+        if (
+            fn.endswith(".log")
+            and fn != "run.log"
+            and not fn.endswith(".setup.log")
+            and os.path.getsize(sp) > 5 * 2**20
+        ):
+            with open(sp, "rb") as f:
+                f.seek(-min(os.path.getsize(sp), 8 * 2**20), 2)
+                tail = b"\n".join(f.read().splitlines()[-600:])
+            with open(os.path.join(out, fn), "wb") as o:
+                o.write(b"[ci-local: log truncated to last 600 lines]\n" + tail + b"\n")
+            continue
+        if fn in ("results.json", "run.log") or fn.endswith(".setup.log"):
+            stem, ext = os.path.splitext(fn)
+            shutil.copy2(sp, os.path.join(out, "%s.%s%s" % (stem, host, ext)))
+            if not multi:
+                shutil.copy2(sp, os.path.join(out, fn))
+        else:
+            shutil.copy2(sp, os.path.join(out, fn))
+    return res
+
+
+def _stream_proc(p, log_path, host, multi, active_procs, proc_lock):
+    with proc_lock:
+        active_procs.append(p)
+    prefix = ("  [%s] " % host) if multi else "  "
+    p.tail = collections.deque(maxlen=5)
+    with open(log_path, "w") as lf:
+        for line in p.stdout:
+            p.tail.append(line.rstrip()[:200])
+            lf.write(line)
+            lf.flush()
+            if any(k in line for k in ("PASS ", "FAIL ", "REFUSED", "ERROR", "GREEN", "RED ")):
+                with PRINT_LOCK:
+                    sys.stdout.write(prefix + line)
+                    sys.stdout.flush()
+            if "FAIL " in line:
+                note_red_load(host, line)
+        return p.wait()
+
+
+def _git_ok(repo, *args):
+    return subprocess.run(["git", "-C", repo] + list(args), capture_output=True).returncode == 0
+
+
+def _mirror_whole(mirror):
+    return _git_ok(mirror, "rev-list", "--objects", "--quiet", "--all")
+
+
+def _exchange(a, b):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2):
+        err = ctypes.get_errno()
+        raise OSError(err, "renameat2: " + os.strerror(err), a)
+
+
+def rebuild_mirror(wt, main_repo, mirror):
+    new = mirror + ".new"
+    shutil.rmtree(new, ignore_errors=True)
+    try:
+        sh("git", "clone", "-q", "--bare", "--shared", main_repo, new)
+        old_objects = os.path.join(mirror, "objects")
+        for d, _, files in os.walk(old_objects):
+            rel = os.path.relpath(d, old_objects)
+            if rel == "info" or rel.startswith("info" + os.sep):
+                continue
+            os.makedirs(os.path.join(new, "objects", rel), exist_ok=True)
+            for f in files:
+                dst = os.path.join(new, "objects", rel, f)
+                if not f.startswith("tmp_") and not os.path.exists(dst):
+                    os.link(os.path.join(d, f), dst)
+        refs = sh(
+            "git",
+            "-C",
+            mirror,
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/ci-local/",
+        )
+        for line in refs.splitlines():
+            sha, name = line.split(" ", 1)
+            whole = ("rev-list", "--objects", "--quiet", sha, "--not", "--all")
+            if not _git_ok(new, *whole):
+                _git_ok(new, "fetch", "-q", "--refetch", "--no-tags", wt, sha)
+            if _git_ok(new, *whole):
+                sh("git", "-C", new, "update-ref", name, sha)
+            else:
+                print(
+                    "ci-local: mirror repair: %s dropped, its objects are gone (%s)" % (name, sha)
+                )
+        if not _mirror_whole(new):
+            raise RuntimeError("mirror repair: the new copy is not whole, the old one stays")
+        _exchange(new, mirror)
+    finally:
+        shutil.rmtree(
+            new, ignore_errors=True
+        )
+
+
+def push_to_mirror(wt, main_repo, mirror, snap, base, ref):
+    push = (
+        "git",
+        "-C",
+        wt,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "push",
+        "-q",
+        "--force",
+        mirror,
+        "%s:%s" % (snap, ref),
+        "%s:%s-base" % (base, ref),
+        "%s:refs/ci-local/keep/base" % base,
+    )
+    try:
+        sh(*push)
+        return
+    except RuntimeError as e:
+        if "missing necessary objects" not in str(e):
+            raise
+    t0 = time.time()
+    how = "objects fetched"
+    fetched = _git_ok(mirror, "fetch", "-q", "--refetch", "--no-tags", wt, base, snap)
+    if not (fetched and _mirror_whole(mirror)):
+        how = "new copy"
+        try:
+            rebuild_mirror(wt, main_repo, mirror)
+        except OSError as e:
+            raise RuntimeError("mirror repair failed: %s" % e)
+    print(
+        "ci-local: mirror repaired (%s) in %.1f s: %s" % (how, time.time() - t0, mirror), flush=True
+    )
+    sh(*push)
+
+
+def run_on_host_main(
+    wt,
+    main_repo,
+    run_name,
+    snap,
+    base,
+    mode,
+    jobs_arg,
+    slice_dict,
+    par,
+    cjobs,
+    keep,
+    out,
+    multi,
+    active_procs,
+    proc_lock,
+):
+    use_class = USE_CLASS.get(run_name)
+    scratch = "%s/%s" % (core.HOST_MAIN_ROOT, run_name)
+    ref = "refs/ci-local/run/" + run_name
+    t0 = time.time()
+    ship_s = 0
+    rc = 2
+    res = {}
+    note = None
+    if not os.path.isdir(core.HOST_MAIN_ROOT):
+        return 2, {}, 0, "missing " + core.HOST_MAIN_ROOT
+    os.makedirs(core.HOST_MAIN_CACHE, exist_ok=True)
+    os.makedirs(scratch, exist_ok=True)
+    try:
+        with core.Locked(os.path.join(core.HOST_MAIN_CACHE, "locks", "mirror")):
+            if not os.path.isdir(HOST_MAIN_MIRROR):
+                sh("git", "clone", "-q", "--bare", "--shared", main_repo, HOST_MAIN_MIRROR)
+            alt = os.path.join(HOST_MAIN_MIRROR, "objects", "info", "alternates")
+            want_alt = os.path.join(main_repo, ".git", "objects")
+            if os.path.isdir(want_alt):
+                os.makedirs(os.path.dirname(alt), exist_ok=True)
+                cur = open(alt).read().splitlines() if os.path.exists(alt) else []
+                if want_alt not in cur:
+                    with open(alt, "a") as af:
+                        af.write(want_alt + "\n")
+            push_to_mirror(wt, main_repo, HOST_MAIN_MIRROR, snap, base, ref)
+        ship_s = int(time.time() - t0)
+        mem_max = os.environ.get("CI_LOCAL_MEMORY_MAX", "16G")
+        cpu_quota = os.environ.get("CI_LOCAL_CPU_QUOTA", "800%")
+        nice_val = os.environ.get("CI_LOCAL_NICE", "10")
+        unit = "run-cilocal-%s-%d" % (re.sub(r"[^A-Za-z0-9_-]", "-", run_name)[:36], os.getpid())
+        argv = (
+            [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "-q",
+                "--unit=" + unit,
+                "--description=" + core.scope_label(run_name),
+                "-p",
+                "TimeoutStopSec=%d" % core.SCOPE_STOP_S,
+                "-p",
+                "MemoryMax=" + mem_max,
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+                "CPUQuota=" + cpu_quota,
+                *core.io_max_argv(
+                    machine_limit("io_mb", 60, "host-main"), machine_limit("io_ops", 400, "host-main")
+                ),
+                "nice",
+                "-n",
+                str(nice_val),
+                sys.executable,
+                "-u",
+                os.path.join(HERE, "ci_local_core.py"),
+                "remote-run",
+                "--scratch",
+                scratch,
+                "--cache",
+                core.HOST_MAIN_CACHE,
+                "--mirror",
+                HOST_MAIN_MIRROR,
+                "--sha",
+                snap,
+                "--base",
+                base,
+                "--mode",
+                mode,
+                "--parallel",
+                str(par),
+                "--cargo-jobs",
+                str(cjobs),
+                "--host-label",
+                "host-main",
+                "--watch-stdin",
+                "--driver-pid",
+                str(os.getpid()),
+            ]
+            + (["--no-cache"] if NO_CACHE[0] else [])
+            + (["--no-fail-fast"] if NO_FF[0] else [])
+            + (["--part-reuse", PART_REUSE[0]] if PART_REUSE[0] else [])
+        )
+        if jobs_arg:
+            argv += ["--jobs", jobs_arg]
+        if slice_dict is not None:
+            argv += ["--slice-json", json.dumps(slice_dict)]
+        env = dict(
+            os.environ,
+            XDG_RUNTIME_DIR=os.environ.get("XDG_RUNTIME_DIR") or ("/run/user/%d" % os.getuid()),
+        )
+        note = core.note_part(
+            "scope",
+            run_name,
+            unit=unit + ".scope",
+            scratch=scratch,
+            label=core.scope_label(run_name),
+        )
+        p = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+        )
+        p.note = note
+        log_file = os.path.join(out, "host-main.log" if multi else "remote.log")
+        cpu, t1 = [None], time.time()
+        if use_class and door():
+            threading.Thread(target=scope_cpu, args=(p, cpu), daemon=True).start()
+        rc = _stream_proc(p, log_file, "host-main", multi, active_procs, proc_lock)
+        if rc in (0, 1):
+            door_used(use_class, "host-main", cpu[0], time.time() - t1)
+        rc = rc if rc in (0, 1, 3) else 2
+    except RuntimeError as e:
+        return 2, {}, ship_s, str(e)
+    finally:
+        res = _copy_logs(os.path.join(scratch, "logs"), out, "host-main", multi)
+        if note:
+            core.end_part(note)
+        if not keep:
+            core.cmd_cleanup(argparse.Namespace(scratch=scratch, mirror=HOST_MAIN_MIRROR))
+        else:
+            core.start_clean(
+                core.HOST_MAIN_ROOT,
+                keep_per_card=int(os.environ.get("CI_LOCAL_KEEP_RUNS", "1")),
+                max_age_s=int(os.environ.get("CI_LOCAL_MAX_AGE_S", "7200")),
+                mirror=HOST_MAIN_MIRROR,
+            )
+    return rc, res, ship_s, ""
+
+
+def classify_rc(rc):
+    if rc == 0:
+        return "ok", False
+    if rc == 1:
+        return "red", False
+    if rc == 3:
+        return "refused", False
+    if rc == 255:
+        return "ssh", True
+    if (
+        rc == 75
+    ):
+        return "mem", True
+    if rc in (137, 143, -9, -15):
+        return "killed", False
+    if rc in (130, -2):
+        return "driver-gone", False
+    return "error", False
+
+
+def place_run(
+    *args,
+    timeout=900,  # hard-cap: backstop for a hung helper only, host-c-free ends itself at HOST_C_MEM_WAIT
+):
+    try:
+        r = subprocess.run(
+            [os.path.join(HERE, "place-run"), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout.strip()
+    except (subprocess.SubprocessError, OSError) as e:
+        return 1, str(e)
+
+
+def pull_remote_results(host, scratch, out, label, multi, want_final=False, enough=None):
+    tries = max(1, int(os.environ.get("CI_LOCAL_PULL_TRIES", "3")))
+    res, err = {}, ""
+    for i in range(tries):
+        if i:
+            time.sleep(int(os.environ.get("CI_LOCAL_SSH_RETRY_WAIT", "5")))
+        stage = tempfile.mkdtemp(dir=out, prefix=".hostlogs-")
+        try:
+            r = subprocess.run(
+                [
+                    "rsync",
+                    "-qa",
+                    "-e",
+                    " ".join(SSH + HOST_C_SSH_OWN),
+                    "%s:%s/logs/" % (host, scratch),
+                    stage + "/",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if r.returncode != 0:
+                err = "rsync rc=%d: %s" % (
+                    r.returncode,
+                    ((r.stderr or "").strip() or "no stderr")[-200:],
+                )
+                continue
+            got = _copy_logs(stage, out, label, multi)
+            if got:
+                return got, ""
+            got = core.join_part_results(stage)
+            if got and (not enough or enough(got) or i == tries - 1):
+                return got, "" if not enough or enough(got) else "results of some parts are missing"
+            res = got or res
+            try:
+                got = json.load(open(os.path.join(stage, "results.partial.json")))
+                got["partial"] = True
+            except (OSError, ValueError):
+                got = {}
+            res = got or res
+            err = "no results.json in %s:%s/logs" % (host, scratch)
+            if not want_final:
+                return res, err
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    return res, "%s (after %d pulls)" % (err, tries)
+
+
+def host_c_verdict(ended, host="host-c"):
+    notes = []
+    for label, (rc, tail) in sorted(ended.items()):
+        kind = "not sent" if rc is None else classify_rc(rc)[0]
+        if kind == "not sent":
+            notes.append("WHY:MEM %s does not fit on %s" % (label, host))
+        elif kind not in ("ok", "red", "refused"):
+            notes.append("%s raw rc=%s (%s) tail: %s" % (label, rc, kind, " | ".join(tail)[-240:]))
+    if notes:
+        return 2, "; ".join(notes)
+    rcs = {rc for rc, _ in ended.values()}
+    return (3 if 3 in rcs else 1 if 1 in rcs else 0), ""
+
+
+def merge_results(prior, res):
+    if not prior:
+        return res
+    res = dict(res or {})
+    have = {x.get("job") for x in res.get("results", [])}
+    res["results"] = [x for x in prior if x.get("job") not in have] + list(res.get("results", []))
+    res.setdefault("host", "")
+    return res
+
+
+def host_c_parts(slice_dict, planned, par, label, host_c_id, launch, use_class, cut, pool=None):
+
+    def say(line):
+        with PRINT_LOCK:
+            print("ci-local: %s %s" % (label, line), flush=True)
+
+    warm = {n[3]: n[0] for n in core.host_c_part_needs(slice_dict, planned, True, label)}
+    parts = [
+        (need, warm[lab], "%s-%s-%d" % (host_c_id, core.slug(jid), i), {jid: [i]}, lab)
+        for need, jid, i, lab in core.host_c_part_needs(slice_dict, planned, False, label)
+    ]
+    if pool:
+        planned_here = {p[4] for p in parts}
+        for lab, (jid, i, m) in pool.parts.items():
+            if label in pool.can[lab] and lab not in planned_here:
+                need = core.part_mem_gb(jid, m, host=label)
+                parts.append((need, need, "%s-%s-%d" % (host_c_id, core.slug(jid), i), {jid: [i]}, lab))
+        pool.go(label, "open")
+    t1, cpu, need_of = time.time(), [], {}
+
+    def room(own):
+        now = room_of(label, own)
+        need_of.update({p[4]: core.need_now(p, now, label) for p in parts if p[2] not in own})
+        return now
+
+    def start(part, attempt):
+        _, _, uid, sl, lab = part
+        name = uid[len(host_c_id) + 1 :].replace(".", "_")
+        rc, tail = launch(sl, attempt, uid=uid, need=need_of[lab], part=name)
+        kind = classify_rc(rc)[0]
+        secs = -1.0
+        if label == "host-c":
+            peak = place_run("host-c-peak", uid, timeout=60)[1] or "unknown"
+        else:
+            m = re.search(r"host-b-run: peak (\d+) MB cpu (\d+) s", "\n".join(tail))
+            peak, secs = ("%.1f GB" % (int(m[1]) / 1024.0), float(m[2])) if m else ("unknown", -1.0)
+        if kind == "mem":
+            tail = ["%s, peak %s: no test result" % (tail[-1] if tail else "WHY:MEM", peak)]
+            say("%s %s" % (lab, tail[0]))
+        elif kind in ("ok", "red", "refused"):
+            say("%s peak memory %s" % (lab, peak))
+        else:
+            say("%s raw rc=%s (%s); last lines: %s" % (lab, rc, kind, " | ".join(tail)[-400:]))
+        if use_class and door() and kind in ("ok", "red"):
+            cpu.append(place_run("host-c-cpu", uid, timeout=60)[1] if label == "host-c" else secs)
+        return rc, tail
+
+    ended = run_parts(
+        parts,
+        par,
+        start,
+        room,
+        say,
+        wait=MEM_WAIT[0],
+        host=label,
+        pool=pool,
+        busy=lambda jobs: busy_now(label, jobs),
+    )
+    for p in parts:
+        if not pool:
+            ended.setdefault(p[4], (130, ["stopped before it started"]))
+        elif label in pool.ran[p[4]] and p[4] not in ended:
+            cut.add(p[4])
+    cut.update(k for k, (rc, _) in ended.items() if rc not in (0, 1, 3))
+    try:
+        if cpu and len(cpu) == (len(ended) if pool else len(parts)) and not (pool and cut):
+            door_used(use_class, label, sum(float(x) for x in cpu), time.time() - t1)
+    except ValueError:
+        pass
+    return host_c_verdict(ended, label)
+
+
+class _ShipLock:
+
+    def __init__(self):
+        self.lock, self.who = threading.Lock(), None
+
+    def acquire(self):
+        self.lock.acquire()
+        self.who = threading.get_ident()
+
+    def release(self):
+        self.who = None
+        self.lock.release()
+
+    def mine(self):
+        return self.who == threading.get_ident()
+
+    def __enter__(self):
+        self.acquire()
+
+    def __exit__(self, *a):
+        self.release()
+
+
+SHIP_LOCK = _ShipLock()
+
+
+def run_on_host_b(
+    wt,
+    host,
+    run_name,
+    snap,
+    base,
+    mode,
+    jobs_arg,
+    slice_dict,
+    par,
+    cjobs,
+    keep,
+    out,
+    multi,
+    active_procs,
+    proc_lock,
+    label="host-b",
+    ram_guard=False,
+    planned=None,
+    in_parts=False,
+    pool=None,
+):
+    use_class = USE_CLASS.get(run_name)
+    on_host_b = label == "host-b"
+    root, cache = (core.HOST_B_ROOT, core.HOST_B_CACHE) if on_host_b else (core.ROOT, core.CACHE)
+    mirror = cache + "/mirror.git"
+    scratch = "%s/%s" % (root, run_name)
+    ref = "refs/ci-local/run/" + run_name
+    t0 = time.time()
+    ship_s = -1
+    rc = 2
+    res = {}
+    prior = []
+    note = ""
+    raw = None
+    pull_err = ""
+    by_parts, cut_labels = False, set()
+    setup = (
+        (
+            host_c_guard_script()
+            if ram_guard
+            else "mountpoint -q /opt/mdaai/cicache || { echo 'no /opt/mdaai/cicache'; exit 4; }; mkdir -p %s; [ -L %s ] || ln -s %s %s; "
+            % (core.HOST_B_DISK, core.HOST_B_ROOT, core.HOST_B_DISK, core.HOST_B_ROOT)
+            if on_host_b
+            else "mkdir -p %s; " % core.ROOT
+        )
+        + "set -e; umask 022; test -d %(root)s || { echo 'missing %(root)s (create it on the CI host)'; exit 4; }; "
+        "mkdir -p %(cache)s/locks %(s)s; test -d %(m)s || git init -q --bare %(m)s; "
+        "git -C %(m)s for-each-ref --format='%%(objectname)'"
+    ) % {"root": root, "cache": cache, "s": shlex.quote(scratch), "m": mirror}
+    r = remote(setup, host=host, capture_output=True)
+    if r.returncode != 0:
+        return 2, {}, -1, label + " setup failed: %s" % (r.stdout + r.stderr).strip()[-240:]
+    have = [
+        h
+        for h in set(r.stdout.split())
+        if subprocess.run(
+            ["git", "-C", wt, "cat-file", "-e", h + "^{commit}"], capture_output=True
+        ).returncode
+        == 0
+    ]
+    try:
+        SHIP_LOCK.acquire()
+        sh("git", "-C", wt, "update-ref", ref, snap)
+        sh("git", "-C", wt, "update-ref", ref + "-base", base)
+        rl = subprocess.run(
+            ["git", "-C", wt, "rev-list", "-n1", snap, base] + ["^" + h for h in have],
+            capture_output=True,
+            text=True,
+        )
+        need = rl.stdout.strip() if rl.returncode == 0 else snap
+        if rl.returncode:
+            have = []
+        if need:
+            ship = "ship-%s.%s.bundle" % (run_name, label)
+            bundle = os.path.join(out, ship)
+            sh(
+                "git",
+                "-C",
+                wt,
+                "bundle",
+                "create",
+                "-q",
+                bundle,
+                ref,
+                ref + "-base",
+                *["^" + h for h in have],
+            )
+            SHIP_LOCK.release()
+            r = subprocess.run(
+                [
+                    "rsync",
+                    "-q",
+                    "-e",
+                    " ".join(SSH),
+                    bundle,
+                    os.path.join(HERE, "ci_local_core.py"),
+                    os.path.join(HERE, "ci_infra.py"),
+                    *[f for f in (core.MACHINES_MD,) if os.path.isfile(f)],
+                    *part_reuse_files(),
+                    "%s:%s/" % (host, scratch),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if os.path.exists(bundle):
+                os.unlink(bundle)
+            if r.returncode:
+                return 2, {}, -1, "rsync failed: %s" % r.stderr.strip()[-240:]
+            inner = "git -C %s fetch -q %s/%s '+refs/ci-local/*:refs/ci-local/*' && rm -f %s/%s" % (
+                mirror,
+                scratch,
+                ship,
+                scratch,
+                ship,
+            )
+        else:
+            SHIP_LOCK.release()
+            r = subprocess.run(
+                [
+                    "rsync",
+                    "-q",
+                    "-e",
+                    " ".join(SSH),
+                    os.path.join(HERE, "ci_local_core.py"),
+                    os.path.join(HERE, "ci_infra.py"),
+                    *[f for f in (core.MACHINES_MD,) if os.path.isfile(f)],
+                    *part_reuse_files(),
+                    "%s:%s/" % (host, scratch),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if r.returncode:
+                return 2, {}, -1, "rsync failed: %s" % r.stderr.strip()[-240:]
+            inner = "true"
+        inner += (
+            " && git -C %s update-ref %s %s && git -C %s update-ref refs/ci-local/keep/base %s"
+            % (mirror, ref, snap, mirror, base)
+        )
+        fetch = "flock %s/locks/mirror sh -c %s" % (cache, shlex.quote(inner))
+        r = remote(fetch, host=host, capture_output=True)
+        if r.returncode:
+            return 2, {}, -1, "mirror fetch failed: %s" % (r.stdout + r.stderr).strip()[-240:]
+        ship_s = int(time.time() - t0)
+
+        host_c_id = "cilocal-" + run_name
+
+        def launch(sl, attempt, uid=host_c_id, need=0, part=""):
+            cmd = (
+                "cd %s && %sexec %spython3 -u ci_local_core.py remote-run --cache %s --scratch %s --mirror %s --sha %s --base %s "
+                "--mode %s --parallel %d --cargo-jobs %d --host-label %s --watch-stdin%s%s%s"
+                % (
+                    shlex.quote(scratch),
+                    "HOST_C_NEED_GB=%d " % need if need else "",
+                    '"$HOME/shopapp-host-c/host-c-run" cards %s -- ' % shlex.quote(uid)
+                    if ram_guard
+                    else "bash -c %s host-b-run %s %d "
+                    % (
+                        shlex.quote(HOST_B_RUN.replace("WHY:MEM host-b", "WHY:MEM " + label)),
+                        shlex.quote(uid),
+                        need,
+                    )
+                    if need
+                    else "",
+                    cache,
+                    shlex.quote(scratch),
+                    mirror,
+                    snap,
+                    base,
+                    mode,
+                    1 if part else par,
+                    cjobs,
+                    label + (" --part " + part if part else ""),
+                    (" --jobs " + shlex.quote(jobs_arg)) if jobs_arg else "",
+                    (" --slice-json " + shlex.quote(json.dumps(sl))) if sl is not None else "",
+                    (" --no-cache" if NO_CACHE[0] else "")
+                    + (" --no-fail-fast" if NO_FF[0] else "")
+                    + (" --part-reuse part-reuse.json" if PART_REUSE[0] else ""),
+                )
+            )
+            p = subprocess.Popen(
+                SSH + HOST_C_SSH_OWN + [host, cmd],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            lf = os.path.join(out, label + ".log" if multi else "remote.log")
+            if part:
+                lf = "%s.%s.log" % (lf[:-4], part)
+            if attempt:
+                lf = lf + ".retry%d" % attempt
+            return _stream_proc(p, lf, label, multi, active_procs, proc_lock), list(
+                getattr(p, "tail", [])
+            )
+
+        t1 = time.time()
+        if (ram_guard or in_parts) and planned is not None:
+            by_parts = True
+            raw, note = host_c_parts(
+                slice_dict, planned, par, label, host_c_id, launch, use_class, cut_labels, pool
+            )
+            if pool:
+                slice_dict = pool.slice(x for x in pool.holds(label) if pool.ran[x])
+            kind, retry, tail = "parts", False, []
+        else:
+            raw, tail = launch(slice_dict, 0)
+            kind, retry = classify_rc(raw)
+        t1 = time.time() - t1
+        if not by_parts and kind not in ("ok", "red", "refused"):
+            with PRINT_LOCK:
+                print(
+                    "ci-local: %s raw rc=%s (%s); last lines: %s"
+                    % (label, raw, kind, " | ".join(tail)[-400:]),
+                    flush=True,
+                )
+            note = "raw rc=%s (%s) tail: %s" % (raw, kind, " | ".join(tail)[-240:])
+        if ram_guard and not by_parts:
+            peak = place_run("host-c-peak", host_c_id, timeout=60)[1] or "unknown"
+            why = (
+                "%s, peak %s: no test result" % (tail[-1] if tail else "WHY:MEM", peak)
+                if kind == "mem"
+                else ""
+            )
+            with PRINT_LOCK:
+                print("ci-local: host-c %s" % (why or "peak memory " + peak), flush=True)
+            if use_class and door() and kind in ("ok", "red"):
+                try:
+                    door_used(
+                        use_class,
+                        "host-c",
+                        float(place_run("host-c-cpu", host_c_id, timeout=60)[1] or -1),
+                        t1,
+                    )
+                except ValueError:
+                    pass
+            if why:
+                note = why
+                wait_s = os.environ.get(
+                    "HOST_C_MEM_WAIT", "300"
+                )
+                retry = place_run("host-c-free", wait_s, timeout=int(wait_s) + 600)[0] == 0
+        if retry:
+            if kind != "mem":
+                time.sleep(int(os.environ.get("CI_LOCAL_SSH_RETRY_WAIT", "5")))
+            got, _ = pull_remote_results(host, scratch, out, label, multi)
+            prior = (got or {}).get("results", [])
+            if kind == "mem":
+                prior = core.drop_cut_off(prior)
+            assigned = (
+                slice_dict
+                if slice_dict is not None
+                else ({jid: None for _, _, jid, _, _ in planned} if planned is not None else None)
+            )
+            rem = (
+                core.missing_slice(assigned, planned, prior)
+                if (planned is not None and assigned is not None)
+                else None
+            )
+            if rem is None or rem:
+                with PRINT_LOCK:
+                    print(
+                        "ci-local: %s %s: retrying once on %s (%s)"
+                        % (
+                            label,
+                            "has memory again" if kind == "mem" else "transient ssh failure",
+                            host,
+                            "only unfinished jobs" if rem else "whole slice",
+                        ),
+                        flush=True,
+                    )
+                raw, tail = launch(rem if rem is not None else slice_dict, 1)
+                kind, retry = classify_rc(raw)
+                if kind not in ("ok", "red", "refused"):
+                    note = "retry raw rc=%s (%s) tail: %s" % (raw, kind, " | ".join(tail)[-240:])
+        rc = raw if raw in (0, 1, 3) else 2
+    except RuntimeError as e:
+        return 2, {}, ship_s, str(e)
+    finally:
+        if SHIP_LOCK.mine():
+            SHIP_LOCK.release()
+        enough = {}
+        if by_parts and raw in (0, 1):
+            enough["enough"] = lambda g: (
+                not core.missing_slice(
+                    core.full_slice_for(planned) if slice_dict is None else slice_dict,
+                    planned,
+                    g.get("results", []),
+                )
+            )
+        got, pull_err = pull_remote_results(
+            host,
+            scratch,
+            out,
+            label,
+            multi,
+            want_final=raw in (0, 1) and not (pool and not slice_dict),
+            **enough,
+        )
+        if got and (cut_labels or raw == 75):
+            got["results"] = core.drop_cut_off(got.get("results"), cut_labels if by_parts else None)
+        res = merge_results(prior, got)
+        with SHIP_LOCK:
+            for rr in (ref, ref + "-base"):
+                subprocess.run(["git", "-C", wt, "update-ref", "-d", rr], capture_output=True)
+        if not keep or ram_guard:
+            c = remote_core(
+                host, "cleanup --scratch %s --mirror %s" % (shlex.quote(scratch), mirror)
+            )
+            if "cleaned" not in c.stdout:
+                with PRINT_LOCK:
+                    print(
+                        "ci-local: WARNING %s scratch cleanup: %s"
+                        % (label, (c.stdout + c.stderr).strip()[-200:])
+                    )
+        else:
+            remote_core(host, "prune --detach --root %s --mirror %s" % (root, mirror))
+    rc, gap = core.host_result_gap(
+        rc,
+        res,
+        slice_dict
+        if slice_dict is not None
+        else ({jid: None for _, _, jid, _, _ in planned} if planned is not None else None),
+        planned,
+        label,
+        pull_err,
+    )
+    if gap:
+        note = (note + " " if note else "") + gap
+        with PRINT_LOCK:
+            print("ci-local: INFRA %s" % gap, flush=True)
+    if rc == 2 and planned is not None and res.get("results"):
+        assigned = (
+            slice_dict if slice_dict is not None else {jid: None for _, _, jid, _, _ in planned}
+        )
+        if not core.missing_slice(assigned, planned, res["results"]):
+            rc = 0 if all(core.gating_pass(x) for x in res["results"]) else 1
+            note += " (all jobs finished: rc derived=%d)" % rc
+    return rc, res, ship_s, note if rc == 2 else ""
+
+
+def host_parallel(host, cli_par, night):
+    if (
+        host == "host-c"
+        and not (cli_par and cli_par > 0)
+        and "CI_LOCAL_PARALLEL" not in os.environ
+    ):
+        return 4, int(os.environ.get("CI_LOCAL_CARGO_JOBS", "10"))
+    if cli_par and cli_par > 0:
+        cjobs = int(
+            os.environ.get(
+                "CI_LOCAL_CARGO_JOBS", "16" if (host == "host-main" and not night) else "12"
+            )
+        )
+        return cli_par, cjobs
+    if "CI_LOCAL_PARALLEL" in os.environ:
+        p = int(os.environ["CI_LOCAL_PARALLEL"])
+        return p, int(os.environ.get("CI_LOCAL_CARGO_JOBS", "12"))
+    if (
+        host == "host-main"
+    ):
+        return (1, 8)
+    if host == "host-b":
+        return (3, 8)
+    return (6, 12)
+
+
+def prune_local_out(name):
+    root = os.path.join(STATE, "out", "ci-local")
+    keep = int(os.environ.get("CI_LOCAL_OUT_KEEP_RUNS", "2"))
+    try:
+        if core.clean_needed(root, keep):
+            core.start_clean(
+                root,
+                keep_per_card=keep,
+                max_age_s=int(os.environ.get("CI_LOCAL_MAX_AGE_S", "7200")),
+                protect=[name],
+                ok_dir=os.path.join(STATE, "ci-local"),
+                red_keep_s=float(os.environ.get("CI_LOCAL_RED_KEEP_HOURS") or "48") * 3600,
+            )
+    except Exception as e:
+        core.clean_log(root, "FAILED to start the clean-up: %r" % e)
+
+
+def remote_core(host, args):
+    stored = (
+        "d=$HOME/.cache/ci-local-clean; f=$d/in.$$.py; mkdir -p $d && cat >$f || { rm -f $f; exit 97; }; "
+        "python3 $f %s; rc=$?; rm -f $f; exit $rc" % args
+    )
+    for cmd in (stored, "python3 - " + args):
+        with open(os.path.join(HERE, "ci_local_core.py")) as src:
+            c = subprocess.run(SSH + [host, cmd], stdin=src, capture_output=True, text=True)
+        if c.returncode != 97:
+            break
+    return c
+
+
+def run_docs_lane(wt, cid, mode, head, snap, tree, base, changed):
+    t0 = time.time()
+    bad = []
+    r = subprocess.run(
+        ["git", "-C", wt, "diff", "--check", base, snap, "--"] + changed,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        bad += [l for l in (r.stdout + r.stderr).splitlines() if l.strip()][:20]
+    for f in changed:
+        p = subprocess.run(
+            ["git", "-C", wt, "cat-file", "-e", "%s:%s" % (snap, f)], capture_output=True
+        )
+        if p.returncode != 0:
+            continue
+        data = subprocess.run(
+            ["git", "-C", wt, "show", "%s:%s" % (snap, f)], capture_output=True
+        ).stdout
+        try:
+            txt = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            bad.append("%s: not valid UTF-8 (%s)" % (f, e))
+            continue
+        for n, line in enumerate(txt.splitlines(), 1):
+            if line.startswith(("<<<<<<< ", ">>>>>>> ")):
+                bad.append("%s:%d: conflict marker" % (f, n))
+    minutes = (time.time() - t0) / 60
+    summ = os.path.join(STATE, "out", "ci-local", "summary.log")
+    os.makedirs(os.path.dirname(summ), exist_ok=True)
+    if bad:
+        for l in bad:
+            print("  DOCS-RED %s" % l)
+        with open(summ, "a") as f:
+            f.write(
+                "%s %s docs sha=%s RED docs-lane %d problem(s)\n"
+                % (core.now_local(), cid, snap[:12], len(bad))
+            )
+        core.write_last(STATE, cid, "red", head, tree, "docs", "", core.now_local(), snap, base)
+        return 1
+    os.makedirs(os.path.join(STATE, "ci-local"), exist_ok=True)
+    okp = core.ok_path(STATE, cid)
+    with open(okp + ".tmp", "w") as f:
+        f.write(
+            "result=green\nid=%s\nhead=%s\nsnapshot=%s\ntree=%s\nbase=%s\nmode=docs\nwhere=docs-lane\nminutes=%.1f\nts=%s\nlog=\n"
+            % (cid, head, snap, tree, base, minutes, core.now_local())
+        )
+    os.replace(okp + ".tmp", okp)
+    core.write_last(STATE, cid, "green", head, tree, "docs", "", core.now_local(), snap, base)
+    line = "%s %s docs sha=%s GREEN docs-lane (%d file(s), no queue) tree=%s" % (
+        core.now_local(),
+        cid,
+        snap[:12],
+        len(changed),
+        tree[:12],
+    )
+    with open(summ, "a") as f:
+        f.write(line + "\n")
+    print(line)
+    return 0
+
+
+DEDUP_TTL = 24 * 3600
+_DEDUP = {}
+
+
+_MACHINE_SIGS = (
+    ("ENOSPC", re.compile(r"\bENOSPC\b|No space left on device", re.I)),
+    ("PG53100", re.compile(r"SQLSTATE[ =:(]*53100|disk full|could not extend file", re.I)),
+    ("OOM", re.compile(r"Out of memory|oom-kill|Cannot allocate memory|OOM[- ]killer", re.I)),
+    (
+        "SIGKILL",
+        re.compile(
+            r"exit code 137|(?:\bKilled\b|SIGKILL)[\s\S]{0,400}?(?:\b137\b|signal:? 9\b)"
+            r"|(?:exit|rc|code|status)[ =:]+137\b[\s\S]{0,400}?\bKilled\b|terminated by signal 9|signal: 9 \(SIGKILL\)",
+            re.I,
+        ),
+    ),
+    (
+        "NET429",
+        re.compile(
+            r"Received status code 429 from server"
+            r"|Could not (?:GET|HEAD|download|resolve)\b[^\n]*(?:\n[^\n]*){0,2}?(?:status code 429|Too Many Requests)",
+            re.I,
+        ),
+    ),
+)
+_NO_REQUEUE = [False]
+_INFRA_SIG = None
+
+
+def machine_sig(text):
+    for name, rx in _MACHINE_SIGS:
+        if rx.search(text or ""):
+            return name
+    return None
+
+
+def machine_fail_sigs(failed_items, out_dir):
+    res = {}
+    for x in failed_items:
+        step = x.get("failed_step") or ""
+        if "timeout-minutes" in step:
+            continue
+        text = step + "\n" + (x.get("hint") or "")
+        lg = x.get("log")
+        if lg:
+            try:
+                with open(os.path.join(out_dir, lg), "rb") as f:
+                    f.seek(0, 2)
+                    f.seek(max(0, f.tell() - 262144))
+                    text += "\n" + f.read().decode("utf-8", "replace")
+            except OSError:
+                pass
+        sig = machine_sig(text)
+        if sig:
+            res[x.get("job") or "?"] = sig
+    return res
+
+
+_SUMMARY_RE = re.compile(r" sha=\S+ (GREEN|GREEN-CACHED|RED)( |$)")
+
+
+class _Tee:
+    def __init__(self, inner):
+        self.inner, self.last = inner, ""
+
+    def write(self, s):
+        for ln in s.splitlines():
+            if _SUMMARY_RE.search(
+                ln
+            ):
+                self.last = ln
+        return self.inner.write(s)
+
+    def flush(self):
+        self.inner.flush()
+
+    def __getattr__(self, n):
+        return getattr(self.inner, n)
+
+
+TOOLING_FILES = (
+    "bin/main-ops/ci-local",
+    "bin/main-ops/ci_local_core.py",
+    "bin/main-ops/screens-bundle",
+    "bin/main-ops/ui-gate",
+    "state/rules/CI-PART-INPUTS.tsv",
+    "state/rules/CI-PART-REUSE",
+    "state/rules/UI-FILES.tsv",
+    "state/rules/SCREENS-REPOS.tsv",
+)
+
+
+def tooling_hash():
+    import hashlib
+
+    h = hashlib.sha1()
+    for rel in TOOLING_FILES:
+        try:
+            with open(os.path.join(os.environ.get("CI_LOCAL_TOOLING_ROOT", MDAAI), rel), "rb") as f:
+                h.update(rel.encode() + b"\0" + f.read())
+        except OSError:
+            h.update(rel.encode() + b"\0missing")
+    return h.hexdigest()[:12]
+
+
+def dedup_key(*parts):
+    import hashlib
+
+    return hashlib.sha1("\0".join(str(x) for x in parts).encode()).hexdigest()[:24]
+
+
+def dedup_enter(key, force=False):
+    import fcntl
+
+    if force or os.environ.get("CI_LOCAL_FORCE") == "1":
+        return None
+    d = os.path.join(STATE, "ci-local", "dedup")
+    os.makedirs(d, exist_ok=True)
+    fd = os.open(os.path.join(d, key + ".lock"), os.O_CREAT | os.O_RDWR, 0o666)
+    waited = False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        waited = True
+        print("ci-local: same repo+sha+mode already running: attaching (no second run)", flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    st = os.path.join(d, key + ".state")
+    try:
+        with open(st) as f:
+            rc_s, ts_s, line = f.read().split("\n", 2)
+        if (
+            time.time() - float(ts_s) < DEDUP_TTL
+            and rc_s in ("0", "1")
+            and not (
+                rc_s == "1" and machine_sig(re.sub(r" infra_jobs=\S+", "", line))
+            )
+        ):
+            os.close(fd)
+            return int(rc_s), line.strip() + " reused=" + ("attach" if waited else "stamp")
+    except (OSError, ValueError):
+        pass
+    _DEDUP.update(fd=fd, st=st, tee=_Tee(sys.stdout))
+    sys.stdout = _DEDUP["tee"]
+    return None
+
+
+def dedup_finish(rc):
+    if not _DEDUP:
+        return
+    try:
+        sys.stdout = _DEDUP["tee"].inner
+        m = _SUMMARY_RE.search(_DEDUP["tee"].last)
+        if m and rc == (0 if m.group(1).startswith("GREEN") else 1):
+            with open(_DEDUP["st"] + ".tmp", "w") as f:
+                f.write("%d\n%f\n%s\n" % (rc, time.time(), _DEDUP["tee"].last))
+            os.replace(_DEDUP["st"] + ".tmp", _DEDUP["st"])
+        else:
+            try:
+                os.unlink(_DEDUP["st"])
+            except OSError:
+                pass
+    finally:
+        os.close(_DEDUP["fd"])
+        _DEDUP.clear()
+
+
+def _main_once():
+    try:
+        return _main_body()
+    finally:
+        core.end_own_parts()
+        dedup_finish(2 if sys.exc_info()[0] else _RC[0])
+
+
+_RC = [2]
+
+
+def _main_body():
+    rc = _main_body2()
+    _RC[0] = rc
+    return rc
+
+
+def _main_body2():
+    global _INFRA_SIG
+    _INFRA_SIG = None
+    core._ENDING[0] = False
+    core.SCREENS_STOP.clear()
+    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGHUP, _term)
+    default_where = os.environ.get("CI_LOCAL_WHERE") or os.environ.get("CI_LOCAL_HOST") or "split"
+    if default_where == "auto":
+        default_where = "split"
+    ap = argparse.ArgumentParser(prog="ci-local", description=__doc__.split("\n\n")[0])
+    ap.add_argument("worktree")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--smoke", dest="mode", action="store_const", const="smoke")
+    g.add_argument("--full", dest="mode", action="store_const", const="full")
+    g.add_argument(
+        "--mode",
+        dest="mode",
+        choices=("quick", "gate", "final"),
+        help="ladder (docs/ci-ladder.md): quick=affected unit+lint, gate=+contract+integration, final=everything, no cache",
+    )
+    ap.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="ignore the green-result cache (final/full always do)",
+    )
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="rerun every job even if the same inputs already passed (= --no-cache)",
+    )
+    ap.add_argument(
+        "--no-fail-fast",
+        action="store_true",
+        help="let sibling shards finish after one fails (full failure listing)",
+    )
+    ap.add_argument(
+        "--where",
+        choices=("split", "auto", *HOSTS),
+        default=default_where,
+        help="dispatch target: split = host-b + host-c by memory and time, small jobs on host-main (default), or one machine",
+    )
+    ap.add_argument("--jobs", default="", help="only these job ids (no .ok is written)")
+    ap.add_argument("--id", help="card id (default: worktree dir name)")
+    ap.add_argument(
+        "--base", help="base commit (default: merge-base with the main checkout's HEAD)"
+    )
+    ap.add_argument(
+        "--parallel", type=int, default=0, help="parallel job slots per host (0 = auto per host)"
+    )
+    ap.add_argument(
+        "--commit", help="ship this committed revision as-is instead of the worktree snapshot"
+    )
+    ap.add_argument("--keep", action="store_true", help="keep per-run scratch dir(s) (debug)")
+    ap.add_argument(
+        "--prio",
+        action="store_true",
+        help="jump the run queue and the per-runner queues (MAIN pushes)",
+    )
+    a = ap.parse_args()
+    if a.prio:
+        os.environ["CI_LOCAL_PRIO"] = "1"
+    where = "split" if a.where == "auto" else a.where
+    if where == "host-b" and os.path.exists(
+        HOST_B_RETIRED
+    ):
+        print("ci-local: host-b retired (%s); use --where split|host-main|host-c" % HOST_B_RETIRED)
+        return 2
+    mode = core.core_mode(a.mode or "smoke")
+    NO_CACHE[0] = (
+        a.no_cache or a.force or a.mode == "final"
+    )
+    NO_FF[0] = a.no_fail_fast
+    core.RUST_GATE[0] = not NO_CACHE[0]
+    wt = os.path.realpath(a.worktree)
+    if (
+        not os.path.isdir(wt)
+        and "/" not in a.worktree
+        and os.path.isdir("/opt/mdaai/work/worktrees/" + a.worktree)
+    ):
+        wt = "/opt/mdaai/work/worktrees/" + a.worktree
+        print("ci-local: card id %s -> worktree %s" % (a.worktree, wt))
+    try:
+        top = sh("git", "-C", wt, "rev-parse", "--show-toplevel")
+        common = sh("git", "-C", wt, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    except RuntimeError:
+        print("ci-local: %s is not a git worktree" % wt)
+        return 2
+    main_repo = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+    if os.path.basename(main_repo) != "shopapp" or top != wt:
+        print(
+            "ci-local: only the Shopapp repo (shopapp) worktree root is supported, got %s"
+            % wt
+        )
+        return 2
+    cid = a.id or os.path.basename(wt)
+    prio_flag = is_prio(cid)
+    if not core.re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", cid):
+        print("ci-local: bad id %r" % cid)
+        return 2
+    try:
+        _fs = int(open("/opt/mdaai/hq/state/ci-local/SLOTS").read().split()[0])
+    except (OSError, ValueError, IndexError):
+        _fs = 2
+    slots = int(
+        os.environ.get("CI_LOCAL_SLOTS", str(_fs))
+    )
+    if a.commit:
+        head = snap = sh("git", "-C", wt, "rev-parse", "--verify", a.commit + "^{commit}")
+        tree = sh("git", "-C", wt, "rev-parse", snap + "^{tree}")
+    else:
+        head, snap, tree = snapshot(wt)
+    if a.base:
+        base = own = sh("git", "-C", wt, "rev-parse", "--verify", a.base + "^{commit}")
+    else:
+        base = sh(
+            "git", "-C", wt, "merge-base", snap, sh("git", "-C", main_repo, "rev-parse", "HEAD")
+        )
+        if (
+            base == snap
+        ):
+            base = sh("git", "-C", wt, "rev-parse", snap + "^")
+        own = base
+        try:
+            base, _wl = core.choose_base(wt, snap, base, STATE, os.path.basename(main_repo))
+            if _wl:
+                print("ci-local: base widened to %s %s" % (_wl, base[:12]))
+        except Exception:
+            pass
+    if core.ddd_gate(main_repo, wt, own, snap):
+        return 1
+    changed = [f for f in sh("git", "-C", wt, "diff", "--name-only", base, snap).splitlines() if f]
+    jobs_filter = [j for j in (a.jobs or "").split(",") if j]
+    if core.docs_only(changed, wt) and not a.jobs and mode in ("smoke", "quick"):
+        return run_docs_lane(wt, cid, mode, head, snap, tree, base, changed)
+    _r = dedup_enter(
+        dedup_key(main_repo, tree, mode, where, a.jobs or "", a.commit or "", tooling_hash()),
+        a.force or a.no_cache or a.mode == "final",
+    )
+    if _r:
+        print(_r[1])
+        return _r[0]
+    core.clean_dead_runs()
+    acquire(cid, slots)
+    ts_tag = time.strftime("%m%dT%H%M%S")
+    name = "%s-%s" % (cid[:20], ts_tag)
+    out = os.path.join(STATE, "out", "ci-local", name)
+    os.makedirs(out, exist_ok=True)
+    t0 = time.time()
+    try:
+        planned = plan_locally(wt, snap, mode, changed, jobs_filter)
+    except core.Unreproducible as e:
+        msg = str(e)
+        print("  REFUSED %s" % msg)
+        json.dump({"refused": msg, "results": []}, open(os.path.join(out, "results.json"), "w"))
+        summary = "%s %s %s sha=%s REFUSED 0/0 0.0min ship=0s refused=%s log=%s" % (
+            core.now_local(),
+            cid,
+            mode + ("[" + a.jobs + "]" if a.jobs else ""),
+            snap[:12],
+            msg,
+            os.path.relpath(out, MDAAI),
+        )
+        with open(os.path.join(STATE, "out", "ci-local", "summary.log"), "a") as f:
+            f.write(summary + "\n")
+        print(summary)
+        prune_local_out(name)
+        return 3
+    rules = core.read_machines()
+    planned = core.drop_parked(planned, rules["park"], jobs_filter)
+    rules["times"] = core.part_times(
+        os.path.join(STATE, "ci-local", "parts"),
+        os.path.basename(main_repo),
+        planned["run"],
+        rules["speed"],
+    )
+    part_reuse_prepare(out, os.path.basename(main_repo), mode, cid)
+    job_ids = sorted({j[2] for j in planned["run"]})
+    cached = (
+        None
+        if (a.jobs or os.environ.get("CI_LOCAL_NOCACHE") == "1")
+        else ci_infra.read_tree_ok(STATE, tree)
+    )
+    if ci_infra.tree_covers(cached, mode, job_ids):
+        os.makedirs(os.path.join(STATE, "ci-local"), exist_ok=True)
+        okp = core.ok_path(STATE, cid)
+        with open(okp + ".tmp", "w") as f:
+            f.write(
+                "result=green\nid=%s\nhead=%s\nsnapshot=%s\ntree=%s\nbase=%s\nmode=%s\nwhere=cache\nminutes=0.0\nts=%s\nlog=%s\ncached_from=%s\n"
+                % (
+                    cid,
+                    head,
+                    snap,
+                    tree,
+                    base,
+                    cached.get("mode"),
+                    core.now_local(),
+                    cached.get("log", ""),
+                    cached.get("first_id", ""),
+                )
+            )
+        os.replace(okp + ".tmp", okp)
+        core.write_last(
+            STATE,
+            cid,
+            "green",
+            head,
+            tree,
+            cached.get("mode"),
+            cached.get("log", ""),
+            core.now_local(),
+            snap,
+            base,
+        )
+        summary = (
+            "%s %s %s sha=%s GREEN-CACHED tree=%s (green by tree from %s, no rerun) log=%s"
+            % (
+                core.now_local(),
+                cid,
+                mode,
+                snap[:12],
+                tree[:12],
+                cached.get("first_id", "?"),
+                cached.get("log", ""),
+            )
+        )
+        with open(os.path.join(STATE, "out", "ci-local", "summary.log"), "a") as f:
+            f.write(summary + "\n")
+        print(summary)
+        prune_local_out(name)
+        return 0
+    places = {}
+    MEM_WAIT[0] = 0
+    if where == "split" and planned["run"]:
+        MEM_WAIT[0] = int(os.environ.get("CI_LOCAL_MEM_WAIT", "3600"))
+        places = look_at_places()
+        disp = core.place_split(planned["run"], places, rules)
+    else:
+        disp = core.plan_dispatch(
+            planned["run"],
+            where="host-main" if where == "split" else where,
+            pool=core.pool_guard_status(),
+        )
+    if disp.get(
+        "pool_hold"
+    ):
+        print("ci-local: %s" % disp["reason"], flush=True)
+        return 2
+    hosts_map = disp["hosts"]
+    if disp.get("left"):
+        alarm_host_main(cid, disp["left"], places)
+    pool = None
+    if where == "split" and set(hosts_map) - {"host-main"}:
+        pool = PartPool(hosts_map, planned["run"], places, rules)
+    multi = len(set(hosts_map) | set(pool.hosts if pool else ())) > 1
+    night = core.is_host_main_night()
+    print(
+        "ci-local %s %s sha=%s tree=%s base=%s -> %s (%s)"
+        % (cid, mode, snap[:12], tree[:12], base[:12], "+".join(hosts_map.keys()), disp["reason"]),
+        flush=True,
+    )
+
+    ios_vec = {}
+
+    def _ios_vec():
+        try:
+            ios_vec["item"] = core.ios_vector_driver(
+                wt, snap, changed, out, name, mode, jobs_filter
+            )
+        except Exception as e:
+            ios_vec["item"] = {
+                "job": "ios-vector-replay",
+                "status": "fail",
+                "seconds": 0,
+                "failed_step": "ios-vector-replay: driver error %s: %s" % (type(e).__name__, e),
+                "log": core.IOS_LOG,
+            }
+
+    ios_thread = threading.Thread(target=_ios_vec, name="ios-vector-replay", daemon=True)
+    ios_thread.start()
+
+    scr = {}
+
+    def _screens():
+        try:
+            scr["item"] = core.screens_driver(
+                wt,
+                snap,
+                changed,
+                out,
+                name,
+                mode,
+                jobs_filter,
+                base=base,
+                remote=screens_place(cid, places, rules, active_procs, proc_lock),
+            )
+        except Exception as e:
+            scr["item"] = {
+                "job": "screens",
+                "status": "infra",
+                "seconds": 0,
+                "failed_step": "screens: INFRA driver error %s: %s" % (type(e).__name__, e),
+                "log": core.SCREENS_LOG,
+            }
+
+    active_procs = []
+    proc_lock = threading.Lock()
+    scr_thread = threading.Thread(target=_screens, name="screens-step", daemon=True)
+    scr_thread.start()
+
+    host_out = {}
+    slice_info = {}
+    interrupted = False
+
+    def _exec_host(
+        h, sl, rname, key=None, out=out, multi=multi, one_by_one=False, alone=None, pool=None
+    ):
+        key = key or h
+        sha, only, rows = alone or (snap, a.jobs, planned["run"])
+        par, cjobs = host_parallel(h, a.parallel, night)
+        if one_by_one:
+            par = 1
+        slice_arg = sl if (multi or rname != name or where == "split") else None
+        ids, heavy_ids = set(sl or {}), read_capacity()[1]
+        if pool and not ids & heavy_ids:
+            ids |= pool.jobs(h)
+        cjobs = door_jobs(h, ids, heavy_ids, par, cjobs)
+        USE_CLASS[rname] = slice_class(bool(ids & heavy_ids))
+        if h == "host-main":
+            host_out[key] = run_on_host_main(
+                wt,
+                main_repo,
+                rname,
+                sha,
+                base,
+                mode,
+                only,
+                slice_arg,
+                par,
+                cjobs,
+                a.keep,
+                out,
+                multi,
+                active_procs,
+                proc_lock,
+            )
+        elif h == "host-c":
+            host_out[key] = run_on_host_b(
+                wt,
+                HOST_C_HOST,
+                rname,
+                sha,
+                base,
+                mode,
+                only,
+                slice_arg,
+                par,
+                cjobs,
+                a.keep,
+                out,
+                multi,
+                active_procs,
+                proc_lock,
+                label="host-c",
+                ram_guard=True,
+                planned=rows,
+                pool=pool,
+            )
+        else:
+            host_out[key] = run_on_host_b(
+                wt,
+                ssh_name(h),
+                rname,
+                sha,
+                base,
+                mode,
+                only,
+                slice_arg,
+                par,
+                cjobs,
+                a.keep,
+                out,
+                multi,
+                active_procs,
+                proc_lock,
+                label=h,
+                planned=rows,
+                in_parts=True,
+                pool=pool,
+            )
+
+    def _stop_procs():
+        STOPPING.set()
+        core.SCREENS_STOP.set()
+        print("ci-local: interrupted")
+        with proc_lock:
+            procs = list(active_procs)
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    p.stdin.close()
+                except OSError:
+                    pass
+        for p in procs:
+            if p.poll() is None and getattr(p, "note", None):
+                core.end_part(p.note)
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=90)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        scr_thread.join(60)
+
+    try:
+        _, heavy_ids0 = read_capacity()
+
+        def run_slice(key, h, sl, stolen):
+            rn = name
+            if stolen:
+                rn = "%s-st-%s" % (cid[:17], time.strftime("%m%dT%H%M%S"))
+                lp = os.path.join(out, "run.%s.log" % h)
+                if os.path.exists(lp):
+                    os.replace(lp, lp[:-4] + ".own.log")
+            _exec_host(h, sl, rn, key, pool=pool if pool and key in pool.hosts else None)
+
+        slice_info = dispatch_slices(
+            cid,
+            hosts_map,
+            heavy_ids0,
+            prio_flag,
+            run_slice,
+            can_run=lambda h, sl: may_take(h, sl, planned["run"], places, rules),
+            pool=pool,
+        )
+        if pool:
+            pool.settle(hosts_map, host_out)
+            disp["reason"] += "".join(";moved:" + x for x in pool.moved)
+        for failed_h in list(hosts_map.keys()):
+            rc_h, res_h, t_h, err_h = host_out.get(
+                failed_h, (2, {}, -1, "missing")
+            )
+            if rc_h != 2:
+                continue
+            if (
+                failed_h == "host-c" and where != "split" and "WHY:MEM" not in (err_h or "")
+            ):
+                print("ci-local: host-c failed: %s" % (err_h or "rc=2"))
+                continue
+            rem = core.missing_slice(
+                hosts_map[failed_h], planned["run"], (res_h or {}).get("results", [])
+            )
+            if not rem:
+                print(
+                    "ci-local: %s rc=2 (%s) but every job already has a result: no fallback"
+                    % (failed_h, err_h or "?"),
+                    flush=True,
+                )
+                continue
+            twice = [
+                x[2]
+                for x in core.slice_parts(rem, planned["run"])
+                if pool and len(pool.ran.get(x[2], ())) > 1
+            ]
+            if twice:
+                print(
+                    "ci-local: no result on two machines, not started a third time: %s"
+                    % ", ".join(twice),
+                    flush=True,
+                )
+                continue
+            now = look_at_places()
+            todo = [
+                (wf, wfd, jid, job, [mats[i] for i in rem[jid]])
+                for wf, wfd, jid, job, mats in planned["run"]
+                if jid in rem
+            ]
+            plan2 = core.place_split(todo, now, rules, skip=(failed_h,))
+            stuck = plan2.get("left") and (now.get(failed_h) or {}).get("answers")
+            if plan2.get("pool_hold") or stuck:
+                print(
+                    "ci-local: %s failed: %s; no other machine for %s"
+                    % (failed_h, err_h or "rc=2", ", ".join(plan2.get("left") or sorted(rem))),
+                    flush=True,
+                )
+                continue
+            if plan2.get("left"):
+                alarm_host_main(cid, plan2["left"], now)
+            print(
+                "  fallback re-runs only unfinished jobs: %s" % ", ".join(sorted(rem)), flush=True
+            )
+            ends = []
+            for n_fb, (other, part) in enumerate(plan2["hosts"].items()):
+                part = {j: [rem[j][i] for i in ixs] for j, ixs in part.items()}
+                fb_name = "%s-fb-%s" % (
+                    cid[:17],
+                    time.strftime("%m%dT%H%M%S", time.localtime(time.time() + n_fb)),
+                )
+                print("  FALLBACK %s -> %s (%s)" % (failed_h, other, err_h or "rc=2"), flush=True)
+                tk = host_acquire(other, cid, bool(set(part) & heavy_ids0), prio_flag)
+                key = "%s_%s_fb" % (failed_h, other)
+                try:
+                    _exec_host(other, part, fb_name, key, multi=True)
+                finally:
+                    host_release(tk)
+                ends.append(host_out.get(key, (2, {}, -1, "missing"))[0])
+                disp["reason"] += ";fallback:%s->%s" % (failed_h, other)
+            if ends and all(e in (0, 1) for e in ends):
+                host_out[failed_h] = (max(ends), res_h, t_h, "")
+    except KeyboardInterrupt:
+        interrupted = True
+        _stop_procs()
+
+    by_job = {}
+    peaks = {}
+    ship_s = 0
+    refused_msg = ""
+    any_infra = interrupted
+    for k, (rc_h, res_h, sh_h, err_h) in host_out.items():
+        if sh_h > ship_s:
+            ship_s = sh_h
+        if rc_h == 3 and (res_h or {}).get("refused"):
+            refused_msg = res_h["refused"]
+        elif rc_h == 2:
+            any_infra = True
+        if res_h:
+            hname = res_h.get("host") or k
+            if res_h.get("peak_ram_gb") is not None:
+                peaks[hname] = max(peaks.get(hname, 0.0), float(res_h["peak_ram_gb"]))
+            for item in res_h.get("results", []):
+                if item.get("job"):
+                    by_job[item["job"]] = item
+
+    if multi:
+        with open(os.path.join(out, "run.log"), "w") as mf:
+            for h in HOSTS:
+                p = os.path.join(out, "run.%s.log" % h)
+                if os.path.isfile(p):
+                    mf.write("=== %s ===\n" % h)
+                    mf.write(open(p).read())
+
+    if not interrupted:
+        ios_thread.join()
+        scr_thread.join()
+    if ios_vec.get("item"):
+        by_job[ios_vec["item"]["job"]] = ios_vec["item"]
+    if scr.get("item"):
+        by_job["screens"] = scr["item"]
+        if scr["item"]["status"] == "infra":
+            scr["item"]["gating"] = False
+            print(
+                "  WARN screens tool/infra error ignored for the run verdict: %s"
+                % scr["item"].get("failed_step"),
+                flush=True,
+            )
+    results = list(by_job.values())
+    expected = (
+        sum(len(j[4]) for j in planned["run"])
+        + (1 if ios_vec.get("item") else 0)
+        + (1 if scr.get("item") else 0)
+    )
+
+    def _log_of(x):
+        try:
+            with open(os.path.join(out, x.get("log") or ""), errors="replace") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    retry = {}
+    no_repeat = {}
+    cuts = {}
+
+    def _note_cuts(items):
+        for x in items:
+            text = _log_of(x) if x.get("status") == "fail" else ""
+            if text and ci_infra.is_time_cut(text):
+                cuts.setdefault(x["job"], []).append(ci_infra.unfinished_tests(text))
+
+    _note_cuts(results)
+    if (
+        not (interrupted or refused_msg or any_infra)
+        and len(results) == expected
+        and not ci_infra.is_green_result(results, expected)
+    ):
+        job_of = {
+            core.instance_label(jid, m): (jid, i)
+            for _, _, jid, _, mats in planned["run"]
+            for i, m in enumerate(mats)
+        }
+
+        labels = ci_infra.cut_off_plan(
+            [x for x in results if not core.gating_pass(x)],
+            {k: v[0] for k, v in job_of.items()},
+            _log_of,
+        )
+        if labels:
+            repeat, median = ci_infra.timelimit_repeat(STATE, main_repo, expected)
+            if not repeat:
+                med = "none" if median is None else "%.1fmin" % median
+                no_repeat = {"not_green": labels, "median": med}
+                print(
+                    "ci-local: only cut off by a time limit, not run again (repeat=off median=%s): %s"
+                    % (med, ", ".join(labels)),
+                    flush=True,
+                )
+                labels = []
+        if labels:
+            print(
+                "ci-local: only cut off by a time limit, running once more, one after the other: %s"
+                % ", ".join(labels),
+                flush=True,
+            )
+            slices = {}
+            for label in labels:
+                h = by_job[label].get("host")
+                if h not in HOSTS:
+                    h = next(iter(hosts_map))
+                jid, idx = job_of[label]
+                slices.setdefault(h, {}).setdefault(jid, []).append(idx)
+            second = {}
+            no_ff, NO_FF[0] = NO_FF[0], True
+            try:
+                for h, sl in slices.items():
+                    sub = os.path.join("retry", h)
+                    os.makedirs(os.path.join(out, sub), exist_ok=True)
+
+                    def run_again(key, host, part, stolen, sub=sub):
+                        rn = "%s-tl-%s" % (cid[:17], time.strftime("%m%dT%H%M%S"))
+                        _exec_host(
+                            host,
+                            part,
+                            rn,
+                            "retry:" + key,
+                            out=os.path.join(out, sub),
+                            multi=False,
+                            one_by_one=True,
+                        )
+
+                    for k, v in dispatch_slices(
+                        cid, {h: sl}, heavy_ids0, prio_flag, run_again
+                    ).items():
+                        slice_info["retry:" + k] = v
+                    got = host_out.get("retry:" + h, (2, {}, -1, "missing"))[1] or {}
+                    for item in got.get("results", []):
+                        if item.get("job") in labels:
+                            if item.get("log"):
+                                item["log"] = os.path.join(sub, item["log"])
+                            second[item["job"]] = item
+            except KeyboardInterrupt:
+                interrupted = True
+                _stop_procs()
+            finally:
+                NO_FF[0] = no_ff
+            first = [by_job[x] for x in labels]
+            by_job.update(second)
+            _note_cuts(second.values())
+            results = list(by_job.values())
+            not_green = [x for x in labels if x not in second or not core.gating_pass(second[x])]
+            real = [
+                x
+                for x in not_green
+                if x in second
+                and second[x].get("status") == "fail"
+                and not ci_infra.only_cut_off(_log_of(second[x]))
+                and not ci_infra.failed_is_infra(second[x])
+                and x not in machine_fail_sigs([second[x]], out)
+            ]
+            hang = {}
+            for x in first:
+                again = second.get(x["job"]) or {}
+                if (
+                    x.get("status") == again.get("status") == "fail"
+                    and not ci_infra.failed_is_infra(again)
+                    and x["job"] not in machine_fail_sigs([again], out)
+                ):
+                    names = ci_infra.hung_tests(_log_of(x), _log_of(again))
+                    if names:
+                        hang[x["job"]] = names
+            retry = {
+                "jobs": labels,
+                "first": first,
+                "second": [second[x] for x in labels if x in second],
+                "verdict": "red"
+                if real
+                else "hang"
+                if hang
+                else "cut-off-again"
+                if not_green
+                else "green",
+                "not_green": not_green,
+                "hang": hang,
+            }
+
+    alone_why = {}
+    if (
+        not (interrupted or refused_msg or any_infra)
+        and (not retry or retry["verdict"] == "green")
+        and len(results) == expected
+        and not ci_infra.is_green_result(results, expected)
+    ):
+
+        def _run_part(commit, rows, label, sub, host):
+            wf, wfd, jid, job, mats = rows[0]
+            ix = 0
+            if commit is None:
+                rows = planned["run"]
+                ix = next(
+                    i
+                    for r in rows
+                    if r[2] == jid
+                    for i, m in enumerate(r[4])
+                    if core.instance_label(jid, m) == label
+                )
+            if host not in HOSTS:
+                if where == "split":
+                    plan2 = core.place_split([(wf, wfd, jid, job, mats)], look_at_places(), rules)
+                    if plan2.get("pool_hold") or not plan2["hosts"]:
+                        return None
+                    host = next(iter(plan2["hosts"]))
+                else:
+                    host = where
+            os.makedirs(os.path.join(out, sub), exist_ok=True)
+            key = "alone:" + sub
+
+            def go(_key, h, part, stolen):
+                _exec_host(
+                    h,
+                    part,
+                    "%s-al-%s" % (cid[:17], time.strftime("%m%dT%H%M%S")),
+                    key,
+                    out=os.path.join(out, sub),
+                    multi=False,
+                    one_by_one=True,
+                    alone=(commit, jid, rows) if commit else None,
+                )
+
+            slice_info.update(
+                (key, v)
+                for v in dispatch_slices(
+                    cid, {host: {jid: [ix]}}, heavy_ids0, prio_flag, go
+                ).values()
+            )
+            got = host_out.get(key, (2, {}, -1, "missing"))[1] or {}
+            return next((x for x in got.get("results", []) if x.get("job") == label), None)
+
+        kept_flags = NO_FF[0], NO_CACHE[0], PART_REUSE[0]
+        NO_FF[0], NO_CACHE[0], PART_REUSE[0] = True, True, None
+        try:
+            own = core.card_changed_files(wt, snap) or changed
+            again = alone_round(
+                results, out, wt, snap, main_repo, planned["run"], own, _run_part, alone_why
+            )
+            by_job.update(again)
+            results = list(by_job.values())
+            if any(
+                x.get("status") == "fail" and ci_infra.is_time_cut(_log_of(x))
+                for x in again.values()
+            ):
+                any_infra = True
+        except KeyboardInterrupt:
+            interrupted = True
+            _stop_procs()
+        except Exception as e:
+            print("ci-local: run alone not finished, the part stays red: %r" % e, flush=True)
+        finally:
+            NO_FF[0], NO_CACHE[0], PART_REUSE[0] = kept_flags
+        for label, why in alone_why.items():
+            print("ci-local: %s stays red: %s" % (label, why), flush=True)
+    load_red = [t for x in results for t in x.get("load_red") or []]
+
+    machine = {}
+    if refused_msg:
+        rc = 3
+    elif any_infra or interrupted:
+        rc = 2
+    elif retry.get("verdict") == "red":
+        rc = 1
+    elif retry.get("verdict") == "hang":
+        rc = 1
+        for label, names in retry["hang"].items():
+            try:
+                with open(os.path.join(out, by_job[label]["log"]), "a") as f:
+                    f.write("".join("\n%s\n" % ci_infra.hang_line(t) for t in names))
+            except OSError as e:
+                print("ci-local: RED HANG not written to the log (%s)" % e, flush=True)
+    elif no_repeat or retry.get("verdict") == "cut-off-again":
+        rc = 2
+        _NO_REQUEUE[0] = True
+    elif ci_infra.is_green_result(results, expected):
+        rc = 0
+    else:
+        failed_items = [x for x in results if not core.gating_pass(x)]
+        run_log = ""
+        try:
+            run_log = (
+                open(os.path.join(out, "run.log")).read()
+                if multi
+                else "".join(
+                    open(os.path.join(out, f)).read()
+                    for f in os.listdir(out)
+                    if f.startswith("run.")
+                )
+            )
+        except OSError:
+            pass
+        machine = machine_fail_sigs(failed_items, out)
+        lost = core.missing_labels(planned["run"], results)
+        if not failed_items and lost:
+            print(
+                "ci-local: INFRA results missing (no job failed): %s" % ", ".join(lost), flush=True
+            )
+            rc = 2
+            any_infra = True
+        elif len(results) == expected and ci_infra.all_infra(failed_items, run_log):
+            rc = 2
+            any_infra = True
+        elif (
+            len(results) == expected
+            and failed_items
+            and all((x.get("job") or "?") in machine for x in failed_items)
+        ):
+            rc = 2
+            any_infra = True
+        else:
+            rc = 1
+
+    total = int(time.time() - t0)
+    where_used = "+".join(hosts_map.keys())
+    peak_gb = peaks.get("host-main", max(peaks.values()) if peaks else 0.0)
+    merged_doc = {
+        "mode": mode,
+        "where": where_used,
+        "dispatch": disp["reason"],
+        "sha": snap,
+        "base": base,
+        "changed": changed,
+        "skipped": planned["skip"],
+        "seconds": total,
+        "peak_ram_gb": peak_gb,
+        "peak_ram_by_host": peaks,
+        "green": rc == 0,
+        "results": results,
+    }
+    if refused_msg:
+        merged_doc["refused"] = refused_msg
+    toolerr = core.screens_toolerr(scr.get("item"))
+    if toolerr:
+        merged_doc["screens"] = toolerr
+    if toolerr or (interrupted and scr_thread.ident):
+        taken = core.screens_pictures(name)
+        if taken:
+            merged_doc["screens_pictures"] = taken
+            print("ci-local: pictures already taken (%d):\n  %s" % (len(taken), "\n  ".join(taken)))
+    if retry:
+        merged_doc["timelimit_retry"] = retry
+    if no_repeat:
+        merged_doc["timelimit_repeat_off"] = no_repeat
+    if cuts:
+        merged_doc["unfinished_at_cut"] = cuts
+    if load_red:
+        merged_doc["load_red"] = load_red
+    if alone_why:
+        merged_doc["not_load_red"] = alone_why
+    json.dump(merged_doc, open(os.path.join(out, "results.json"), "w"), indent=1)
+    part_reuse_finish(out, os.path.basename(main_repo), results, snap)
+
+    fails = [x["job"] for x in results if not core.gating_pass(x)]
+    soft = [
+        x["job"] for x in results if x["status"] not in ("pass", "kept") and core.gating_pass(x)
+    ]
+    kept_n = sum(x["status"] == "kept" for x in results)
+    state = "GREEN" if rc == 0 else "REFUSED" if rc == 3 else "RED" if rc == 1 else "ERROR"
+    if rc == 2 and machine:
+        j0 = sorted(machine)[0]
+        _INFRA_SIG = machine[j0] if set(machine.values()) == {machine[j0]} else None
+        state = "INFRA %s %s" % (
+            machine[j0],
+            j0,
+        )
+    cut_again = no_repeat or (retry if retry.get("verdict") == "cut-off-again" else {})
+    timelimit = bool(cut_again) and rc == 2
+    if timelimit:
+        state = "INFRA TIMELIMIT %s" % ";".join(cut_again["not_green"])
+
+    def _words(names):
+        return ",".join(dict.fromkeys(re.sub(r"\s+", "_", t) for t in names))
+
+    if rc == 1 and retry.get("verdict") == "hang":
+        state = "RED HANG %s" % _words(t for v in retry["hang"].values() for t in v)
+    unfinished = []
+    for label, seen in cuts.items():
+        names = _words(t for c in seen for t in c["tests"])
+        unfinished.append("%s:%s" % (label, names or "unknown"))
+        for c in seen:
+            if c["last_lines"]:
+                print("ci-local: %s cut by its time limit, no test named; last lines:" % label)
+                print("\n".join("  | " + x for x in c["last_lines"]))
+    summary = (
+        "%s %s %s sha=%s %s %d/%d %.1fmin ship=%ds where=%s peak=%.2fG%s%s%s%s%s%s%s%s%s log=%s"
+        % (
+            core.now_local(),
+            cid,
+            mode + ("[" + a.jobs + "]" if a.jobs else ""),
+            snap[:12],
+            state,
+            len(results) - len(fails),
+            len(results),
+            total / 60.0,
+            max(0, ship_s),
+            where_used,
+            peak_gb,
+            (" fails=" + ";".join(fails)) if fails else "",
+            (
+                " why="
+                + "; ".join(
+                    "%s: %s" % (x["job"], x["hint"])
+                    for x in results
+                    if x.get("hint") and not core.gating_pass(x)
+                )[:400]
+            )
+            if any(x.get("hint") and not core.gating_pass(x) for x in results)
+            else "",
+            (" infra_jobs=" + ";".join("%s:%s" % (j, g) for j, g in sorted(machine.items())))
+            if machine and rc == 1
+            else "",
+            (" report_only_fails=" + ";".join(soft)) if soft else "",
+            (" screens=" + toolerr) if toolerr else "",
+            ((" reused=%d" if PART_REUSE[0] else " kept %d") % kept_n) if kept_n else "",
+            (" refused=" + refused_msg) if refused_msg else "",
+            (" timelimit_retry=" + ";".join(retry["jobs"])) if retry else "",
+            (" repeat=off median=" + no_repeat["median"]) if no_repeat else "",
+            os.path.relpath(out, MDAAI),
+        )
+        + " wait=%ds run=%ds"
+        % (
+            max([v["wait"] for v in slice_info.values()] or [0]),
+            max([v["run"] for v in slice_info.values()] or [0]),
+        )
+        + ((" unfinished=" + ";".join(unfinished)) if unfinished else "")
+        + ((" load_red=" + _words(load_red)) if load_red else "")
+    )
+    with open(os.path.join(STATE, "out", "ci-local", "summary.log"), "a") as f:
+        f.write(summary + "\n")
+    print(summary)
+    _cc = core.card_changed_files(
+        wt, snap
+    )
+    full_need = core.needs_full(_cc if _cc is not None else changed)
+    if full_need and mode != "full" and not a.commit:
+        print(
+            "ci-local: NOTE diff touches %s: land-card.sh needs a --full result for this card"
+            % ",".join(full_need[:3])
+        )
+    if rc == 0 and not a.jobs and not a.commit:
+        os.makedirs(os.path.join(STATE, "ci-local"), exist_ok=True)
+        okp = core.ok_path(STATE, cid)
+        with open(okp + ".tmp", "w") as f:
+            f.write(
+                "result=green\nid=%s\nhead=%s\nsnapshot=%s\ntree=%s\nbase=%s\nmode=%s\nwhere=%s\nminutes=%.1f\nts=%s\nlog=%s\n"
+                % (
+                    cid,
+                    head,
+                    snap,
+                    tree,
+                    base,
+                    mode,
+                    where_used,
+                    total / 60.0,
+                    core.now_local(),
+                    os.path.relpath(out, MDAAI),
+                )
+            )
+        os.replace(okp + ".tmp", okp)
+    if not a.jobs and not a.commit and not timelimit:
+        core.write_last(
+            STATE,
+            cid,
+            "green" if rc == 0 else "red",
+            head,
+            tree,
+            mode,
+            os.path.relpath(out, MDAAI),
+            core.now_local(),
+            snap,
+            base,
+        )
+    try:
+        _gc = core.green_commit_to_write(wt, tree, main_repo, a.commit, mode, rc, a.jobs)
+        if _gc:
+            core.write_green(STATE, os.path.basename(main_repo), _gc)
+            print("ci-local: ci-green watermark -> %s" % _gc[:12])
+    except Exception as e:
+        print("ci-local: watermark not written (%s)" % e)
+    if rc == 0 and not a.jobs:
+        ci_infra.write_tree_ok(
+            STATE,
+            tree,
+            mode,
+            job_ids,
+            cid,
+            where_used,
+            total / 60.0,
+            core.now_local(),
+            os.path.relpath(out, MDAAI),
+        )
+    prune_local_out(name)
+    return rc
+
+
+ALONE_MAX = 5
+LOAD_RED_LIMIT = (
+    3
+)
+LOAD_RED_WINDOW_S = 24 * 3600
+RED_LOADS = {}
+_RED_LINE = re.compile(r"\bFAIL\s+(?:\[[^\]]+\] )?(.+?) \d+s(?: |$)")
+_AL_RUST = re.compile(r"\btest (\S+)(?: - should panic)? \.\.\. FAILED\b")
+_AL_RUST_SUM = re.compile(r"\btest result: FAILED\.[^\n]*?\b(\d+) failed")
+_AL_RUNNING = re.compile(r"^\s*Running .*?/build/([^/\s]+)/[0-9a-f]+/")
+_AL_LABEL = re.compile(r"\(([\w-]+)/[\w.-]+\) failed\b")
+_AL_TARGET = re.compile(r"`-p ([\w-]+) --(?:lib|bin|test|example|bench)\b")
+_AL_VITEST = re.compile(r"^\s{0,3}FAIL\s+(?:\|[^|]+\|\s+)?(\S+\.[cm]?[jt]sx?)(?: > (.+?))?\s*$")
+_AL_VITEST_SUM = re.compile(r"^\s*Tests\s+(\d+) failed\b")
+_AL_BUN_FILE = re.compile(r"^(\S+\.[cm]?[jt]sx?):$")
+_AL_BUN = re.compile(r"^\(fail\) (.+?)(?: \[[\d.]+ ?m?s\])?$")
+_AL_BUN_SUM = re.compile(r"^\s*(\d+) fail$")
+_AL_BROKEN = re.compile(
+    r"^\s*(?:Errors\s+\d+ error|Unhandled (?:Rejection|Error)|error(?:\[E\d+\])?: could not compile|error\[E\d+\]:)"
+)
+
+
+def _host_load(host):
+    try:
+        cmd = "cut -d' ' -f1 /proc/loadavg; nproc"
+        if host == "host-main":
+            r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=20)
+        else:
+            r = subprocess.run(
+                SSH_PROBE + [ssh_name(host), cmd], capture_output=True, text=True, timeout=20
+            )
+        load, cores = r.stdout.split()[:2]
+        return "load %s on %s cores" % (load, cores)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "load not measured"
+
+
+def note_red_load(host, line):
+    m = _RED_LINE.search(line)
+    if not m or m[1] in RED_LOADS:
+        return
+    box = [None, "load not measured"]
+    box[0] = threading.Thread(target=lambda: box.__setitem__(1, _host_load(host)), daemon=True)
+    RED_LOADS[m[1]] = box
+    box[0].start()
+
+
+def red_load(label):
+    box = RED_LOADS.get(label)
+    if not box:
+        return "load not measured"
+    box[0].join(25)
+    return box[1]
+
+
+def failed_alone(text):
+    lines = []
+    for ln in ci_infra._ANSI.sub("", text or "").splitlines():
+        lines.extend(ln.replace('\\"', '"').split("\\n") if "\\n" in ln or '\\"' in ln else [ln])
+    if any(_AL_BROKEN.match(ln) for ln in lines):
+        return []
+    found, total, package, bun = {}, 0, None, None
+    targets = {t for ln in lines for t in _AL_TARGET.findall(ln)}
+    for ln in lines:
+        m = _AL_RUNNING.match(ln)
+        if m:
+            package = m[1]
+        m = _AL_LABEL.search(ln)
+        here = m[1] if m else package or (next(iter(targets)) if len(targets) == 1 else None)
+        for name in _AL_RUST.findall(ln):
+            found[("rust", here, None, name)] = 1
+        total += sum(int(n) for n in _AL_RUST_SUM.findall(ln))
+        m = _AL_VITEST.match(ln)
+        if m:
+            if not m[2]:
+                return []
+            found[("vitest", None, m[1], m[2])] = 1
+        m = _AL_BUN_FILE.match(ln)
+        if m:
+            bun = m[1]
+        m = _AL_BUN.match(ln)
+        if m:
+            found[("bun", None, bun, m[1])] = 1
+        for rx in (_AL_VITEST_SUM, _AL_BUN_SUM):
+            m = rx.match(ln)
+            total += int(m[1]) if m else 0
+    if not found or total != len(found):
+        return []
+    return [dict(zip(("kind", "package", "file", "test"), k)) for k in found]
+
+
+def failed_step_of(text):
+    red = [(int(m[1]), m[2]) for m in ci_infra._END.finditer(text or "") if int(m[1]) != 0]
+    return red[0][1] if len(red) == 1 and 0 < red[0][0] < 128 else ""
+
+
+def package_of(wt, snap, t, tree):
+    import autoland_blame as blame
+
+    if t["kind"] == "rust":
+        dirs = set()
+        for p in tree:
+            if t["package"] and p.rsplit("/", 1)[-1] == "Cargo.toml":
+                if re.search(
+                    r'(?ms)^\[package\][^\[]*?^\s*name\s*=\s*"%s"' % re.escape(t["package"]),
+                    sh("git", "-C", wt, "show", "%s:%s" % (snap, p)),
+                ):
+                    dirs.add(os.path.dirname(p))
+        return (dirs.pop() if len(dirs) == 1 else None), ""
+    by_name = blame._index({}, tree)
+    path = blame._resolve(t["file"], by_name) if t["file"] else None
+    if not path:
+        return None, ""
+    folder = os.path.dirname(path)
+    while folder and folder + "/package.json" not in tree:
+        folder = os.path.dirname(folder)
+    return folder, path
+
+
+def touches(folder, changed):
+    return any(not folder or f == folder or f.startswith(folder + "/") for f in changed)
+
+
+def alone_command(template, t):
+    pattern = re.escape(t["test"].replace(" > ", " ")).replace("\\ ", " ")
+    fill = {
+        "package": t["package"] or t.get("folder") or "",
+        "file": t["file"] or "",
+        "test": t["test"],
+        "pattern": pattern,
+    }
+    return re.sub(r"\{(package|file|test|pattern)\}", lambda m: shlex.quote(fill[m[1]]), template)
+
+
+def alone_script(template, tests):
+    out = []
+    for n in (1, 2):
+        for i, t in enumerate(tests):
+            out += [
+                "echo 'ci-local alone BEGIN %d.%d'" % (i, n),
+                "(\nset -e\n%s\n)" % alone_command(template, t),
+                "echo 'ci-local alone GREEN %d.%d'" % (i, n),
+            ]
+    return "\n".join(out) + "\n"
+
+
+def alone_proved(text, tests):
+    text = ci_infra._ANSI.sub("", text or "")
+    for i, t in enumerate(tests):
+        seen = {
+            "rust": r"\btest %s(?: - should panic)? \.\.\. ok\b" % re.escape(t["test"]),
+            "vitest": r"(?m)^\s*Tests\s+[1-9]\d* passed\b",
+            "bun": r"(?m)^\s*[1-9]\d* pass$",
+        }[t["kind"]]
+        for n in (1, 2):
+            m = re.search(
+                r"(?ms)^ci-local alone BEGIN %d\.%d$(.*?)^ci-local alone GREEN %d\.%d$"
+                % (i, n, i, n),
+                text,
+            )
+            if not m or not re.search(seen, m[1]):
+                return False
+    return True
+
+
+def alone_plan(text, planned_part):
+    wf, wfd, jid, job, matrix = planned_part
+    name = failed_step_of(text)
+    steps = [
+        st
+        for st in job.get("steps") or []
+        if "run" in st and name and name == (st.get("name") or st["run"].split("\n")[0][:60])
+    ]
+    if len(steps) != 1:
+        return [], "", "no single step ended red"
+    env = {}
+    for level in (wfd, job, steps[0]):
+        env.update(level.get("env") or {})
+    template, ran_all = env.get("CI_ALONE_TEST"), env.get("CI_ALONE_RAN_ALL")
+    if not template:
+        return [], "", "it declares no single-test command (CI_ALONE_TEST)"
+    tests = failed_alone(text)
+    if not tests:
+        return [], "", "not every failure is a named test"
+    if len(tests) > ALONE_MAX:
+        return [], "", "%d failed tests, more than %d" % (len(tests), ALONE_MAX)
+    if any("${{" in (t["test"] + (t["file"] or "")) for t in tests):
+        return [], "", "a test name with an expression in it"
+    body = ci_infra._ANSI.sub("", text).replace("ci-local alone", "")
+    if not ran_all or str(ran_all) not in body:
+        return [], "", "nothing shows that its other tests ran (CI_ALONE_RAN_ALL)"
+    return tests, str(template), ""
+
+
+def alone_commit(wt, snap, planned_part, script, step_name):
+    wf, wfd, jid, job, matrix = planned_part
+    job = dict(job)
+    job["steps"] = [
+        dict(st, run=script)
+        if "run" in st and step_name == (st.get("name") or st["run"].split("\n")[0][:60])
+        else st
+        for st in job["steps"]
+    ]
+    for st in job["steps"]:
+        if st.get("run") == script:
+            st["name"] = step_name
+    job.pop("strategy", None)
+    if matrix:
+        job["strategy"] = {"matrix": {"include": [matrix]}}
+    with tempfile.TemporaryDirectory() as d:
+        doc = os.path.join(d, "workflow")
+        with open(doc, "w") as f:
+            json.dump(dict(wfd, jobs={jid: job}), f, default=str)
+        env = dict(
+            os.environ,
+            GIT_INDEX_FILE=os.path.join(d, "index"),
+            GIT_AUTHOR_NAME="ci-local",
+            GIT_AUTHOR_EMAIL="ci-local@localhost",
+            GIT_COMMITTER_NAME="ci-local",
+            GIT_COMMITTER_EMAIL="ci-local@localhost",
+        )
+        blob = sh("git", "-C", wt, "hash-object", "-w", doc)
+        sh("git", "-C", wt, "read-tree", snap, env=env)
+        sh("git", "-C", wt, "update-index", "--cacheinfo", "100644,%s,%s" % (blob, wf), env=env)
+        tree = sh("git", "-C", wt, "write-tree", env=env)
+        msg = "ci-local: failed tests of %s alone" % core.instance_label(jid, matrix)
+        commit = sh("git", "-C", wt, "commit-tree", tree, "-p", snap, "-m", msg, env=env)
+    return commit, [(wf, wfd, jid, job, [matrix])]
+
+
+def load_red_file():
+    return os.path.join(STATE, "ci-local", "load-red.tsv")
+
+
+def load_red_rows(repo, t):
+    try:
+        with open(load_red_file()) as f:
+            rows = [ln.rstrip("\n").split("\t") for ln in f]
+    except OSError:
+        return []
+    key = [repo, t["folder"], _one_line(t["test"])]
+    return [(float(r[0]), r[7]) for r in rows if len(r) == 8 and r[1:4] == key]
+
+
+def _one_line(text):
+    return re.sub(r"\s+", " ", str(text)).strip()
+
+
+def repair_landed(card):
+    p = os.path.join(STATE, "autoland", card + ".json")
+    try:
+        with open(p) as f:
+            if json.load(f).get("end") == "LANDED":
+                return os.path.getmtime(p)
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        with open(os.path.join(STATE, "cards", "LEDGER.tsv")) as f:
+            if any(ln.startswith(card + "\tLANDED\t") for ln in f):
+                return 0
+    except OSError:
+        pass
+    return None
+
+
+def too_often(repo, t, now=None):
+    now = time.time() if now is None else now
+    rows = load_red_rows(repo, t)
+    since = max([now - LOAD_RED_WINDOW_S] + [repair_landed(c) or 0 for _, c in rows if c])
+    return sum(ts > since for ts, _ in rows) >= LOAD_RED_LIMIT - 1
+
+
+def repair_line(repo_dir, repo, t, part, command, seen):
+    for _, card in load_red_rows(repo, t):
+        if card and repair_landed(card) is None:
+            return card
+    key = "\0".join((repo, t["folder"], t["test"]))
+    stem = "W%s-LR%s" % (
+        time.strftime("%m%d"),
+        hashlib.sha256(key.encode()).hexdigest()[:6].upper(),
+    )
+    card, n = stem, 1
+    while os.path.exists(os.path.join(STATE, "workers", card + ".brief.md")):
+        n += 1
+        card = "%sN%d" % (stem, n)
+    lists = [os.path.join(STATE, "out", d, "feed.tsv") for d in os.listdir(STATE + "/out")]
+    if os.environ.get("FEED_DIR"):
+        lists = [os.path.join(MDAAI, os.environ["FEED_DIR"], "feed.tsv")]
+    feed = max((p for p in lists if os.path.isfile(p)), key=os.path.getmtime, default=None)
+    if not feed:
+        raise OSError("no feed.tsv to write the repair to")
+    name = _one_line(t["test"])
+    where = t["path"] or t["folder"] or "."
+    brief = """# {card} (opus, ci-local load fault; wall 120) The test "{name}" is red on a busy machine and green alone: cure it
+ROLE: worker
+ROLE-NOTE: Commit on card/{card}, no trailers; never merge, land, push or deploy.
+REPO: {repo_dir}
+WORKTREE: /opt/mdaai/work/worktrees/{card} (branch card/{card})
+LANE: claude-cli
+WHY: {seen}. Green alone twice on the same code, and no change of the group touches its package.
+DO: Find what in the test, or in the code it tests, depends on the speed of the machine (real clock, fixed wait, shared database, port, order of tests) and make it independent of it. Never skip, ignore or delete the test, never only raise a limit or add a retry. Other tests of the package with the same cause are cured with it.
+FILES: {where}
+TEST: {command}
+ACCEPT: red first: the test fails under planted load or delay before the change and passes 5 of 5 under the same load after it; it still fails when the behaviour it guards is broken.
+LESSONS: none
+RESULT: last line exactly `DID {card} sha=<sha40>` or `DIDNT {card} WHY:<reason>`
+""".format(
+        card=card,
+        name=name,
+        repo_dir=repo_dir,
+        seen=_one_line(seen),
+        where=where,
+        command=_one_line(command),
+    )
+    os.makedirs(os.path.join(STATE, "workers"), exist_ok=True)
+    with open(os.path.join(STATE, "workers", card + ".brief.md"), "x") as f:
+        f.write(brief)
+    with open(feed, "rb+") as f:
+        f.seek(0, 2)
+        if f.tell():
+            f.seek(-1, 2)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+    with open(feed, "a") as f:
+        f.write("%s\topus\t-\t%s\t-\n" % (card, repo_dir))
+    return card
+
+
+def record_load_red(repo_dir, t, part, host, load, command, run_name, minutes):
+    repo, name = os.path.basename(repo_dir), _one_line(t["test"])
+    seen = "red in %s on %s (%s), run %s" % (part, host, load, run_name)
+    os.makedirs(os.path.dirname(load_red_file()), exist_ok=True)
+    with open(load_red_file() + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        card = repair_line(repo_dir, repo, t, part, command, seen)
+        row = ["%d" % time.time(), repo, t["folder"], name, part, host, load, card]
+        with open(load_red_file(), "a") as f:
+            f.write("\t".join(row) + "\n")
+        lost = os.path.join(STATE, "main", "LOST-MINUTES.tsv")
+        os.makedirs(os.path.dirname(lost), exist_ok=True)
+        with open(lost, "a") as f:
+            f.write(
+                "\t".join(
+                    [
+                        time.strftime("%Y-%m-%d"),
+                        "%d" % max(1, round(minutes)),
+                        repo,
+                        "LOAD-RED %s run again alone" % name,
+                        "red only on %s, %s" % (host, load),
+                        "repair %s" % card,
+                    ]
+                )
+                + "\n"
+            )
+    return card
+
+
+def alone_round(results, out, wt, snap, repo_dir, planned_run, own_changes, run_part, cut):
+    failed = [x for x in results if not core.gating_pass(x)]
+    sisters = [x for x in failed if x.get("status") == "cancelled"]
+    red = [x for x in failed if x.get("status") == "fail"]
+    part_of = {
+        core.instance_label(jid, m): (wf, wfd, jid, job, m)
+        for wf, wfd, jid, job, mats in planned_run
+        for m in mats
+    }
+    if not red or len(red) + len(sisters) != len(failed):
+        return {}
+    repo, todo, tree = os.path.basename(repo_dir), [], None
+    for x in red:
+        label = x["job"]
+        try:
+            with open(os.path.join(out, x.get("log") or ""), errors="replace") as f:
+                text = f.read()
+        except OSError:
+            text = ""
+        if label not in part_of:
+            cut[label] = "no part of the plan"
+            return {}
+        if ci_infra.is_time_cut(text) or machine_fail_sigs([x], out):
+            cut[label] = "no failed assertion"
+            return {}
+        tests, template, why = alone_plan(text, part_of[label])
+        if not why:
+            tree = tree or set(
+                sh("git", "-C", wt, "ls-tree", "-r", "--name-only", snap).splitlines()
+            )
+        for t in tests:
+            t["folder"], t["path"] = package_of(wt, snap, t, tree)
+            if t["folder"] is None:
+                why = "package of %s not known" % t["test"]
+            elif touches(t["folder"], own_changes):
+                why = "the group changes the package of %s" % t["test"]
+            elif too_often(repo, t):
+                why = "%s: load fault %d in 24 h without a landed repair" % (
+                    t["test"],
+                    LOAD_RED_LIMIT,
+                )
+            if why:
+                break
+        if why:
+            cut[label] = why
+            return {}
+        todo.append((x, tests, template, failed_step_of(text)))
+    new = {}
+    for n, (x, tests, template, step) in enumerate(todo):
+        label, t0 = x["job"], time.time()
+        names = ", ".join(t["test"] for t in tests)
+        print("ci-local: %s red, run again alone, twice: %s" % (label, names), flush=True)
+        commit, row = alone_commit(wt, snap, part_of[label], alone_script(template, tests), step)
+        sub = os.path.join("alone", str(n))
+        got = run_part(commit, row, label, sub, None) or {}
+        try:
+            with open(os.path.join(out, sub, got.get("log") or ""), errors="replace") as f:
+                text = f.read()
+        except OSError:
+            text = ""
+        if got.get("status") != "pass" or not alone_proved(text, tests):
+            cut[label] = "not green alone twice"
+            return new
+        minutes = (time.time() - t0) / 60.0
+        for t in tests:
+            card = record_load_red(
+                repo_dir,
+                t,
+                label,
+                x.get("host") or "?",
+                red_load(label),
+                alone_command(template, t),
+                os.path.basename(out),
+                minutes / len(tests),
+            )
+            print("ci-local: LOAD-RED %s (%s), repair %s" % (t["test"], label, card), flush=True)
+        item = {k: v for k, v in x.items() if k not in ("part_key", "key", "hint", "failed_step")}
+        item.update(
+            status="pass",
+            failed_step=None,
+            load_red=[t["test"] for t in tests],
+            alone={"host": got.get("host"), "log": os.path.join(sub, got["log"])},
+        )
+        new[label] = item
+    for n, x in enumerate(sisters):
+        label, sub = x["job"], os.path.join("alone", "sister-%d" % n)
+        if label not in part_of:
+            return new
+        wf, wfd, jid, job, m = part_of[label]
+        print("ci-local: %s was stopped by the red part, running it now" % label, flush=True)
+        got = run_part(None, [(wf, wfd, jid, job, [m])], label, sub, x.get("host"))
+        if not got:
+            return new
+        if got.get("log"):
+            got["log"] = os.path.join(sub, got["log"])
+        new[label] = got
+        if not core.gating_pass(got):
+            return new
+    return new
+
+
+
+
+def dispatch_slices(
+    cid,
+    hosts_map,
+    heavy_ids,
+    prio,
+    run_slice,
+    steal_delay=None,
+    can_run=None,
+    pool=None,
+    free=guest_free,
+):
+    if steal_delay is None:
+        steal_delay = float(os.environ.get("CI_LOCAL_STEAL_DELAY", "10"))
+    lock = threading.Lock()
+    claimed = {}
+    info = {}
+    t0 = time.time()
+
+    def attempt(key, sl, h, stolen):
+        ids = set(sl.keys()) if sl else set()
+        done = lambda: key in claimed
+        tk = host_acquire(h, cid, bool(ids & heavy_ids), prio, abort=done)
+        if tk is None:
+            return
+        try:
+            with lock:
+                if key in claimed:
+                    return
+                claimed[key] = h
+            waited = time.time() - t0
+            if stolen:
+                print(
+                    "STEAL %s %s %s->%s waited=%ds"
+                    % (cid, ",".join(sorted(sl)) or "-", key, h, int(waited)),
+                    flush=True,
+                )
+            t1 = time.time()
+            try:
+                run_slice(key, h, sl, stolen)
+            finally:
+                info[key] = {
+                    "host": h,
+                    "wait": int(waited),
+                    "run": int(time.time() - t1),
+                    "stolen": stolen,
+                }
+        finally:
+            host_release(tk)
+
+    def thief(key, sl, h):
+        if can_run is not None and not can_run(
+            h, sl
+        ):
+            return
+        end = time.time() + steal_delay
+        while time.time() < end:
+            if key in claimed:
+                return
+            time.sleep(min(0.2, steal_delay))
+        attempt(key, sl, h, True)
+
+    threads = []
+    for h in pool.hosts if pool else ():
+        args = (pool, h, hosts_map.get(h) or {}, cid, heavy_ids, prio, run_slice, info, free)
+        threads.append(threading.Thread(target=pool_station, args=args))
+    for key, sl in hosts_map.items():
+        if pool and key in pool.hosts:
+            continue
+        threads.append(threading.Thread(target=attempt, args=(key, sl, key, False)))
+        if len(hosts_map) > 1:
+            for h in hosts_map:
+                if h != key:
+                    threads.append(threading.Thread(target=thief, args=(key, sl, h)))
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    return info
+
+
+def _start_heartbeat():
+    k = os.environ.get("BG_ID") or ""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", k):
+        return
+    f = os.path.join(
+        os.environ.get("MDAAI_GATE_ROOT", "/opt/mdaai/hq"), "state", "out", "bg-%s.cihb" % k
+    )
+    every = max(1, int(os.environ.get("CI_LOCAL_HB_EVERY", "60") or 60))
+
+    def beat():
+        while True:
+            try:
+                with open(f, "a"):
+                    os.utime(f)
+            except OSError:
+                pass
+            time.sleep(every)
+
+    threading.Thread(target=beat, daemon=True).start()
+
+
+def main():
+    _start_heartbeat()
+    rc = _main_once()
+    if rc == 2 and not _NO_REQUEUE[0] and os.environ.get("CI_LOCAL_REQUEUED") != "1":
+        if _INFRA_SIG == "NET429":
+            wait = int(os.environ.get("CI_LOCAL_429_WAIT", "90") or 0)
+            print(
+                "ci-local: INFRA NET429 (rate limit of a package server): requeue once after %ds" % wait,
+                flush=True,
+            )
+            time.sleep(wait)
+        else:
+            print("ci-local: INFRA failure (not red): requeueing once", flush=True)
+        try:
+            if _TICKET:
+                os.unlink(_TICKET)
+        except OSError:
+            pass
+        os.environ["CI_LOCAL_REQUEUED"] = "1"
+        rc = _main_once()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

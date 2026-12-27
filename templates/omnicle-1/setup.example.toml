@@ -1,0 +1,117 @@
+# setup.toml: the ONE file that holds everything about you and your machines.
+# The wizard (setup/WIZARD.md) writes it; setup/mdaai-setup reads it.
+# Every value below is the default that is used when you give no answer.
+# Never put a password, key or token in this file: only the NAME of the place
+# where the secret lives.
+
+[company]
+name = "My Company"          # used in documents and commit scopes
+owner = "Owner"              # how the sessions call you
+author_name = ""             # git author; empty = your git config
+author_email = ""            # git author; empty = your git config
+
+[language]
+talk = "en"                  # language the main session uses with you
+write = "en"                 # language of rules, briefs and documents
+timezone = "UTC"             # IANA name, e.g. Europe/Berlin
+
+[paths]
+# Where this clone and the work area REALLY are. The tools use the fixed
+# paths /opt/mdaai/hq and /opt/mdaai/work; "mdaai-setup apply paths" links
+# them to these two folders (one admin command, shown before it runs).
+hq = ""                      # empty = the folder this file is in
+work = "~/mdaai-work"        # worktrees, scratch, mirrors, public clones
+secrets = "~/.secrets"       # folder for secret files (never in git)
+
+[machines]
+# This machine is always "host-main". More machines are optional; each one
+# is an SSH alias from your ~/.ssh/config. Leave empty for one machine.
+main = "host-main"
+builders = []                # e.g. ["host-b", "host-c"]
+mac = ""                     # SSH alias of a Mac for Apple builds, if any
+
+android = ""                 # SSH alias of the machine for Android builds, if any
+
+[issues]
+repo = ""                    # GitHub repository (owner/name) whose open issues become cards
+
+# [[repositories]]
+# One block per project the sessions work on. The template repository
+# itself needs no entry.
+# name = "my-app"            # the name of the folder in path: landings are recorded under it
+# path = "~/code/my-app"
+# base = "main"
+# remote = "origin"
+
+[models]
+main = "opus"                # the main session
+judge = "opus"               # independent review before landing
+worker = "sonnet"            # default for cards; a brief may ask for less
+light = "haiku"              # helpers, lookups
+
+[budget]
+workers_max = 3              # cards running at the same time
+workers_night = 1            # during quiet hours
+heavy_max = 1                # browser suites, emulators, full CI at once
+usd_per_day = 0              # 0 = no money cap is checked (subscription use)
+
+[quiet]
+from = "22:00"               # no questions to the owner, night budget applies
+until = "07:00"
+days = ["sat", "sun"]        # whole days that count as quiet; [] = none
+
+[approve]
+# Who may say yes. "owner" = only you, in the session. "main" = the main
+# session may decide alone. "judge" = allowed after a good judge review.
+land_card = "judge"
+push_branch = "main"
+push_base = "owner"
+deploy = "owner"
+public_release = "owner"
+delete_data = "owner"
+spend_money = "owner"
+
+[timers]
+# Background jobs (systemd user timers on Linux, launchd agents on a Mac).
+# Names are the rows of setup/timers.tsv. Remove a name to switch it off.
+enabled = ["autoland", "watchdog", "gc", "worktree-reap", "inbox", "entry-doc", "wt-inventory"]
+
+[units]
+# More background jobs, as unit files in ops/systemd and ops/keeper (Linux only).
+# mdaai-setup apply units installs them with your paths. Names you can add:
+# analyst, ci-scaler, ci-tools-alarm, issue-feeder, lander, brief-ready,
+# idle-wait and idle-wait-watch (a job waits while a machine is idle = one inbox line),
+# machines-ready (every tool of state/rules/MACHINE-TOOLS.tsv on every machine),
+# speed-params (the numbers of state/rules/SPEED-PARAMS.tsv improve by trial),
+# stopped-cards (cards nobody works on), folder-wait (cards that wait for a work folder),
+# crunch-check (idle capacity while cards wait), gc-handover (weekly trim of the notes),
+# hold-check (a hold ends when its reason ends), tools-list (one list of all tools).
+# daily-ci checks the [[repositories]] above, by way of ops/bundle/ship-repos.tsv.
+enabled = ["main", "autoland-dead", "cardtools", "daily-ci", "dep-launch", "io-log"]
+
+[queue]
+# One queue (Slurm) for heavy commands: a job waits for a machine with room and gets no more than it asked for.
+# Off until there is a [[queue.machines]] block. Then: setup/mdaai-setup apply queue, ops/slurm/slurm-setup install.
+# ops/newhost/add-machine writes the block of a new machine itself and takes it out again; it needs `address` here.
+# What each machine needs, and how to use it: ops/slurm/README.md
+address = ""                 # address of this machine in your network; may stay empty when it is the only one
+hostname = ""                # empty = what `hostname -s` says here
+tools = []                   # tools a job may ask for, e.g. ["node26", "rust"]: no machine has it = the job waits
+
+# [[queue.machines]]
+# name = "host-main"         # this machine, or an SSH alias from ~/.ssh/config
+# address = "192.0.2.2"      # not needed for host-main
+# hostname = ""              # what `hostname -s` says there, when it is not the name
+# cpus = 8                   # what `nproc` says there
+# threads_per_core = 1       # 2 = every core counts twice in cpus
+# memory_mb = 32000          # what `free -m` says there, total
+# keep_cores = 2             # stays free for what runs outside the queue
+# keep_mb = 8000             # the same for memory
+# disk_jobs = 2              # how many disk-heavy jobs at once
+# kind = "ssd"               # ssd | ramdisk | hdd
+
+[tools]
+# These public tools are used from their own repositories, not copied here.
+holy_time_is_money = "https://github.com/Eris-Margeta/holy-time-is-money"
+holy_garbage_collection = "https://github.com/Eris-Margeta/holy-garbage-collection"
+holy_trinity_testing = "https://github.com/Eris-Margeta/holy-trinity-testing"

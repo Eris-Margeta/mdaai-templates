@@ -1,0 +1,15 @@
+[Unit]
+Description=Disk and processor use of every job, once a minute
+StartLimitIntervalSec=0
+
+[Service]
+# keeps the io controller on for the whole app.slice: systemd drops it when no unit in the slice asks for it
+IOAccounting=yes
+ExecStart=/opt/mdaai/hq/bin/main-ops/io-log run
+Restart=always
+RestartSec=30
+Nice=5
+MemoryMax=200M
+
+[Install]
+WantedBy=default.target

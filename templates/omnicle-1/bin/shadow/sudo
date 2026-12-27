@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# sudo: writes each admin command into state/out/ADMIN-COMMANDS.md and then runs it.
+# Used by the shells of the main session.
+# Without it, nobody can say later what was changed on the machine.
+R=/opt/mdaai/hq
+a="$*"
+case "$a" in "-n true" | "-v" | "-l" | "-k" | "-nv" | "-n -v") exec /usr/bin/sudo "$@" ;; esac
+MOVES=${RESOURCE_MOVES_FILE:-$R/state/out/ADMIN-COMMANDS.md}
+printf -- '- %s SUDO (%s): %s\n' "$(TZ=${TZ:-UTC} date '+%d.%m %H:%M')" "$PWD" "${a:0:300}" >>"$MOVES" 2>/dev/null
+"$R/bin/gate/gate-event" shadow-sudo pass 0 "${a:0:100}" >/dev/null 2>&1
+exec /usr/bin/sudo "$@"

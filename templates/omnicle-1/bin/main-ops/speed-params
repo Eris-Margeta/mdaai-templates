@@ -1,0 +1,828 @@
+#!/usr/bin/env python3
+# speed-params: changes one number of speed at a time, measures it and takes a worse one back.
+# Run once a day by a timer; the numbers and their limits stand in state/rules/SPEED-PARAMS.tsv.
+# Without it, limits stay at a guess that nobody checks again.
+"""speed-params: our numbers of speed learn by themselves.
+
+  speed-params status          one line per row of state/rules/SPEED-PARAMS.tsv: value in force, trial, last verdict
+  speed-params daily [--dry]   one round: judge the open trials, then start at most one per project; --dry writes nothing
+  speed-params back            the values before the last change
+  speed-params back <date>     the values of the copy of that day (YYYY-MM-DD, 14 kept)
+  speed-params --install       unit and timer from ops/systemd, from the main folder only
+
+A trial is one step of one number. The median started to merged of the cards started after it is held against the cards merged
+in the 24 hours before it (at least 20). Under 20 cards after it: no verdict. More than 10 % worse, or the row's own reason:
+the old value goes back and that way of the row rests 3 days. A card counts once state/out/flow has its row in cards.tsv and
+its steps. A trial that serves all projects or a machine is the open trial of every project: such a row at the head of the
+line lets no later row start, or it would never find all projects free. A value the job did not write ends the trial.
+Cards started under a value that was taken back are no measure for the next trial.
+What cannot be read is not changed: the row sleeps and status says why.
+Own files: state/speed/state.json, log.tsv, copies/<date>.json. state.json holds every change before it is made, so a round
+killed half way is finished by the next.
+Test hooks: SPEED_ROOT, SPEED_PARAMS, SPEED_NOW, SPEED_SYSTEMCTL, SPEED_UNIT_DIR, FEED_PSI (the feeder's)."""
+
+import ast
+import fcntl
+import json
+import os
+import re
+import shlex
+import statistics
+import subprocess
+import sys
+import time
+import types
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("SPEED_ROOT") or HERE.parents[1])
+PARAMS = Path(os.environ.get("SPEED_PARAMS") or ROOT / "state/rules/SPEED-PARAMS.tsv")
+NOW = float(os.environ.get("SPEED_NOW") or time.time())
+CTL = [os.environ.get("SPEED_SYSTEMCTL") or "systemctl", "--user"]
+UNITS = Path(os.environ.get("SPEED_UNIT_DIR") or Path.home() / ".config/systemd/user")
+OUT = ROOT / "state/speed"
+FLOW = ROOT / "state/out/flow"
+UNIT = "mdaai-speed-params"
+DAY = 86400
+CARDS = 20
+WORSE = 10
+REST = 3 * DAY
+COPIES = 14
+STALE = 3 * 3600
+MEASURED = 5
+STEP = {"up": 1, "down": -1}
+
+
+class Asleep(Exception):
+    pass
+
+
+def all_builders():
+    import tomllib
+
+    n = 3
+    for name in ("setup.example.toml", "setup.toml"):
+        try:
+            with open(ROOT / name, "rb") as f:
+                n = tomllib.load(f).get("budget", {}).get("workers_max", n)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+    return n if isinstance(n, int) else 3
+
+
+ALL_BUILDERS = all_builders()
+
+
+def date(t):
+    return time.strftime("%Y-%m-%d", time.localtime(t))
+
+
+def read(path):
+    try:
+        return Path(path).read_bytes().decode("utf-8", "surrogateescape")
+    except OSError as e:
+        raise Asleep("cannot read %s (%s)" % (path, e.strerror)) from e
+
+
+def replace(path, was, text):
+    path = Path(os.path.realpath(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".speed")
+    tmp.write_bytes(text.encode("utf-8", "surrogateescape"))
+    try:
+        if was is None:
+            os.link(tmp, path)
+            return
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        if read(path) != was:
+            raise Asleep("%s is being written by somebody else" % path)
+        os.replace(tmp, path)
+    except OSError as e:
+        raise Asleep("cannot write %s (%s)" % (path, e.strerror)) from e
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class Flow:
+
+    def __init__(self, where):
+        name, self.repo = where.split()
+        self.path = ROOT / name
+
+    def rows(self, text):
+        at = 0
+        for line in text.split("\n"):
+            f = line.split("\t")
+            if line.startswith("/") and len(f) > 3 and f[3].strip().isdigit():
+                start = at + len("\t".join(f[:3])) + 1 + len(f[3]) - len(f[3].lstrip())
+                span = (start, start + len(f[3].strip()))
+                yield f[0].strip().rstrip("/"), int(f[3]), span
+            at += len(line) + 1
+
+    def find(self, text):
+        mine = [(n, span) for repo, n, span in self.rows(text) if repo == self.repo]
+        if len(mine) != 1:
+            raise Asleep("%d rows with a number for %s in %s" % (len(mine), self.repo, self.path))
+        return mine[0]
+
+    def value(self):
+        return self.find(read(self.path))[0]
+
+    def total(self):
+        return sum(n for _, n, _ in self.rows(read(self.path)))
+
+    def write(self, new):
+        text = read(self.path)
+        a, b = self.find(text)[1]
+        after = text[:a] + str(new) + text[b:]
+        if self.find(after)[0] != new:
+            raise Asleep("another line of %s decides the value" % self.path)
+        replace(self.path, text, after)
+
+
+def words(text):
+    at = 0
+    for line in text.split("\n"):
+        w = line.split("#")[0].split()
+        if w:
+            end = at + len(line.split("#")[0].rstrip())
+            yield w, (end - len(w[-1]), end)
+        at += len(line) + 1
+
+
+class Places:
+
+    def __init__(self, where, machine):
+        self.own, self.machine = ROOT / where.split()[0], machine
+
+    def plain(self, text):
+        if self.own.name == "HOST_C-RAMDISK":
+            found = list(re.finditer(r"(?m)^[^\S\n]*CI_CONCURRENCY[^\S\n]*=[^\S\n]*(\d+)", text))
+            spans = [m.span(1) for m in found]
+        else:
+            spans = [
+                s for w, s in words(text) if len(w) == 2 and w[0] == self.machine and w[1].isdigit()
+            ]
+        if not spans:
+            raise Asleep("no line for %s in %s" % (self.machine, self.own))
+        return max(1, int(text[slice(*spans[-1])])), spans[-1]
+
+    def crunch(self, text):
+        spans = [
+            s
+            for w, s in words(text)
+            if len(w) == 3 and w[:2] == ["crunch", self.machine] and w[2].isdigit()
+        ]
+        return (max(1, int(text[slice(*spans[-1])])), spans[-1]) if spans else (0, None)
+
+    def look(self, planned=None):
+        planned = planned or {}
+        switch = read(ROOT / "state/rules/QUEUE-SWITCH")
+        if any(l.split("#")[0].split()[:2] == ["group", "1"] for l in switch.split("\n")):
+            raise Asleep("the group check goes through Slurm (QUEUE-SWITCH, group 1)")
+        text = planned.get(self.own) or read(self.own)
+        n, span = self.plain(text)
+        m = re.search(r"(?m)^\s*MODE\s*[= ]\s*([A-Za-z]+)", self.maybe("MODE"))
+        if m and m.group(1).upper() == "CRUNCH":
+            path = ROOT / "state/rules/CI-CAPACITY"
+            other = planned.get(path) or self.maybe("CI-CAPACITY")
+            c, where = self.crunch(other)
+            if c >= n:
+                return c, path, other, where
+        return n, self.own, text, span
+
+    @staticmethod
+    def maybe(name):
+        path = ROOT / "state/rules" / name
+        return read(path) if path.exists() else ""
+
+    def value(self):
+        return self.look()[0]
+
+    def write(self, new):
+        _, path, text, (a, b) = self.look()
+        after = text[:a] + str(new) + text[b:]
+        if self.look({path: after})[0] != new:
+            raise Asleep("another line for %s holds the value" % self.machine)
+        replace(path, text, after)
+
+
+class Wait:
+
+    KEY = "AUTOLAND_GROUP_WAIT"
+
+    def __init__(self, where):
+        self.unit = where.split()[0]
+        self.path = UNITS / (self.unit + ".d") / "speed-params.conf"
+
+    def value(self):
+        try:
+            p = subprocess.run(
+                [*CTL, "show", self.unit, "-p", "LoadState", "-p", "Environment"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise Asleep("systemctl does not answer (%s)" % type(e).__name__) from e
+        if p.returncode or "LoadState=loaded" not in p.stdout.splitlines():
+            raise Asleep("%s is not loaded" % self.unit)
+        line = next((l for l in p.stdout.splitlines() if l.startswith("Environment=")), "")
+        try:
+            env = dict(w.split("=", 1) for w in shlex.split(line[12:]) if "=" in w)
+        except ValueError as e:
+            raise Asleep("the environment of %s cannot be read" % self.unit) from e
+        n = env.get(self.KEY)
+        if n is None:
+            m = re.search(r'"%s",\s*"(\d+)"' % self.KEY, read(ROOT / "bin/main-ops/autoland"))
+            n = m.group(1) if m else ""
+        if not n.isdigit():
+            raise Asleep("%s is no whole number: %r" % (self.KEY, n))
+        return int(n)
+
+    def reload(self):
+        try:
+            subprocess.run([*CTL, "daemon-reload"], check=True, capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise Asleep("systemctl daemon-reload failed") from e
+
+    def write(self, new):
+        row = "Environment=%s=" % self.KEY
+        was = read(self.path) if self.path.exists() else None
+        if was is None:
+            text = "[Service]\n# written by bin/main-ops/speed-params\n%s%d\n" % (
+                row,
+                new,
+            )
+        else:
+            text, n = re.subn(r"(?m)^(%s)\d+" % re.escape(row), r"\g<1>%d" % new, was)
+            if n != 1:
+                raise Asleep("%s has %d lines %s<number>" % (self.path, n, row))
+        if text != was:
+            replace(self.path, was, text)
+        try:
+            self.reload()
+            if self.value() != new:
+                raise Asleep("another file of %s sets %s" % (self.unit, self.KEY))
+        except Asleep:
+            if was is None:
+                self.path.unlink(missing_ok=True)
+            elif text != was:
+                replace(self.path, text, was)
+            try:
+                self.reload()
+            except Asleep:
+                pass
+            raise
+
+
+class Row:
+    def __init__(self, line):
+        self.f = (line.split("\t") + [""] * 10)[:10]
+        self.name, self.target = self.f[0].strip(), self.f[1].strip()
+        self.key = "%s %s" % (self.name, self.target)
+        self.wide = self.name != "builders"
+        self.fault = None
+        try:
+            self.lowest, self.highest, self.step = (int(x) for x in self.f[4:7])
+            self.where, self.first = self.f[7].strip(), self.f[8].strip()
+            if not (1 <= self.lowest <= int(self.f[3]) <= self.highest and self.step > 0):
+                raise ValueError
+            if self.first not in STEP:
+                raise ValueError
+            kinds = {
+                "builders": lambda: Flow(self.where),
+                "group_wait": lambda: Wait(self.where),
+                "check_places": lambda: Places(self.where, self.target),
+            }
+            self.place = kinds[self.name]()
+        except (ValueError, KeyError, IndexError):
+            self.fault = "its row in SPEED-PARAMS.tsv is wrong"
+
+    def value(self):
+        if self.fault:
+            raise Asleep(self.fault)
+        return self.place.value()
+
+
+def table():
+    rows, seen = [], set()
+    for line in read(PARAMS).split("\n"):
+        if line.strip() and not line.startswith("#"):
+            row = Row(line)
+            if row.key in seen:
+                row.fault = "it stands twice in SPEED-PARAMS.tsv"
+                row.key += " (again)"
+            seen.add(row.key)
+            rows.append(row)
+    return rows
+
+
+def refusal():
+    try:
+        tree = ast.parse(read(ROOT / "bin/main-ops/feed"))
+        tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "full"]
+        clock = types.SimpleNamespace(time=lambda: NOW)
+        space = {"R": str(ROOT), "os": os, "re": re, "time": clock}
+        exec(compile(tree, "feed", "exec"), space)
+        return space["full"]()
+    except Exception as e:
+        return "the feeder's rule cannot be asked (%s)" % type(e).__name__
+
+
+class World:
+    def __init__(self):
+        path = FLOW / "cards.tsv"
+        text = read(path)
+        if NOW - path.stat().st_mtime > STALE:
+            raise Asleep("%s is older than 3 hours" % path)
+        lines = [l.split("\t") for l in text.splitlines()]
+        self.cards, self.steps = {}, {}
+        for f in lines[1:]:
+            c = dict(zip(lines[0], f))
+            try:
+                merged, minutes = float(c["merged"]), float(c["started_total"])
+                self.cards[c["id"]] = (c["project"], merged - 60 * minutes, merged, minutes)
+            except (KeyError, ValueError):
+                continue
+        for path in sorted(FLOW.glob("steps-????-??-??.tsv")):
+            for line in read(path).splitlines()[1:]:
+                f = line.split("\t")
+                try:
+                    cid, step, machine, spent = f[0], f[1], f[2], (int(f[4]) - int(f[3])) / 60
+                    names = ["all", f[5]] if f[5] else ["all"]
+                except (IndexError, ValueError):
+                    continue
+                if step == "check":
+                    names += ["check " + m for m in machine.split("+")]
+                mine = self.steps.setdefault(cid, {})
+                for n in names:
+                    mine[n] = mine.get(n, 0) + spent
+
+    def before(self, project, bad):
+        mine = sorted(
+            (
+                (merged, cid)
+                for cid, (p, start, merged, _) in self.cards.items()
+                if p == project
+                and merged <= NOW
+                and not any(p in ps and a < start <= b for ps, a, b in bad)
+            ),
+            reverse=True,
+        )
+        day = sum(1 for merged, _ in mine if merged > NOW - DAY)
+        ids = [cid for _, cid in mine[: max(CARDS, day)]]
+        return ids if len(ids) >= CARDS else []
+
+    def facts(self, row, cid):
+        s = self.steps.get(cid)
+        minutes = self.cards[cid][3]
+        if s is None:
+            return [minutes, None, None]
+        if row.name == "builders":
+            return [minutes, s.get("no_place", 0), s["all"]]
+        if row.name == "group_wait":
+            return [minutes, s.get("group_line", 0) + s.get("group_wait", 0), 1]
+        spent = s.get("check " + row.target)
+        return [minutes, spent or 0, 1 if spent else 0]
+
+
+def share(facts):
+    known = [f for f in facts if f[2]]
+    whole = sum(f[2] for f in known)
+    return (sum(f[1] for f in known) / whole if whole else 0), len(known)
+
+
+def own_reason(row, before, after):
+    if row.name == "builders":
+        part, n = share([f for fs in after.values() for f in fs])
+        if n < MEASURED:
+            return None
+        return "no free place is %.0f %% of its minutes" % (100 * part) if part > 0.1 else ""
+    spent = expected = seen = 0
+    for p, facts in after.items():
+        (was, had), (now, n) = share(before[p]), share(facts)
+        if had and n:
+            spent, expected, seen = spent + now * n, expected + was * n, seen + n
+    if seen < MEASURED:
+        return None
+    limit, what = (10, "waiting for the group") if row.name == "group_wait" else (20, "check time")
+    expected = max(expected, seen)
+    if spent * 100 > expected * (100 + limit):
+        return "%s %.0f -> %.0f min per card" % (what, expected / seen, spent / seen)
+    return ""
+
+
+def verdict(row, trial):
+    before, after = trial["before"], {}
+    for p, start_total, part, whole in trial["after"].values():
+        after.setdefault(p, []).append([start_total, part, whole])
+    ready = {p: fs for p, fs in after.items() if len(fs) >= CARDS and p in before}
+    if not ready:
+        most = max((len(fs) for p, fs in after.items() if p in before), default=0)
+        return "wait", "%d of %d cards" % (most, CARDS)
+    own = own_reason(row, before, ready)
+    if own is None:
+        return "wait", "%d cards, but its own reason cannot be measured" % max(
+            map(len, ready.values())
+        )
+    said, worse = [], False
+    for p, fs in sorted(ready.items()):
+        old, new = (statistics.median(f[0] for f in x) for x in (before[p], fs))
+        worse |= new * 100 > old * (100 + WORSE)
+        said.append("%s %.0f -> %.0f min (%d cards)" % (p, old, new, len(fs)))
+    text = ", ".join(said) + (("; " + own) if own else "")
+    return "back" if worse or own else "stays", text
+
+
+class Memory:
+    def __init__(self, dry=False):
+        self.dry = dry
+        self.said = []
+        try:
+            self.s = json.loads(read(OUT / "state.json"))
+        except Asleep:
+            if (OUT / "state.json").exists():
+                raise
+            self.s = {}
+        except ValueError as e:
+            raise Asleep("%s is broken" % (OUT / "state.json")) from e
+        for k, empty in (("day", ""), ("rows", {}), ("trials", {}), ("bad", []), ("todo", [])):
+            self.s.setdefault(k, empty)
+        self.s.setdefault("say", [])
+
+    def save(self):
+        if self.dry:
+            return
+        OUT.mkdir(parents=True, exist_ok=True)
+        self.put(OUT / "state.json", self.s)
+
+    @staticmethod
+    def put(path, what):
+        tmp = path.with_name(path.name + ".new")
+        with open(tmp, "w") as f:
+            f.write(json.dumps(what, indent=1) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+
+    def row(self, key):
+        return self.s["rows"].setdefault(key, {"tried": 0, "rest": {}, "said": ""})
+
+    def say(self, key, what, old, new, text):
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW))
+        text = " ".join(text.split())
+        self.s["say"].append("\t".join([when, key, what, str(old), str(new), text]))
+        self.row(key)["said"] = "%s %s %s->%s: %s" % (date(NOW), what, old, new, text)
+
+    def tell(self):
+        lines, self.s["say"] = self.s["say"], []
+        for l in lines:
+            print(("would: " if self.dry else "") + l.split("\t", 1)[1].replace("\t", " "))
+        if self.dry or not lines:
+            return
+        log = OUT / "log.tsv"
+        had = read(log).split("\n") if log.exists() else []
+        for l in lines:
+            if l in had:
+                continue
+            when, key, what, old, new, text = l.split("\t")
+            box = ROOT / "state/inbox"
+            box.mkdir(parents=True, exist_ok=True)
+            note = "SPEED %s %s %s -> %s: %s" % (key, what, old, new, text)
+            cells = [when, "bg", "SPEED-PARAMS", "DID", "-", note[:300], "state/speed/log.tsv"]
+            with open(box / ".bg.lock", "a") as lock, open(box / "inbox.tsv", "a") as f:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                f.write("\t".join(cells) + "\n")
+            with open(log, "a") as f:
+                if not had and not f.tell():
+                    f.write("when\trow\twhat\tfrom\tto\twhy\n")
+                f.write(l + "\n")
+        self.save()
+
+    def copy(self, values):
+        if self.dry:
+            return
+        folder = OUT / "copies"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (date(NOW) + ".json")
+        if not path.exists():
+            self.put(path, {"values": values, "trials": self.s["trials"], "rows": self.s["rows"]})
+        for old in sorted(folder.glob("????-??-??.json"))[:-COPIES]:
+            old.unlink()
+
+
+class Round:
+    def __init__(self, dry=False):
+        self.m = Memory(dry)
+        self.s = self.m.s
+        self.rows = {r.key: r for r in table()}
+        self.values, self.why = {}, {}
+        self.dry_sum = 0
+        for r in self.rows.values():
+            self.look(r)
+
+    def look(self, row):
+        try:
+            self.values[row.key] = row.value()
+        except Asleep as e:
+            self.values[row.key], self.why[row.key] = None, "sleeps: %s" % e
+        return self.values[row.key]
+
+    def room(self, row, new):
+        spare = sum(
+            max(0, t["old"] - t["new"])
+            for k, t in self.s["trials"].items()
+            if k.startswith("builders ") and k != row.key
+        )
+        total = row.place.total() + self.dry_sum - self.values[row.key] + new
+        if total + spare > ALL_BUILDERS:
+            return "all builders together would pass %d" % ALL_BUILDERS
+        return ""
+
+    def change(self, c):
+        row = self.rows.get(c["key"])
+        if row is None:
+            raise Asleep("its row is gone from SPEED-PARAMS.tsv")
+        now = self.values[row.key] if self.m.dry else self.look(row)
+        if now is None:
+            raise Asleep(self.why[row.key])
+        if now == c["to"]:
+            return
+        if now != c["from"]:
+            raise Asleep("it was changed by hand to %d" % now)
+        if row.name == "builders" and c["to"] > now:
+            why = refusal() or self.room(row, c["to"])
+            if why:
+                raise Asleep(why)
+        if not self.m.dry:
+            row.place.write(c["to"])
+        elif row.name == "builders":
+            self.dry_sum += c["to"] - now
+        self.values[row.key] = c["to"]
+
+    def work(self):
+        ok = True
+        while self.s["todo"]:
+            c = self.s["todo"][0]
+            key, mine, trials = c["key"], self.m.row(c["key"]), self.s["trials"]
+            try:
+                self.change(c)
+                done = ""
+            except Asleep as e:
+                done, ok = str(e), False
+            if not done and c["what"] != "undo":
+                if self.s.get("last", {}).get("day") != c["day"]:
+                    self.s["last"] = {"day": c["day"], "values": {}}
+                self.s["last"]["values"].setdefault(key, c["from"])
+            if done:
+                self.why[key] = "%s to %d not done: %s" % (c["what"], c["to"], done)
+                print("%s: %s" % (key, self.why[key]))
+            elif c["what"] == "start":
+                trial = c["trial"]
+                trial["at"] = NOW
+                trials[key] = trial
+                mine.update(tried=NOW, way=c["way"])
+                self.m.say(key, "start", c["from"], c["to"], c["why"])
+            else:
+                t = trials.pop(key, None)
+                if t:
+                    self.s["bad"].append([t["projects"], t["at"], NOW])
+                mine["rest"][c["way"]] = NOW + REST
+                mine["way"] = "down" if c["way"] == "up" else "up"
+                self.m.say(key, c["what"], c["from"], c["to"], c["why"])
+            self.s["todo"].pop(0)
+            self.m.save()
+            self.m.tell()
+        return ok
+
+    def plan(self, changes):
+        if not changes:
+            return True
+        self.m.copy(self.values)
+        self.s["todo"] = [{**c, "day": date(NOW)} for c in changes]
+        self.m.save()
+        return self.work()
+
+    def judge(self, world):
+        changes = []
+        for key, t in list(self.s["trials"].items()):
+            row = self.rows.get(key)
+            if row is None:
+                del self.s["trials"][key]
+                self.m.say(
+                    key, "no verdict", t["old"], t["new"], "its row is gone from SPEED-PARAMS.tsv"
+                )
+                continue
+            if self.values[key] is None:
+                continue
+            if self.values[key] != t["new"]:
+                del self.s["trials"][key]
+                self.m.say(
+                    key,
+                    "no verdict",
+                    t["old"],
+                    self.values[key],
+                    "changed by hand or by the feeder, the trial had %d; this is the new start"
+                    % t["new"],
+                )
+                continue
+            for cid, (p, start, _, _) in world.cards.items():
+                if start > t["at"] and cid in world.steps:
+                    t["after"][cid] = [p, *world.facts(row, cid)]
+            what, text = verdict(row, t)
+            if what == "wait":
+                continue
+            if what == "stays":
+                del self.s["trials"][key]
+                self.m.say(key, "stays", t["old"], t["new"], text)
+                continue
+            way = "up" if t["new"] > t["old"] else "down"
+            c = {"key": key, "what": "back", "from": t["new"], "to": t["old"]}
+            changes.append({**c, "way": way, "why": text})
+        changes.sort(key=lambda c: c["to"] - c["from"])
+        self.m.save()
+        self.m.tell()
+        self.plan(changes)
+
+    def step(self, row, world):
+        mine, now = self.m.row(row.key), self.values[row.key]
+        if now is None:
+            raise Asleep(self.why[row.key])
+        if not row.lowest <= now <= row.highest:
+            raise Asleep("sleeps: %d is outside %d to %d" % (now, row.lowest, row.highest))
+        first = mine.get("way") or row.first
+        ways, said = [first, "down" if first == "up" else "up"], []
+        for way in ways:
+            new = now + STEP[way] * row.step
+            if mine["rest"].get(way, 0) > NOW:
+                said.append("%s rests until %s" % (way, date(mine["rest"][way])))
+            elif not row.lowest <= new <= row.highest:
+                said.append("no step %s from %d" % (way, now))
+            else:
+                break
+        else:
+            raise Asleep(", ".join(said))
+        if row.name == "builders" and way == "up":
+            why = refusal() or self.room(row, new)
+            if why:
+                raise Asleep("no raise: " + why)
+        projects = sorted({c[0] for c in world.cards.values()}) if row.wide else [row.target]
+        before = {}
+        for p in projects:
+            ids = world.before(p, self.s["bad"])
+            if ids:
+                before[p] = [world.facts(row, cid) for cid in ids]
+        if not before:
+            raise Asleep("sleeps: no %d merged cards to compare with" % CARDS)
+        own = own_reason(row, before, before)
+        if own is None:
+            raise Asleep("sleeps: no steps to measure its own reason (lost-time --steps)")
+        if own:
+            raise Asleep("sleeps: %s already, any step would be taken back" % own)
+        trial = {"old": now, "new": new, "projects": projects, "before": before, "after": {}}
+        c = {"key": row.key, "what": "start", "from": now, "to": new, "way": way, "trial": trial}
+        return {**c, "why": "one step %s, judged after %d merged cards" % (way, CARDS)}
+
+    def start(self, world):
+        trials = self.s["trials"]
+        order = sorted(self.rows.values(), key=lambda r: self.m.row(r.key)["tried"])
+        for row in order:
+            if row.key in trials:
+                continue
+            try:
+                c = self.step(row, world)
+            except Asleep as e:
+                self.why[row.key] = str(e)
+                continue
+            rival = [
+                k
+                for k, t in trials.items()
+                if row.wide or not k.startswith("builders ") or row.target in t["projects"]
+            ]
+            if rival:
+                self.why[row.key] = "waits for the trial of " + ", ".join(rival)
+                if row.wide:
+                    for r in order[order.index(row) + 1 :]:
+                        if r.key not in trials and r.key not in self.why:
+                            self.why[r.key] = "waits behind " + row.key
+                    break
+                continue
+            self.plan([c])
+
+    def daily(self):
+        if self.s["day"] == date(NOW) and not self.m.dry:
+            print("this day's round is done")
+            return 0
+        self.m.tell()
+        self.work()
+        world = World()
+        self.s["bad"] = [b for b in self.s["bad"] if b[2] > NOW - 15 * DAY]
+        self.judge(world)
+        self.start(world)
+        self.s["day"] = date(NOW)
+        self.s["why"] = self.why
+        self.m.save()
+        self.show()
+        return 0
+
+    def back(self, day):
+        self.m.tell()
+        self.work()
+        if day:
+            path = OUT / "copies" / (day + ".json")
+            if not path.exists():
+                had = sorted(p.stem for p in (OUT / "copies").glob("????-??-??.json"))
+                print("no copy of %s; there are: %s" % (day, " ".join(had) or "none"))
+                return 1
+            values = json.loads(read(path))["values"]
+        else:
+            values = self.s.get("last", {}).get("values")
+            if not values:
+                print("nothing was changed yet")
+                return 1
+        changes, ok = [], True
+        for key, old in values.items():
+            now = self.values.get(key)
+            if old is None:
+                continue
+            if now is None:
+                print("%s: %s" % (key, self.why.get(key, "its row is gone from SPEED-PARAMS.tsv")))
+                ok = False
+            elif now != old:
+                way = "up" if now > old else "down"
+                c = {"key": key, "what": "undo", "from": now, "to": old, "way": way}
+                changes.append({**c, "why": "speed-params back " + (day or "")})
+        changes.sort(key=lambda c: c["to"] - c["from"])
+        ok = self.plan(changes) and ok
+        if not changes and ok:
+            print("the values are already those")
+        if not ok:
+            print("not everything is back: see above, then run it again")
+        return 0 if ok else 1
+
+    def show(self):
+        for r in self.rows.values():
+            now, t, mine = self.values[r.key], self.s["trials"].get(r.key), self.m.row(r.key)
+            if t and now is None:
+                state = "trial %d -> %d, %s" % (t["old"], t["new"], self.why[r.key])
+            elif t:
+                state = "trial %d -> %d since %s, %s" % (
+                    t["old"],
+                    t["new"],
+                    date(t["at"]),
+                    verdict(r, t)[1],
+                )
+                if r.key in self.why:
+                    state += "; " + self.why[r.key]
+            else:
+                state = self.why.get(r.key) or self.s.get("why", {}).get(r.key) or "no trial"
+            value = "?" if now is None else now
+            print("%s = %s | %s | %s" % (r.key, value, state, mine["said"] or "no verdict yet"))
+
+
+def install():
+    if (ROOT / ".git").is_file():
+        print("REFUSED --install from a worktree (%s): run it from the main folder" % ROOT)
+        return 1
+    UNITS.mkdir(parents=True, exist_ok=True)
+    for end in (".service", ".timer"):
+        text = (ROOT / "ops/systemd" / (UNIT + end)).read_text()
+        (UNITS / (UNIT + end)).write_text(text)
+    subprocess.run([*CTL, "daemon-reload"], check=True)
+    subprocess.run([*CTL, "enable", "--now", UNIT + ".timer"], check=True)
+    print("installed %s.timer; off again: systemctl --user disable --now %s.timer" % (UNIT, UNIT))
+    return 0
+
+
+def main(args):
+    if args == ["--install"]:
+        return install()
+    dry = args == ["daily", "--dry"]
+    back = args[:1] == ["back"] and (
+        len(args) == 1 or len(args) == 2 and re.fullmatch(r"\d{4}-\d\d-\d\d", args[1])
+    )
+    if not (dry or back or args in (["status"], ["daily"])):
+        print(__doc__)
+        return 0 if args in (["-h"], ["--help"]) else 64
+    try:
+        if dry:
+            return Round(dry=True).daily()
+        if args == ["status"]:
+            Round(dry=True).show()
+            return 0
+        if (ROOT / ".git").is_file():
+            print("REFUSED in a worktree (%s): only --dry and status run here" % ROOT)
+            return 1
+        OUT.mkdir(parents=True, exist_ok=True)
+        with open(OUT / ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            r = Round()
+            return r.back((args + [""])[1]) if back else r.daily()
+    except Asleep as e:
+        print("speed-params: %s: nothing judged, nothing changed" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

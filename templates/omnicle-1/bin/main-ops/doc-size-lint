@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# doc-size-lint: reports method documents that have grown past their size limit.
+# The handover check calls it; --rotate-now first moves old log entries to an archive.
+# Without it, the documents a session must read grow until they no longer fit.
+"""doc-size-lint: method docs stay small enough to read.
+
+  doc-size-lint               print 'OVER <file> <bytes> cap <cap>' per file above its cap; rc 0, rc 1 if any file > 2x cap.
+  doc-size-lint --rotate-now  first rotate state/main/NOW (append-only decision log), then lint.
+
+Rotation keeps the newest 7 days of NOW, bounded to the last 64 KB. Older entries are APPENDED (nothing dropped) to
+state/main/NOW-archive/NOW-<yyyymm>.md by the month of their stamp. Entries = a 'DD.MM HH:MM ...' line plus the unstamped
+lines below it; the cut is always at an entry start. Readers of NOW (watchdog tail 64 KB, entry-doc / handover-gate
+this-MAIN lines, mainview tail 40) only need recent lines. Writers append (O_APPEND): lines added while rotating are
+carried over before the swap. Year of a stamp = year of the newest stamp, minus 1 for a month later than the newest one.
+Test hooks: MDAAI_ROOT, DOC_SIZE_LINT_NOW (YYYY-MM-DD, default today, local time). Stdlib only."""
+
+import fcntl
+import datetime as dt
+import glob
+import os
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ.get("MDAAI_ROOT") or Path(__file__).resolve().parents[2])
+KB = 1024
+CAPS = [
+    ("state/main/NOW", 64 * KB),
+    ("state/fleet/REGISTRY.md", 64 * KB),
+    ("state/rules/STANDING.md", 32 * KB),
+    ("private/main/ENTRY-more.md", 32 * KB),
+    ("state/owner/PROMISES.md", 16 * KB),
+    ("state/owner/WAITING.md", 16 * KB),
+    ("state/main/CORE.md", 24 * KB),
+    (
+        "state/programs/*.md",
+        8 * KB,
+    ),
+]
+NOW_KEEP_DAYS = 7
+NOW_KEEP_BYTES = 64 * KB
+STAMP = re.compile(rb"(\d\d)\.(\d\d) \d\d:\d\d")
+
+
+def today():
+    s = os.environ.get("DOC_SIZE_LINT_NOW")
+    if s:
+        return dt.date.fromisoformat(s)
+    try:
+        from zoneinfo import ZoneInfo
+
+        return dt.datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC")).date()
+    except Exception:
+        return dt.date.today()
+
+
+def stamp_date(line, year_of_newest, newest_month):
+    m = STAMP.match(line)
+    if not m:
+        return None
+    d, mo = int(m.group(1)), int(m.group(2))
+    y = year_of_newest - (1 if mo > newest_month else 0)
+    try:
+        return dt.date(y, mo, d)
+    except ValueError:
+        return None
+
+
+def rotate_now():
+    now = ROOT / "state/main/NOW"
+    if not now.parent.is_dir():
+        return
+    with (now.parent / ".NOW.lock").open("a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        _rotate_now_locked(now)
+
+
+def _rotate_now_locked(now):
+    try:
+        data = now.read_bytes()
+    except OSError:
+        return
+    lines = data.splitlines(keepends=True)
+    starts = [i for i, l in enumerate(lines) if STAMP.match(l)]
+    if not starts:
+        return
+    newest = None
+    for i in reversed(starts):
+        m = STAMP.match(lines[i])
+        newest_month = int(m.group(2))
+        break
+    year = today().year
+    dates = {i: stamp_date(lines[i], year, newest_month) for i in starts}
+    newest_date = dates[starts[-1]]
+    if newest_date is None:
+        return
+    cutoff = newest_date - dt.timedelta(days=NOW_KEEP_DAYS)
+    by_age = next((i for i in starts if dates[i] is not None and dates[i] >= cutoff), starts[-1])
+    sizes = [len(l) for l in lines]
+    suffix = [0] * (len(lines) + 1)
+    for i in range(len(lines) - 1, -1, -1):
+        suffix[i] = suffix[i + 1] + sizes[i]
+    by_size = next((i for i in starts if suffix[i] <= NOW_KEEP_BYTES), starts[-1])
+    split = max(by_age, by_size)
+    if split <= starts[0]:
+        return
+    split_head = 0
+    old = lines[split_head:split]
+    groups, cur = {}, None
+    for i, l in enumerate(old):
+        if i in dates and dates[i] is not None:
+            cur = "%04d%02d" % (dates[i].year, dates[i].month)
+        if cur is None:
+            first = dates[starts[0]]
+            cur = "%04d%02d" % (first.year, first.month) if first else "unknown"
+        groups.setdefault(cur, []).append(l)
+    arch_dir = ROOT / "state/main/NOW-archive"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    for ym in sorted(groups):
+        with (arch_dir / f"NOW-{ym}.md").open("ab") as f:
+            f.write(b"".join(groups[ym]))
+            f.flush()
+            os.fsync(f.fileno())
+    kept = b"".join(lines[split:])
+    tmp = now.with_name(now.name + ".rot.tmp")
+    tmp.write_bytes(kept)
+    os.replace(tmp, now)
+    print(
+        f"ROTATED state/main/NOW {len(data)} -> {len(kept)} bytes; archive {', '.join('NOW-' + k + '.md' for k in sorted(groups))}"
+    )
+
+
+def lint():
+    worst = 0
+    n = 0
+    for pat, cap in CAPS:
+        for path in sorted(glob.glob(str(ROOT / pat))):
+            p = Path(path)
+            if not p.is_file():
+                continue
+            n += 1
+            size = p.stat().st_size
+            if size > cap:
+                print(f"OVER {p.relative_to(ROOT)} {size} cap {cap}")
+                if size > 2 * cap:
+                    worst = 1
+    print(f"doc-size-lint files={n} {'FAIL(>2x cap)' if worst else 'ok'}")
+    return worst
+
+
+def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    if "--rotate-now" in argv:
+        rotate_now()
+    return lint()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,22 @@
+#!/bin/bash
+# worker-prompt: builds the start prompt of a worker from the method rules, lessons and the brief.
+# The worker launcher calls it, so no worker starts without the shared rules.
+BRIEF=$1 ID=$2 RS=${3:-/dev/null}
+D=/opt/mdaai/hq
+cat $D/state/rules/METHOD-HEADER.md
+echo
+awk '/<!-- lane-prefix:start/{f=1} f{print} /<!-- lane-prefix:end/{f=0}' "$BRIEF" | grep . >/dev/null && {
+  awk '/<!-- lane-prefix:start/{f=1} f{print} /<!-- lane-prefix:end/{f=0}' "$BRIEF"
+  echo
+}
+$D/bin/main-ops/lessons-block "$BRIEF" "$ID"
+echo
+"$(dirname "$(readlink -f "$0")")/hotstd-block" "$BRIEF" && echo
+awk '/<!-- lane-prefix:start/{f=1} !f{print} /<!-- lane-prefix:end/{f=0}' "$BRIEF"
+[ "$RS" = /dev/null ] || {
+  echo
+  echo "REPO SETUP NOTES ($RS):"
+  cat "$RS"
+}
+echo
+$D/bin/main-ops/htim handover $D 2>/dev/null

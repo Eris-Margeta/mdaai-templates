@@ -1,0 +1,10 @@
+[Unit]
+Description=cards that stopped and who moves them
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+SuccessExitStatus=2
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/bin/main-ops/stopped-cards
+TimeoutStartSec=300

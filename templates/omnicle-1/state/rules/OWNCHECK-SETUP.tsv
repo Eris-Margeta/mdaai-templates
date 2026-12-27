@@ -1,0 +1,3 @@
+# A command that prepares the fresh copy of a card before its own check runs. Read by bin/main-ops/cardgate.py.
+# repository (folder name)<TAB>command, run at the root of the copy<TAB>why
+# my-app	npm ci	the copy has no node_modules

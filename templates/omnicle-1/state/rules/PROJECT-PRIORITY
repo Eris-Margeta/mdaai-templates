@@ -1,0 +1,5 @@
+# Who goes first when two jobs wait for the same full machine. Read by bin/main-ops/fair-yield.
+# <path of a repository, or "default"> <rank>: 1 = first; inside a rank the order of arrival. A job belongs to the repository
+# its folder is in. While a machine has room nobody waits, whatever the rank.
+# /path/to/my-app 1
+default 3

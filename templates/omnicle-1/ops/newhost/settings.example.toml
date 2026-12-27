@@ -1,0 +1,27 @@
+# Settings of this installation for ops/newhost/add-machine. Copy to settings.toml next to it and fill in, or put the same
+# lines into setup.toml of the installation (that one wins). Nothing of an installation stands in the programs themselves.
+[newhost]
+controller = "host-main"               # the machine add-machine runs on; the queue knows it by this name, leave it so
+controller_address = "192.0.2.10"      # its address in the network the new machine is plugged into
+interface = "eth0"                     # its network card there
+addresses = ["192.0.2.40", "192.0.2.59"] # first and last address the recipe may hand out; the router must not use them
+key = "~/.ssh/id_ed25519"              # login to the machines; <key>.pub goes onto them
+admin_keys = []                        # more public keys that may log in as root (text of the .pub line)
+user = "debian"                        # the user the jobs run as
+work = "/opt/mdaai/work"                     # folder of the work disk on every machine
+tag = "samplert"                        # goes into names on the machine: /etc/<tag>, <tag>-cache-cap.timer, disk label <tag>work
+secrets = "~/.secrets/machines"        # one file per machine with its console password, readable only by you
+timezone = "UTC"
+mirror = "deb.debian.org"
+copy_from = ""                         # machine whose Rust programs are copied; "" = from their makers
+speed_reference = ""                   # machine with SPEED 1.0; "" = the first machine added is the measure
+netmask_bits = 24                      # size of that network
+console = "console=tty0"               # where the installer shows itself; a serial port: "console=ttyS0,115200"
+vm_options = ""                        # more words for `qm set` of the VM (kind proxmox), e.g. "--cpu host"
+gb_per_check = 24                      # memory one place of the merge check needs
+extra = []                             # commands after the tools, e.g. "ops/newhost/my-tools {machine}"
+trial = []                             # must be green before the merge check may use the machine; {machine}; PLACE_RULES is set
+
+# How root is reached on a machine for which `ssh <machine> sudo bash -c <script>` is not right. The script is added as last word.
+[newhost.reach]
+# box = "ssh -l root 192.0.2.5 pct exec 107 -- bash -c"

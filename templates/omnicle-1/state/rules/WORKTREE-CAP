@@ -1,0 +1,4 @@
+# How many linked worktrees a repository may have; bin/main-ops/card-worktree makes no new one at this number.
+# "default <n>" or "<path of the main checkout> <n>". Each is a full checkout: raise it only while the disk has room.
+default 10
+# /opt/mdaai/work/my-app 20

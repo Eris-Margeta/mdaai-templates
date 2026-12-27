@@ -1,0 +1,9 @@
+[Unit]
+Description=idle-wait-alarm silent for 3 minutes: alarm
+
+[Timer]
+OnCalendar=*:*:35
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

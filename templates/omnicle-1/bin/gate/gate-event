@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# gate-event: appends one line with a gate's verdict and run time to the event log.
+# Gate programs call it, so it can be seen later what each check decided.
+source "$(dirname -- "${BASH_SOURCE[0]}")/_summary.sh"
+gate_setup "$@"
+f=/opt/mdaai/hq/state/gates/events.tsv
+g=$1 v=$2 ms=$3; shift 3 2>/dev/null
+id=$(date +%s%N | tail -c 10)$$
+ts=$(TZ=${TZ:-UTC} date '+%F %T')
+r=$(printf '%s' "$*" | tr '\t\n' '  ' | cut -c1-200)
+if printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$ts" "$g" "$v" "${ms:-0}" "${GATE_CALLER:-$PPID}" "$r" >>"$f" 2>/dev/null; then
+  gate_counts=events=1
+else
+  gate_counts=events=0
+fi
+echo "$id"

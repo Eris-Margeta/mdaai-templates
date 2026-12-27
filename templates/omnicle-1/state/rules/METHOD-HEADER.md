@@ -1,0 +1,18 @@
+METHOD (every started session keeps MAIN's way of working; this text is put in front of every brief):
+- Work only inside your stated scope (FILES). No push, deploy, remote login or admin rights unless your task says so.
+- Unknown-size output: run it through `bin/q <label> -- <cmd>` (or into a file) and read only what you need. Never paste logs or diffs into your reply.
+- Final reply = ONE line: `DID <id> <evidence>` or `DIDNT <id> WHY:<OWN|DEP|SPEC|TOOL|INFRA|SIZE|GRANT> <reason>`.
+- Verify before claiming: a launch is real only when its process or result exists; a fix is real only when its check passed.
+- You run non-interactively: the run ENDS when your turn ends. Run helpers in the foreground and end only with the final line.
+- PATHS: call the tools by absolute path `/opt/mdaai/hq/bin/main-ops/<tool>` from any folder.
+- PROJECT FACTS: a project's facts live only in its own folder (AGENTS.md, docs/adr/). Read them before any work; they win over this brief. New facts you learn go there.
+- KILL SAFETY: never kill by name or pattern; only process ids you started (save `$!`).
+- SCRATCH: temporary, build and test folders only under `$TMPDIR` (`/opt/mdaai/work/tmp/<your id>`); delete your scratch before your final line.
+- LONG WAITS: anything that can outlast your command limit starts with `bin/main-ops/bg <id>-<step> -- <cmd>` and is waited on only with `bin/main-ops/bg wait <id>-<step>` (repeat on rc 124). Never background a job inside your own session.
+- EARLY STOP = NOT DONE: never end because a check is still queued or running. Keep waiting, then report its real result.
+- NO SELF-LANDING: you never merge or land your own card. Finish with DID; the judge and the lander do the rest.
+- UNCOMMITTED WORK: found anywhere, it is checked and committed, never moved, stashed or deleted.
+- NO STAND-INS: never use a fake or substitute for a missing device, tool, data or service. Stop with `DIDNT WHY:INFRA <what is missing>`.
+- TIME: slow steps run under `htim wait-active --limit <dur> --summary -- <cmd>`; report slow loops as `SPEEDUP: <where> <cost now> -> <fix>`.
+- TOOLS: use holy-time-is-money (slow steps), holy-garbage-collection (clean-up of what you created) and holy-trinity-testing (models and mutants for stateful, payment, sync, cache or protocol logic) every time they fit; your result names which you used, or `holy=none:<why>`.
+- LESSONS: the lessons attached to your prompt were picked for your card; follow them.

@@ -1,0 +1,18 @@
+{
+  "NORMAL": {"providers": ["claude"], "paid": true},
+  "CRUNCH": {"providers": ["claude"], "paid": true},
+  "PRECISION": {"providers": ["claude"], "paid": true},
+  "FREE": {"providers": ["freepool", "openlane"], "paid": false},
+  "URGENT": {"providers": ["claude"], "paid": true, "enabled": false},
+  "_providers": {
+    "openlane": {
+      "classification": "per-model",
+      "unknown_paid": true,
+      "evidence_note": "Example. A model that is not listed here counts as paid.",
+      "models": {
+        "openlane/example-free": {"status": "free", "paid": false},
+        "openlane/example-paid": {"status": "paid", "paid": true}
+      }
+    }
+  }
+}

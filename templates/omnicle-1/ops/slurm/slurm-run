@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Run one command through the queue: waits for a machine, streams the output, returns the exit code.
+#   slurm-run [-c cores] [-m MB] [-D disks] [-C feature] [-p feature] [-x machine] [-d dir-on-the-machine] [-n name] [-k class] [-e VAR]... -- <cmd> [args]
+# Ended for memory: rc 137 and a line that says so. A machine that went away: the job is queued again (3 times at most).
+# Stopped (TERM, INT): the job is cancelled. Only PATH, HOME, USER, LANG and the named -e variables go along.
+# -p = a machine with this feature if it has room now, else any; -x = not this machine. rc 75 = the command did not run or
+# its end is not known (queue not reachable, asked more than a machine has, cancelled by hand): never a result of the command.
+# -k = the class of the job. -m auto[:MB] = what slurm-size says for the class, MB (default 1000) while QUEUE-SWITCH has
+# `sizes 0` or there are too few runs. With the TaskEpilog line in slurm.conf every run that ended gets a line in use.tsv.
+set -uo pipefail
+cores=1 mem=1000 disk='' feat='' like='' not='' dir=/tmp name=run class='' vars=()
+while getopts c:m:D:C:p:x:d:n:k:e: o; do case $o in
+  c) cores=$OPTARG ;; m) mem=$OPTARG ;; D) disk=$OPTARG ;; C) feat=$OPTARG ;; p) like=$OPTARG ;; x) not=$OPTARG ;; d) dir=$OPTARG ;; n) name=$OPTARG ;; k) class=$OPTARG ;;
+  e) vars+=("$OPTARG") ;; *)
+    sed -n 2,9p "$0" >&2; exit 64
+    ;;
+  esac; done
+shift $((OPTIND - 1))
+[ "${1:-}" = -- ] && shift
+[ $# -gt 0 ] || {
+  sed -n 2,9p "$0" >&2; exit 64
+}
+here=$(dirname "$(readlink -f "$0")")
+case $class in *[!A-Za-z0-9._-]*)
+  echo "slurm-run: -k takes letters, digits, . _ - only" >&2; exit 64
+  ;;
+esac
+case $mem in
+auto | auto:*)
+  own=1000
+  [ "$mem" = auto ] || own=${mem#auto:}
+  mem=$own
+  sizes=${QUEUE_SIZES:-$(awk '$1 == "sizes" { print $2 }' "$here/../../state/rules/QUEUE-SWITCH" 2>/dev/null)}
+  if [ "$sizes" = 1 ] && [ -n "$class" ]; then
+    mem=$("$here/slurm-size" "$class" "$own")
+    case $mem in '' | *[!0-9]*) mem=$own ;; esac
+  fi
+  ;;
+esac
+use=${SLURM_USE_FILE:-/opt/mdaai/hq/state/slurm/use.tsv}
+conf=${SLURM_RUN_CONF:-/etc/slurm/slurm.conf}
+written() { grep -q '^TaskEpilog=' "$conf" 2>/dev/null; }
+settle() {
+  id='' state='' node=''
+  for _ in $(seq 100); do
+    read -r id state node < <(squeue -h -t all -n "$job" -o '%i %T %N' 2>/dev/null)
+    case $state in RUNNING | COMPLETING) sleep 0.1 ;; *) break ;; esac
+  done
+}
+record() {
+  (
+    written && [ -n "$id" ] || exit 0
+    info=$(timeout 10 scontrol show job "$id" 2>/dev/null | tr ' ' '\n')
+    field() { sed -n "s/^$1=//p" <<<"$info" | head -n1; }
+    secs() {
+      local a b
+      a=$(date -d "$(field "$1")" +%s 2>/dev/null) && b=$(date -d "$(field "$2")" +%s 2>/dev/null) && echo $((b - a)) || echo -
+    }
+    IFS=: read -r tag peak oom usec <<<"$(field Comment)"
+    [ "$tag" = use ] || peak=- oom=- usec=-
+    mb=-
+    [[ $peak =~ ^[0-9]+$ ]] && mb=$(((peak + 524288) / 1048576))
+    waited=$(secs SubmitTime StartTime) ran=$(secs StartTime EndTime) busy=-
+    [[ $usec =~ ^[0-9]+$ && $ran =~ ^[1-9][0-9]*$ ]] && busy=$(awk -v u="$usec" -v s="$ran" 'BEGIN { printf "%.1f", u / s / 1000000 }')
+    end=$1
+    [[ $oom =~ ^[1-9] ]] && [ "$end" = failed ] && end=memory
+    dir=$(dirname "$use")
+    mkdir -p "$dir" || exit 0
+    [ -e "$dir/.gitignore" ] || echo '*' >"$dir/.gitignore"
+    exec 8>"$use.lock"
+    flock -w 10 8 || exit 0
+    now=$(date +%s)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$job" "${class:--}" "${node:--}" "$mem" "$mb" \
+      "$cores" "$busy" "$waited" "$ran" "$end" "$2" >>"$use"
+    old=$((now - 14 * 86400))
+    if [ "$(head -n1 "$use" | cut -f1)" -lt "$old" ]; then
+      awk -F'\t' -v old="$old" '$1 >= old' "$use" >"$use.new" && mv "$use.new" "$use"
+    fi
+  ) >/dev/null 2>&1 || true
+}
+export LANG=C.UTF-8
+exp=PATH,HOME,USER,LANG
+for v in "${vars[@]:-}"; do [ -n "$v" ] && exp+=",$v"; done
+args=(--ntasks=1 --cpus-per-task="$cores" --mem="${mem}M" --chdir="$dir" --export="$exp" --input=none --unbuffered)
+[ -n "$disk" ] && args+=(--gres="disk:$disk")
+[ -n "$feat" ] && args+=(--constraint="$feat")
+[ -n "$like" ] && args+=(--prefer="$like")
+child=''
+job=''
+trap 'timeout 20 scancel --name="$job" 2>/dev/null; [ -n "$child" ] && kill "$child" 2>/dev/null; exit 143' TERM INT HUP
+for try in 1 2 3; do
+  job="$name.$$.$try"
+  "$(dirname "$(readlink -f "$0")")/srun-lan" --job-name="$job" ${not:+--exclude="$not"} "${args[@]}" "$@" &
+  child=$!
+  wait "$child"
+  rc=$?
+  if [ $rc = 0 ]; then
+    written && {
+      settle
+      record ok 0
+    }
+    exit 0
+  fi
+  settle
+  [ -n "$node" ] || [ "$state" = NODE_FAIL ] || state='never started'
+  case $state in
+  OUT_OF_MEMORY)
+    record memory 137
+    echo "slurm-run: ended for memory: asked $mem MB, that was too little (not a red test)" >&2; exit 137
+    ;;
+  NODE_FAIL)
+    record node-lost 75
+    echo "slurm-run: the machine went away, queued again ($try)" >&2
+    ;;
+  FAILED)
+    if ! { [ $rc = 233 ] && scontrol show job "$id" 2>/dev/null | grep -qE '(^| )ExitCode=0:105( |$)'; }; then
+      record failed $rc
+      exit $rc
+    fi
+    not=$node
+    echo "slurm-run: $node was lost before the start, queued again without it ($try)" >&2
+    ;;
+  'never started' | PENDING | RUNNING | COMPLETING | CANCELLED)
+    timeout 20 scancel --name="$job" 2>/dev/null
+    [ "$state" != CANCELLED ] || record cancelled 75
+    echo "slurm-run: no end of the command (srun rc=$rc, job $state): not a result" >&2; exit 75
+    ;;
+  TIMEOUT)
+    record timeout $rc
+    exit $rc
+    ;;
+  *)
+    record failed $rc
+    exit $rc
+    ;;
+  esac
+done
+echo "slurm-run: three machines went away in a row" >&2; exit 75

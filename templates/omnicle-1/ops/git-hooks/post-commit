@@ -1,0 +1,19 @@
+#!/bin/sh
+# post-commit: puts the git index back in step for files that were reformatted during a commit.
+# Runs as a git hook after every commit.
+# Without it, git can show a leftover staged change that would undo the formatting.
+top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+gd=$(git rev-parse --git-dir 2>/dev/null) || exit 0
+note="$gd/fmt-resync"
+[ -f "$note" ] || exit 0
+(
+  cd "$top" || exit 0
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    head=$(git rev-parse -q --verify "HEAD:$f" 2>/dev/null) || continue
+    [ "$(git hash-object -- "$f")" = "$head" ] || continue
+    [ "$(git rev-parse -q --verify ":$f" 2>/dev/null)" = "$head" ] || git reset -q -- "$f" 2>/dev/null
+  done <"$note"
+)
+rm -f "$note"
+exit 0

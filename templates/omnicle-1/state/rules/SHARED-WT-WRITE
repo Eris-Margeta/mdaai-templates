@@ -1,0 +1,2 @@
+While this file exists, a card that writes may work in the worktree of another card when its brief says `SHARED-WT: <id>`.
+Delete it and only cards that read may do so. Checked by bin/main-ops/claude-worker.sh; the text is not read.

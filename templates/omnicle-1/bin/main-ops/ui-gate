@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+# ui-gate: refuses a card that changes the user interface without matching screenshot proof.
+# Called by the land scripts and the local CI run for each finished card.
+# Without it, a broken screen can be merged because nobody looked at it.
+import contextlib
+import hashlib
+import io
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+VIEWPORTS = ["390x844", "390x664", "820x1180", "1440x900"]
+ANDROID_VIEWPORTS = [
+    "android-360x640",
+    "android-412x915",
+    "android-600x960",
+]
+IOS_VIEWPORTS = ["ios-iphone"]
+THEMES = ["light", "dark"]
+HEADER = ["route", "viewport", "theme", "shot", "ref"]
+
+
+def rx(glob):
+    out, i = "", 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out += "(?:.*/)?"
+            i += 3
+        elif glob.startswith("**", i):
+            out += ".*"
+            i += 2
+        elif glob[i] == "*":
+            out += "[^/]*"
+            i += 1
+        elif glob[i] == "?":
+            out += "[^/]"
+            i += 1
+        else:
+            out += re.escape(glob[i])
+            i += 1
+    return re.compile("^" + out + "$")
+
+
+def patterns(root, repo):
+    inc, exc = [], []
+    try:
+        lines = (root / "state/rules/UI-FILES.tsv").read_text().splitlines()
+    except OSError:
+        return inc, exc
+    for ln in lines:
+        if not ln.strip() or ln.startswith("#"):
+            continue
+        p = ln.split("\t")
+        if len(p) < 2:
+            continue
+        if rx(p[0].strip()).match(repo):
+            g = p[1].strip()
+            if g.startswith("!"):
+                g = g[1:]
+                if g:
+                    exc.append((rx(g), "/" not in g))
+            elif g:
+                inc.append((rx(g), "/" not in g))
+    return inc, exc
+
+
+def match_any(pats, name):
+    base = os.path.basename(name)
+    return any(p.match(base if b else name) for p, b in pats)
+
+
+def git(wt, *a):
+    return subprocess.run(["git", "-C", wt, *a], capture_output=True, text=True).stdout
+
+
+def fail(cid, why, msg):
+    print("FAIL %s WHY:%s %s" % (cid, why, msg))
+    return 5
+
+
+GEN_VERSION_RE = re.compile(r'export const CONTRACT_VERSION = "[^"]*";')
+
+
+def runtime_text(src, drop_version):
+    if not src.startswith("// Generated from"):
+        return None
+    out, skip = [], False
+    for ln in src.splitlines():
+        if skip:
+            if re.fullmatch(r"\};?", ln):
+                skip = False
+            elif ln[:1] not in ("", " "):
+                return None
+        elif re.match(r"(export )?(type|interface) \w", ln):
+            if ln.endswith("{"):
+                skip = True
+            elif not ln.endswith(";") or re.search(r"\b(const|let|var|function|class|enum)\b", ln):
+                return None
+        elif not ln.strip() or ln.startswith("//"):
+            continue
+        elif not (drop_version and GEN_VERSION_RE.fullmatch(ln)):
+            out.append(ln)
+    return None if skip else out
+
+
+def types_only(wt, mb, head, name, is_ui):
+    if not name.endswith(".generated.ts"):
+        return False
+    old, new = git(wt, "show", "%s:%s" % (mb, name)), git(wt, "show", "%s:%s" % (head, name))
+    used = git(wt, "grep", "-lw", "CONTRACT_VERSION", head, "--", "*.ts", "*.tsx", "*.js", "*.jsx")
+    shown = any(is_ui(f.split(":", 1)[1]) and ".generated." not in f for f in used.splitlines())
+    a, b = runtime_text(old, not shown), runtime_text(new, not shown)
+    return a is not None and a == b
+
+
+def ui_state(wt, head, ui):
+    at = {}
+    for ln in git(wt, "ls-tree", "-r", "-z", head, "--", *[":(literal)" + f for f in ui]).split(
+        "\0"
+    ):
+        meta, sep, name = ln.partition("\t")
+        if sep:
+            at[name] = meta
+    text = "".join("%s\0%s\n" % (f, at.get(f, "-")) for f in sorted(ui))
+    return hashlib.sha256(text.encode()).hexdigest()[:20]
+
+
+def bundle_state(bdir):
+    try:
+        rows = [ln.split("\t", 1) for ln in (bdir / "STATE.tsv").read_text().splitlines()]
+    except OSError:
+        return {}
+    return {r[0]: r[1] for r in rows if len(r) == 2}
+
+
+def check_bundle(cid, bdir):
+    man = bdir / "MANIFEST.tsv"
+    if not man.is_file():
+        return None, fail(
+            cid, "SCREENS", "no bundle: %s missing (capture with the screens-bundle tool)" % man
+        )
+    rows = [ln.split("\t") for ln in man.read_text().splitlines() if ln.strip()]
+    hdr = [c.strip() for c in rows[0]] if rows else []
+    extra = hdr[len(HEADER) :] if hdr[: len(HEADER)] == HEADER else None
+    if not rows or extra not in ([], ["delta"], ["design"], ["delta", "design"]):
+        return None, fail(
+            cid,
+            "SCREENS",
+            "MANIFEST.tsv header must be: " + "\t".join(HEADER) + " [delta] [design]",
+        )
+    has_delta = "delta" in extra
+    cells, shots, same = {}, [], []
+    for r in rows[1:]:
+        if len(r) < 5:
+            return None, fail(cid, "SCREENS", "bad MANIFEST row: %r" % "\t".join(r))
+        route, vp, th, shot, ref = [c.strip() for c in r[:5]]
+        cells[(route, vp, th)] = 1
+        shots.append(shot)
+        if has_delta and len(r) > 5 and r[5].strip() == "same":
+            same.append(shot)
+        for label, f in (("shot", shot), ("ref", ref)):
+            if label == "ref" and ref.startswith("none:") and len(ref) > 5:
+                continue
+            p = bdir / f
+            if not f or not p.is_file() or p.stat().st_size == 0:
+                return None, fail(
+                    cid,
+                    "SCREENS",
+                    "%s %s missing or empty (route %s %s %s)" % (label, f, route, vp, th),
+                )
+    if not shots:
+        return None, fail(cid, "SCREENS", "bundle lists no shots")
+    for route in sorted({k[0] for k in cells}):
+        vps = {k[1].split("-", 1)[0] for k in cells if k[0] == route}
+        family = (
+            ANDROID_VIEWPORTS if "android" in vps else IOS_VIEWPORTS if "ios" in vps else VIEWPORTS
+        )
+        for vp in family:
+            for th in THEMES:
+                if (route, vp, th) not in cells:
+                    return None, fail(
+                        cid,
+                        "SCREENS",
+                        "missing cell route=%s viewport=%s theme=%s" % (route, vp, th),
+                    )
+    return (shots, same), 0
+
+
+def check_visual(cid, review, bundle):
+    shots, same = bundle
+    need = [s for s in shots if s not in same]
+    try:
+        text = review.read_text(errors="replace")
+    except OSError:
+        return fail(cid, "VISUAL", "no review %s with a ## VISUAL section" % review)
+    m = re.search(r"^##\s*VISUAL\s*$(.*?)(?=^##\s|\Z)", text, re.M | re.S)
+    if not m:
+        return fail(cid, "VISUAL", "review has no ## VISUAL section listing every shot")
+
+    def norm(name):
+        name = name.strip().strip("`").strip()
+        if name.startswith("shots/"):
+            name = name[6:]
+        return name.strip().strip("`").strip()
+
+    verdicts = {}
+    for ln in m.group(1).splitlines():
+        ln = ln.strip().lstrip("-* ").replace("`", "")
+        k, sep, v = ln.partition(": ")
+        nk = norm(k)
+        if sep and nk:
+            verdicts[nk] = v.strip()
+    if not need:
+        if not re.search(r"^\W*no rendered change\b", m.group(1), re.M):
+            return fail(
+                cid,
+                "VISUAL",
+                "all %d shots same as base: VISUAL must say `no rendered change (<n> shots same as base)`"
+                % len(shots),
+            )
+        return 0
+    missing = [s for s in need if verdicts.get(norm(s)) is None]
+    for (
+        s
+    ) in missing:
+        print("MISSING %s" % s)
+    for s in need:
+        v = verdicts.get(norm(s))
+        if v is None:
+            return fail(cid, "VISUAL", "VISUAL has no verdict for shot %s" % s)
+        if v.startswith(("defects:", "regressed")):
+            return fail(cid, "VISUAL", "shot %s has %s" % (s, v[:160]))
+        if not v.startswith(("matches", "improved")):
+            return fail(
+                cid,
+                "VISUAL",
+                "shot %s verdict must be `matches`, `improved` or `regressed: ...`, got %r"
+                % (s, v[:60]),
+            )
+    return 0
+
+
+def main(a):
+    stage = a[a.index("--stage") + 1] if "--stage" in a[:-1] else ""
+    stage_bundle = stage in ("bundle", "need")
+    if "--stage" in a:
+        i = a.index("--stage")
+        a = a[:i] + a[i + 2 :]
+    head = "HEAD"
+    if "--head" in a[:-1]:
+        i = a.index("--head")
+        head = a[i + 1]
+        a = a[:i] + a[i + 2 :]
+    if len(a) != 4:
+        print(
+            "usage: ui-gate <ID> <repo> <worktree> <base> [--stage bundle|need|visual|state] [--head SHA]",
+            file=sys.stderr,
+        )
+        return 2
+    cid, repo, wt, base = a
+    root = Path(os.environ.get("MDAAI_ROOT") or Path(__file__).resolve().parents[2])
+    mb = git(wt, "merge-base", base, head).strip() or base
+    names = [n for n in git(wt, "diff", "--name-only", "-z", mb, head).split("\0") if n]
+    inc, exc = patterns(root, os.path.basename(repo.rstrip("/")))
+
+    def is_ui(n):
+        return match_any(inc, n) and not match_any(exc, n)
+
+    ui = [n for n in names if is_ui(n) and not types_only(wt, mb, head, n, is_ui)]
+    if not ui:
+        print("OK ui-gate %s ui=no shots=0" % cid)
+        return 0
+    bdir = root / "state/screens" / cid
+    if stage == "state":
+        key, have = ui_state(wt, head, ui), bundle_state(bdir).get("key")
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, rc = check_bundle(cid, bdir)
+        word = "missing" if rc else "unknown" if not have else "ok" if have == key else "other"
+        print("OK ui-gate %s ui=yes state=%s bundle=%s" % (cid, key, word))
+        for x in ui:
+            print(x)
+        return 0
+    shots, rc = check_bundle(cid, bdir)
+    if rc:
+        return rc
+    if stage_bundle:
+        have = bundle_state(bdir).get("key")
+        if have and have != ui_state(wt, head, ui):
+            return fail(cid, "SCREENS", "the bundle shows another state of the card's screen files")
+    if not stage_bundle:
+        rc = check_visual(cid, root / "state/jobs" / (cid + ".review.md"), shots)
+        if rc:
+            return rc
+    if stage == "need":
+        need = [x for x in shots[0] if x not in shots[1]]
+        print("OK ui-gate %s need=%d" % (cid, len(need)))
+        for x in need:
+            print(x)
+        return 0
+    print("OK ui-gate %s ui=yes shots=%d" % (cid, len(shots[0])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

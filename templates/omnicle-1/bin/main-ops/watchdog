@@ -1,0 +1,1968 @@
+#!/usr/bin/env python3
+# watchdog: looks for stuck, idle or unfinished work and reports it to the main session.
+# Runs from a timer; it can also type a wake-up line into the main session's terminal.
+# Without it, a hung worker or job can sit unnoticed while everyone waits.
+"""Watch MDAAI-HQ work and wake MAIN through its keeper-managed tmux pane."""
+
+import argparse
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from zoneinfo import ZoneInfo
+
+LOCAL_TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+CARD_ID = re.compile(r"(?<![\w-])[A-Z][A-Z0-9]*[0-9]{4}-[A-Z0-9][A-Z0-9-]*(?![\w-])")
+ACTIVE = {"active", "activating", "reloading", "deactivating", "refreshing"}
+SKIP_DIRS = {".git", "node_modules", "private", "secrets"}
+MINUTE = 60
+LAUNCH_WINDOW = 24 * 60 * MINUTE
+WATCHER = re.compile(r"-(?:watch|loop|feeder)\d*\Z")
+STOP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.stop\b")
+UNIT_FAILURE_RESULT = "d9b373ed55a64feb8242e02dbe79a49c"
+
+
+def escaped(value):
+    return value if ID.fullmatch(value) else json.dumps(value, ensure_ascii=True)
+
+
+def file_stat(path):
+    try:
+        return path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def modified(path):
+    stat = file_stat(path)
+    return stat.st_mtime if stat else 0
+
+
+def nonempty(path):
+    metadata = file_stat(path)
+    return metadata is not None and stat.S_ISREG(metadata.st_mode) and metadata.st_size > 0
+
+
+def tail(path, size):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                return b""
+            stream.seek(max(0, metadata.st_size - size))
+            return stream.read(size)
+    except (FileNotFoundError, IsADirectoryError):
+        return b""
+
+
+def stop_names(line, folder):
+    found = set(STOP_NAME.findall(line))
+    for word in line.split():
+        path = folder / word.strip("\"';")
+        try:
+            if path.is_file() and path.stat().st_size < 1 << 20:
+                found.update(STOP_NAME.findall(path.read_text(errors="replace")))
+        except (OSError, ValueError):
+            continue
+    return sorted(found)
+
+
+def watcher_line(job):
+    kind = WATCHER.search(job)[0]
+    stem = WATCHER.sub("", job)
+    base = stem if CARD_ID.search(stem) else stem.rstrip("0123456789")
+    word = kind.rstrip("0123456789")
+    return (base, word), (int(stem[len(base) :] or 1), int(kind[len(word) :] or 1))
+
+
+def latest_change(path, exclude=None):
+    newest = modified(path)
+    if path == exclude or path.is_symlink() or not path.is_dir():
+        return newest
+    for directory, dirs, files, dir_fd in os.fwalk(path):
+        dirs[:] = [
+            name for name in dirs if name not in SKIP_DIRS and Path(directory, name) != exclude
+        ]
+        for name in dirs + files:
+            try:
+                newest = max(newest, os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mtime)
+            except FileNotFoundError:
+                pass
+    return newest
+
+
+def command(*args):
+    return subprocess.run(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        errors="replace",
+        timeout=10,
+    )
+
+
+def argv_prefix(path, count, last_limit=4096):
+    fields = []
+    with path.open("rb", buffering=0) as stream:
+        for index in range(count):
+            arg = bytearray()
+            for _ in range(last_limit if index == count - 1 else 4096):
+                char = stream.read(1)
+                if char in (b"\0", b""):
+                    break
+                arg.extend(char)
+            else:
+                return fields
+            if not char:
+                break
+            fields.append(os.fsdecode(bytes(arg)))
+    return fields
+
+
+class Host:
+    def __init__(self, root, proc=Path("/proc")):
+        self.root = root
+        self.proc = proc
+        os.environ.setdefault(
+            "TMUX_TMPDIR",
+            os.environ.get("MDAAI_TMUX_TMPDIR")
+            or os.path.expanduser("~/.mdaai-tmux"),
+        )
+
+    def units(self):
+        result = command(
+            "systemctl",
+            "--user",
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+            "mdaai-w-*.service",
+            "mdaai-bg-*.service",
+        )
+        if result.returncode:
+            raise RuntimeError("systemd user units unavailable")
+        states = {}
+        for row in result.stdout.splitlines():
+            fields = row.split(None, 4)
+            if len(fields) >= 4:
+                states[fields[0]] = fields[2]
+        return states
+
+    def unit_cpu(self, name):
+        value = command(
+            "systemctl", "--user", "show", "-p", "CPUUsageNSec", "--value", name
+        ).stdout.strip()
+        return int(value) if value.isdecimal() and int(value) < 2**63 else None
+
+    def unit_stop_names(self, name):
+        shown = command(
+            "systemctl", "--user", "show", "-p", "WorkingDirectory", "-p", "ExecStart", name
+        ).stdout
+        folder = re.search(r"^WorkingDirectory=(.+)$", shown, re.MULTILINE)
+        line = re.search(r"argv\[\]=.*? --run \S+ -- (.*?) ; ignore_errors=", shown, re.DOTALL)
+        return stop_names(line[1], Path(folder[1] if folder else "/")) if line else []
+
+    def failed_bg(self, since):
+        result = command(
+            "journalctl",
+            "--user",
+            "--no-pager",
+            f"--since=@{int(since)}",
+            "-o",
+            "json",
+            "--output-fields=USER_UNIT",
+            "_COMM=systemd",
+            f"MESSAGE_ID={UNIT_FAILURE_RESULT}",
+        )
+        if result.returncode:
+            return set()
+        return {
+            name
+            for row in result.stdout.splitlines()
+            if isinstance(name := json.loads(row).get("USER_UNIT"), str)
+            and name.startswith("mdaai-bg-")
+            and name.endswith(".service")
+        }
+
+    def processes(self):
+        cards, workers, children = set(), {}, defaultdict(list)
+        cpu = {}
+        claude, interactive, wrappers = set(), set(), {}
+        self.interactive = interactive
+        self.children = children
+        for proc in self.proc.iterdir():
+            if not proc.name.isdecimal():
+                continue
+            try:
+                if proc.stat().st_uid != os.getuid():
+                    continue
+                status = (proc / "stat").read_text(errors="replace")
+                comm, _, rest = status.rpartition(") ")
+                comm = comm.split("(", 1)[1]
+                fields = rest.split()
+                state, parent = fields[:2]
+                if state in {"Z", "X"}:
+                    continue
+                pid = int(proc.name)
+                cpu[pid] = (f"{pid}:{fields[19]}", sum(map(int, fields[11:15])))
+                children[int(parent)].append(pid)
+                if comm == "claude":
+                    args = argv_prefix(proc / "cmdline", 2, last_limit=3)
+                    if args and Path(args[0]).name == "claude":
+                        if args[1:] == ["-p"]:
+                            claude.add(pid)
+                        else:
+                            interactive.add(pid)
+                elif comm.startswith("python") or comm in {"bash", "sh"}:
+                    args = argv_prefix(proc / "cmdline", 2)
+                    if len(args) < 2:
+                        continue
+                    if comm.startswith("python") and Path(args[1]).name == "jobs-card-bwrap.py":
+                        args = argv_prefix(proc / "cmdline", 5)
+                        if len(args) == 5 and args[2] != "--lifecycle" and ID.fullmatch(args[4]):
+                            cards.add(args[4])
+                    elif Path(args[1]).parent == self.root / "state/workers" and args[1].endswith(
+                        ".run.sh"
+                    ):
+                        wrappers[pid] = Path(args[1]).name.removesuffix(".run.sh")
+            except (OSError, ValueError, IndexError):
+                continue
+        for wrapper, ident in wrappers.items():
+            stack = list(children[wrapper])
+            tree = {}
+            while stack:
+                pid = stack.pop()
+                if pid in claude:
+                    descendants = [pid]
+                    while descendants:
+                        child = descendants.pop()
+                        identity, ticks = cpu[child]
+                        tree[identity] = ticks
+                        descendants.extend(children[child])
+                else:
+                    stack.extend(children[pid])
+            workers.setdefault(ident, {}).update(tree)
+        return cards, workers
+
+    def main_running(self, pane_pid):
+        stack = [pane_pid]
+        while stack:
+            pid = stack.pop()
+            if pid in self.interactive:
+                return True
+            stack.extend(self.children[pid])
+        return False
+
+    def owner_allows_wake(self):
+        gate = self.root / "bin/gate/owner-activity.py"
+        if not gate.is_file():
+            return False
+        result = subprocess.run(
+            [sys.executable, str(gate), "--check", "--window", "120"],
+            env=dict(os.environ, MDAAI_GATE_ROOT=str(self.root), PYTHONDONTWRITEBYTECODE="1"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return result.returncode == 0
+
+    def wake(self, line):
+        pane = command(
+            "tmux", "display-message", "-p", "-t", "=main:", "#{pane_id} #{pane_dead} #{pane_pid}"
+        )
+        match = re.fullmatch(r"(%\d+) 0 (\d+)", pane.stdout.strip())
+        if (
+            pane.returncode
+            or not match
+            or not self.main_running(int(match[2]))
+            or not self.owner_allows_wake()
+        ):
+            return False
+        target = match[1]
+        if command("tmux", "send-keys", "-t", target, "-l", "--", line).returncode:
+            return False
+        import time
+
+        ok = False
+        for _ in range(2):
+            time.sleep(1.5)
+            ok = command("tmux", "send-keys", "-t", target, "Enter").returncode == 0 or ok
+        return ok
+
+
+@dataclass
+class Finding:
+    key: str
+    kind: str
+    ident: str
+    status: str
+    evidence: str
+    code: str = "-"
+    detail: str = "-"
+    result: Path | None = None
+    generation: str = ""
+    observed: float = 0
+
+    def display(self):
+        if self.result:
+            return self.evidence
+        data = self.code if self.status == "DIDNT" else self.evidence
+        return f"{self.status} {escaped(self.ident)} {data}"
+
+
+TERMINAL_STATES = {"LANDED", "ABANDONED", "DONE", "SUPERSEDED", "OLD"}
+CLOSE_WORDS = re.compile(r"\b(LANDED|DONE|CLOSED|ABANDONED|SUPERSEDED|abandoned|removed)\b")
+
+
+def terminal_cards(state):
+    ids = set()
+    try:
+        for row in (state / "cards/LEDGER.tsv").read_text(errors="replace").splitlines():
+            cols = row.split("\t")
+            if len(cols) > 1 and not row.startswith("#") and cols[1] in TERMINAL_STATES:
+                ids.add(cols[0])
+    except OSError:
+        pass
+    return ids
+
+
+def open_lines_pending(state, now):
+    lines = tail(state / "main/NOW", 64 * 1024).decode(errors="replace").splitlines()[-50:]
+    done = terminal_cards(state)
+    year = datetime.fromtimestamp(now, LOCAL_TZ).year
+    out = set()
+    for i, line in enumerate(lines):
+        if not re.search(r"\bOPEN\b", line):
+            continue
+        later = lines[i + 1 :]
+        ids = CARD_ID.findall(line)
+        if ids:
+            for ident in ids:
+                if ident in done or any(ident in l and CLOSE_WORDS.search(l) for l in later):
+                    continue
+                out.add(ident)
+            continue
+        m = re.match(r"\s*(\d\d)\.(\d\d) (\d\d):(\d\d)", line)
+        if m:
+            stamp_txt = f"{m.group(1)}.{m.group(2)} {m.group(3)}:{m.group(4)}"
+            if any(stamp_txt in l and re.search(r"\bCLOSED\b", l) for l in later):
+                continue
+            try:
+                day, mon, hh, mm = map(int, m.groups())
+                stamp = datetime(year, mon, day, hh, mm, tzinfo=LOCAL_TZ).timestamp()
+                if now - stamp > 6 * 3600:
+                    continue
+            except ValueError:
+                pass
+        out.add("OPEN in main/NOW")
+    return out
+
+
+def pending_work(state, launched, worktrees, now=None):
+    pending = set()
+    for wave in (state / "workers").glob("*.wave*.txt"):
+        for line in tail(wave, 64 * 1024).decode(errors="replace").splitlines():
+            fields = line.split()
+            if not fields or not CARD_ID.fullmatch(fields[0]) or fields[0] in launched:
+                continue
+            ident = fields[0]
+            if not any(
+                nonempty(path)
+                for path in (
+                    state / "workers" / f"{ident}.result",
+                    state / "jobs" / f"{ident}.result",
+                    worktrees / "_out" / ident / "result",
+                )
+            ):
+                pending.add(ident)
+    queue = state / "main/QUEUE"
+    for line in tail(queue, 64 * 1024).decode(errors="replace").splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            ids = CARD_ID.findall(line)
+            if re.search(r"\b(DONE|CLOSED|LANDED|CANCELLED|DID|DIDNT)\b", line):
+                continue
+            pending.update(ids or ["main/QUEUE"])
+    pending.update(open_lines_pending(state, time.time() if now is None else now))
+    return sorted(pending)
+
+
+def describe(items, limit=6):
+    shown = ", ".join(items[:limit]) or "none"
+    if len(items) > limit:
+        shown += f" (+{len(items) - limit} more)"
+    return shown
+
+
+def main_bell_missing():
+    try:
+        out = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", "=main:", "#{pane_pid} #{pane_dead}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if len(out) != 2 or out[1] != "0":
+        return False
+    root = int(out[0])
+    parent = {}
+    bells = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                parent[int(pid)] = int(f.read().rsplit(")", 1)[1].split()[1])
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except (OSError, ValueError, IndexError):
+            continue
+        if any(a.endswith(b"main-ops/inbox-wait") for a in argv[:3]) and b"--drain" not in argv:
+            bells.append(int(pid))
+    for b in bells:
+        p, n = b, 0
+        while p > 1 and n < 64:
+            p, n = parent.get(p, 0), n + 1
+            if p == root:
+                return False
+    return True
+
+
+def unread_age(state, now):
+    inbox = state / "inbox/inbox.tsv"
+    try:
+        cursor = int(tail(state / "inbox/cursor", 64) or b"0")
+        with inbox.open("rb") as stream:
+            if not 0 <= cursor <= os.fstat(stream.fileno()).st_size:
+                return 0
+            stream.seek(cursor)
+            for row in stream:
+                if not row.endswith(b"\n"):
+                    break
+                stamp, _, ident, status, *_ = row.rstrip(b"\n").split(b"\t", 4) + [b""] * 4
+                if status == b"HELD":
+                    continue
+                try:
+                    sent = datetime.strptime(stamp.decode("ascii"), "%Y-%m-%d %H:%M:%S")
+                except (UnicodeError, ValueError):
+                    sent_at = modified(inbox)
+                else:
+                    sent_at = sent.replace(tzinfo=LOCAL_TZ).timestamp()
+                return max(0, now - sent_at)
+    except (FileNotFoundError, ValueError):
+        pass
+    return 0
+
+
+def synthetic_result(path, line):
+    metadata = file_stat(path)
+    return (
+        metadata is not None
+        and stat.S_ISREG(metadata.st_mode)
+        and metadata.st_size == len(line)
+        and tail(path, len(line)) == line.encode()
+    )
+
+
+def mac_idle_findings(now):
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "mac-queue"), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+        ).stdout
+        queue = json.loads(out)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+    wasted, waiters = queue.get("wasted_s"), queue.get("waiters") or []
+    mac2_waiters = (
+        queue.get("mac2_waiters") or []
+    )
+    findings = mac2_idle_findings(queue, now)
+    reach = queue.get("reach") or {}
+    reach_age = reach.get("age_s")
+    if (
+        reach.get("state") == "down"
+    ):
+        reach_age = reach_age or 0
+        slot = int(now // 300)
+        label = escaped(
+            str(reach.get("label") or "?")
+            + (": " + str(reach["detail"]) if reach.get("detail") else "")
+        )
+        return findings + [
+            Finding(
+                f"macoffline/{slot}",
+                "mac",
+                "main-mac",
+                "MACOFFLINE",
+                f"main Mac unreachable {int(reach_age // MINUTE)}m (last probe {label})",
+                "WHY:MAC-OFFLINE",
+                "state/out/mac-reach",
+                generation=str(slot),
+                observed=now,
+            )
+        ]
+    queue_waiters = waiters or mac2_waiters
+    if queue.get("holder") or not queue_waiters or wasted is None or wasted <= 120:
+        return findings
+    first = escaped(str(queue_waiters[0].get("card", "?")))
+    start = int(now - wasted)
+    return findings + [
+        Finding(
+            f"macidle/{start}",
+            "mac",
+            first,
+            "HOSTIDLE",
+            f"{wasted // MINUTE}m",
+            "WHY:HOSTIDLE",
+            f"{len(queue_waiters)} waiting" + ("" if waiters else " (mac2 FIFO)"),
+            generation=str(start),
+            observed=start,
+        )
+    ]
+
+
+MAC2_IDLE_MAX = 300
+
+
+def mac2_idle_findings(queue, now):
+    g = queue.get("mac2") or {}
+    idle = g.get("idle_s")
+    if not g.get("enabled") or g.get("held") or idle is None or idle <= MAC2_IDLE_MAX:
+        return []
+    why = []
+    if g.get("main_waiters"):
+        why.append(f"{g['main_waiters']} main waiting")
+    if g.get("main_refusing"):
+        why.append(f"main refused {g.get('main_refused_age_s', 0) // MINUTE}m ago")
+    if not why:
+        return []
+    start = int(now - idle)
+    return [
+        Finding(
+            f"mac2idle/{start}",
+            "mac",
+            "builder",
+            "HOST2IDLE",
+            f"mac2 free {idle // MINUTE}m",
+            "WHY:HOST2IDLE",
+            ", ".join(why),
+            generation=str(start),
+            observed=start,
+        )
+    ]
+
+
+def live_alarm_findings(root, now):
+    if not (root / "state/main/live-repos.tsv").is_file():
+        return []
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "live-work"), "--alarm", "--mark"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    findings = []
+    for line in out.splitlines():
+        kind, _, rest = line.partition(" ")
+        if kind == "NOLANDER" and rest:
+            ids = rest.split()
+            findings.append(
+                Finding(
+                    f"live/nolander/{int(now)}",
+                    "live",
+                    f"live-work-{len(ids)}",
+                    "NOLANDER",
+                    ("DID unlanded, no lander: " + " ".join(ids))[:120],
+                    "WHY:NOLANDER",
+                    "bin/main-ops/live-work",
+                    generation=str(int(now)),
+                    observed=now,
+                )
+            )
+        elif kind == "SELFLAND" and rest:
+            parts = rest.split()
+            if len(parts) >= 3:
+                ident, repo, sha = parts[0], parts[1], parts[2]
+                findings.append(
+                    Finding(
+                        f"live/selfland/{escaped(ident)}/{escaped(sha)}",
+                        "live",
+                        escaped(ident),
+                        "SELFLAND",
+                        f"self-land {ident} {sha} on {repo}: no branch/ci/judge (post-hoc judge needed)"[
+                            :200
+                        ],
+                        "WHY:SELFLAND",
+                        "bin/main-ops/live-work",
+                        generation=str(int(now)),
+                        observed=now,
+                    )
+                )
+        elif kind == "STALE" and rest:
+            ident, _, why = rest.partition(" ")
+            findings.append(
+                Finding(
+                    f"live/stale/{escaped(ident)}/{int(now)}",
+                    "live",
+                    escaped(ident),
+                    "STALE",
+                    why[:120],
+                    "WHY:STALE",
+                    f"state/workers/{escaped(ident)}.log",
+                    generation=str(int(now)),
+                    observed=now,
+                )
+            )
+        elif kind == "STALELOCK" and rest:
+            ident, _, why = rest.partition(" ")
+            findings.append(
+                Finding(
+                    f"live/stalelock/{escaped(ident)}/{int(now)}",
+                    "live",
+                    escaped(ident),
+                    "STALELOCK",
+                    why[:120],
+                    "WHY:STALELOCK",
+                    "bin/main-ops/live-work",
+                    generation=str(int(now)),
+                    observed=now,
+                )
+            )
+    return findings
+
+
+def cardwait_findings(root, now):
+    if not (root / "state/jobs/prompts/src").is_dir():
+        return []
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "card-ledger"), "--alarm", "--mark"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    findings = []
+    for line in out.splitlines():
+        kind, _, rest = line.partition(" ")
+        if kind == "CARDWAIT" and rest.split():
+            ids = rest.split()
+            findings.append(
+                Finding(
+                    f"cards/wait/{int(now)}",
+                    "cards",
+                    f"card-ledger-{len(ids)}",
+                    "CARDWAIT",
+                    ("waiting >30m (launch/land/abandon): " + " ".join(ids))[:120],
+                    "WHY:CARDWAIT",
+                    "bin/main-ops/card-ledger",
+                    generation=str(int(now)),
+                    observed=now,
+                )
+            )
+        elif kind == "HOLDDEADLINE" and len(rest.split()) >= 4:
+            hid, day, hhmm, st = rest.split()[:4]
+            findings.append(
+                Finding(
+                    f"cards/holddeadline/{hid}/{int(now)}",
+                    "cards",
+                    f"holddeadline-{hid}",
+                    "HOLDDEADLINE",
+                    f"{hid} HOLD deadline {day} {hhmm} {st}: start it or re-hold"[:120],
+                    f"WHY:HOLD-DEADLINE {hid}",
+                    "bin/main-ops/card-ledger",
+                    generation=str(int(now)),
+                    observed=now,
+                )
+            )
+    return findings
+
+
+def okwait_findings(root, now):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import okwait
+
+    return [
+        Finding(
+            f"okwait/{d}/{int(now // 600)}",
+            "okwait",
+            d,
+            "OKWAIT",
+            f"{d} {sha} waiting {m}m",
+            "WHY:OKWAIT",
+            "state/evidence/" + d,
+            generation=str(int(now // 600)),
+            observed=now,
+        )
+        for d, sha, m in okwait.scan(root, now)
+    ]
+
+
+def enforce_findings(root, now):
+    stamp = root / "state/out/enforce-doctor.last"
+    try:
+        fresh = now - stamp.stat().st_mtime < 590
+    except OSError:
+        fresh = False
+    if fresh:
+        return []
+    try:
+        p = subprocess.run(
+            [
+                str(Path(__file__).resolve().parent / "enforce-doctor"),
+                "--quiet",
+                "--root",
+                str(root),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            stdin=subprocess.DEVNULL,
+        )
+        out = p.stdout
+        crashed = p.returncode != 0 and not any(l.startswith("FAIL ") for l in out.splitlines())
+        if crashed:
+            err = [l.strip() for l in (p.stderr or "").splitlines() if l.strip()]
+            last = err[-1][:200] if err else "no stderr"
+            if out and not out.endswith("\n"):
+                out += "\n"
+            out += f"FAIL enforce-doctor rc={p.returncode} {last}\n"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        out = f"FAIL run enforce-doctor did not run: {e}\n"
+        crashed = True
+    if not crashed:
+        try:
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            stamp.write_text(out)
+        except OSError:
+            pass
+    gen = str(int(now // 600))
+    findings = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3 or parts[0] != "FAIL":
+            continue
+        item, text = parts[1], parts[2]
+        why = "WHY:HTIM-OFF" if item.startswith("a") else "WHY:ENFORCE-OFF"
+        findings.append(
+            Finding(
+                f"enforce/{item}/{gen}",
+                "enforce",
+                f"ENFORCE-{item}",
+                "ENFORCE-OFF",
+                f"{item} {text[:300]}",
+                why,
+                "bin/main-ops/enforce-doctor",
+                generation=gen,
+                observed=now,
+            )
+        )
+    return findings
+
+
+def idle_findings(root, now):
+    stamp = root / "state/out/htim-idle.last"
+    try:
+        fresh = now - stamp.stat().st_mtime < 590
+    except OSError:
+        fresh = False
+    if fresh:
+        out = stamp.read_text(errors="replace")
+    else:
+        htim = os.environ.get("MDAAI_HTIM", "htim").split()
+        try:
+            out = subprocess.run(
+                [*htim, "idle", "check", "--strict", "--grace", "15", "--dir", str(root)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
+            ).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        try:
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            stamp.write_text(out)
+        except OSError:
+            pass
+    findings = []
+    for line in out.splitlines():
+        m = re.match(r"\s*IDLE-NO-REASON (\S+) (\d+)m", line)
+        if not m:
+            continue
+        res, mins = m.groups()
+        findings.append(
+            Finding(
+                f"idle/{res}",
+                "alarm",
+                f"IDLE {res}",
+                "ALARM",
+                f"IDLE {res} {mins}m",
+                f"WHY:IDLE-NO-REASON {mins}",
+                f'htim idle reason {res} "<why not needed>" --until <dur>',
+                generation="1",
+                observed=now,
+            )
+        )
+    return findings
+
+
+def githyg_findings(root, now):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import githyg
+
+    return [
+        Finding(
+            f"githyg/{t.split()[0]}-{len(t)}-{sum(map(ord, t))}/{int(now // 600)}",
+            "githyg",
+            t.split()[0],
+            t.split()[0],
+            t,
+            "WHY:" + t.split()[0],
+            "bin/main-ops/githyg.py",
+            generation=str(int(now // 600)),
+            observed=now,
+        )
+        for t in githyg.lines(
+            ["/opt/mdaai/hq", "/opt/mdaai/work/shopapp"], now, "/opt/mdaai/hq"
+        )
+    ]
+
+
+def progress_findings(root, now):
+    if not (root / "state/rules/PROGRESS").is_file():
+        return []
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "progress-gate"), "--apply"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    findings = []
+    for line in out.splitlines():
+        kind, _, rest = line.partition(" ")
+        ident, _, why = rest.partition(" ")
+        if kind in ("STALL", "STALLSTOP") and ident:
+            findings.append(
+                Finding(
+                    f"progress/{kind.lower()}/{escaped(ident)}/{int(now)}",
+                    "stall",
+                    escaped(ident),
+                    kind,
+                    why[:120],
+                    f"WHY:{kind}",
+                    "bin/main-ops/progress-gate",
+                    generation=str(int(now)),
+                    observed=now,
+                )
+            )
+    return findings
+
+
+ENFORCE_SILENT_AFTER = 6 * 60
+
+
+def enforce_silent(root, now):
+    stamp = root / "state/out/enforce-pass.last"
+    said = root / "state/out/enforce-silent.said"
+    if not (root / "state/rules/WORKER-LIMITS").is_file():
+        return
+    try:
+        last = stamp.stat().st_mtime
+    except OSError:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text("first watch\n")
+        return
+    if now - last <= ENFORCE_SILENT_AFTER or (said.is_file() and said.read_text() == str(last)):
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import worker_telemetry as wt
+
+    running = wt.units(root)
+    if not running:
+        return
+    when = datetime.fromtimestamp(now, LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    inbox = root / "state/inbox/inbox.tsv"
+    inbox.parent.mkdir(parents=True, exist_ok=True)
+    with open(inbox, "a") as f:
+        f.write(
+            f"{when}\tworkers\tENFORCE\tENFORCE-SILENT\tWHY:NO-PASS\t!!! no finished enforce pass for "
+            f"{(now - last) / 60:.0f}min while {len(running)} workers run: token and wall limits are NOT enforced "
+            "-> MAIN: run bin/main-ops/board --enforce; journalctl --user -u mdaai-watchdog\tbin/main-ops/watchdog\n"
+        )
+    said.write_text(str(last))
+
+
+def worker_limit_findings(root, now):
+    if not (root / "state/rules/WORKER-LIMITS").is_file():
+        return []
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "board"), "--enforce", "--no-inbox"],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    findings = []
+    for line in out.splitlines():
+        kind, _, rest = line.partition(" ")
+        ident, _, why = rest.partition(" ")
+        if kind == "EXTENDED" and ident:
+            findings.append(
+                Finding(
+                    f"workers/extend/{escaped(ident)}/{int(now)}",
+                    "workers",
+                    escaped(ident),
+                    "EXTEND",
+                    why[:200],
+                    "WHY:PROGRESSING",
+                    "bin/main-ops/board",
+                    generation=str(int(now)),
+                    observed=now,
+                )
+            )
+        if kind == "STOPPED" and ident:
+            code, _, ev = why.partition(" ")
+            findings.append(
+                Finding(
+                    f"workers/stop/{escaped(ident)}/{int(now)}",
+                    "workers",
+                    escaped(ident),
+                    "WORKERSTOP",
+                    (ev + " -> MAIN: recut smaller / cheaper lane / abandon")[:200],
+                    code,
+                    "bin/main-ops/board",
+                    generation=str(int(now)),
+                    observed=now,
+                )
+            )
+    return findings
+
+
+def _extlanehang_cli_model(model, root, wid):
+    m = str(model or "").strip().lower()
+    if m in ("sonnet", "opus", "haiku"):
+        return m
+    if not m or m.startswith("claude-"):
+        try:
+            txt = (root / "state/workers" / f"{wid}.run.sh").read_text(errors="replace")
+            hit = re.search(
+                r"^#\s*ROUTE\s+extlane-claude\b[^\n]*\bCLI model\s+(sonnet|opus|haiku)\b",
+                txt,
+                re.MULTILINE,
+            )
+            if hit:
+                return hit.group(1)
+        except OSError:
+            pass
+    if m.startswith("claude-sonnet-"):
+        return "sonnet"
+    if m.startswith("claude-opus-"):
+        return "opus"
+    if m.startswith("claude-haiku-"):
+        return "haiku"
+    return None
+
+
+def _first_line(*streams, limit=90):
+    for s in streams:
+        for ln in (s or "").splitlines():
+            clean = " ".join(ln.split())
+            if clean:
+                return clean[:limit]
+    return ""
+
+
+def extlanehang_findings(root, now, rows=None):
+    if os.environ.get("WATCHDOG_EXTLANEHANG", "1") == "0":
+        return []
+    here = Path(__file__).resolve().parent
+    if rows is None:
+        try:
+            if os.environ.get("WATCHDOG_EXTLANEHANG_ROWS"):
+                rows = json.loads(Path(os.environ["WATCHDOG_EXTLANEHANG_ROWS"]).read_text())
+            else:
+                sys.path.insert(0, str(here))
+                import worker_telemetry as wt
+
+                rows = wt.evaluate(root=root)
+        except Exception:
+            return []
+    dry = os.environ.get("WATCHDOG_EXTLANEHANG_DRY") == "1"
+    stop_cmd = os.environ.get("WATCHDOG_EXTLANEHANG_STOP") or str(here / "worker-stop")
+    launch_cmd = os.environ.get("WATCHDOG_EXTLANEHANG_LAUNCH") or str(here / "claude-worker.sh")
+    markers = root / "state/watchdog/extlanehang"
+    findings = []
+    for r in rows:
+        wid = str(r.get("id") or "")
+        route = r.get("route") or (
+            "extlane"
+            if r.get("lane") == "extlane" and (root / "state/workers" / f"{wid}.slot").exists()
+            else "-"
+        )
+        idle = r.get("idle_min")
+        if not wid or route != "extlane" or r.get("calls") != 0 or idle is None or idle < 5:
+            continue
+        model = _extlanehang_cli_model(r.get("model"), root, wid)
+        if not model:
+            continue
+        marker = markers / escaped(wid)
+        if marker.exists():
+            continue
+        brief = r.get("brief") or str(root / "state/workers" / f"{wid}.brief.md")
+        cwd = r.get("cwd") or str(root)
+        evidence = "relaunched cli"
+        if not dry:
+            markers.mkdir(parents=True, exist_ok=True)
+            marker.write_text(
+                f"{int(now)}\n"
+            )
+            stop_err = None
+            try:
+                sr = subprocess.run(
+                    [stop_cmd, wid],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                )
+                if sr.returncode != 0:
+                    first = _first_line(sr.stdout, sr.stderr)
+                    stop_err = f"relaunch FAILED stop rc={sr.returncode}" + (
+                        f" {first}" if first else ""
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                first = _first_line(str(exc))
+                stop_err = f"relaunch FAILED stop {type(exc).__name__}" + (
+                    f" {first}" if first else ""
+                )
+            if stop_err:
+                evidence = stop_err
+            else:
+                try:
+                    lr = subprocess.run(
+                        [launch_cmd, wid, model, brief, cwd],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        check=False,
+                        stdin=subprocess.DEVNULL,
+                        env=dict(os.environ, CLAUDE_CLI="1", MDAAI_ROOT=str(root)),
+                    )
+                    if lr.returncode != 0:
+                        first = _first_line(lr.stdout, lr.stderr)
+                        evidence = f"relaunch FAILED rc={lr.returncode}" + (
+                            f" {first}" if first else ""
+                        )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    first = _first_line(str(exc))
+                    evidence = f"relaunch FAILED {type(exc).__name__}" + (
+                        f" {first}" if first else ""
+                    )
+        findings.append(
+            Finding(
+                f"extlanehang/{escaped(wid)}",
+                "extlanehang",
+                escaped(wid),
+                "EXTLANEHANG",
+                evidence,
+                "-",
+                "bin/main-ops/watchdog",
+                generation="1",
+                observed=now,
+            )
+        )
+    return findings
+
+
+def idle5_findings(root, now):
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "board"), "--idle5", "--cap", "--hang"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    slot = int(now // 300)
+    findings = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == "HANG":
+            stage, ident = parts[3], escaped(parts[1])
+            ev = line.split(None, 4)[4] if len(parts) > 4 else "-"
+            if (
+                parts[1].startswith("bg:")
+                and WATCHER.search(parts[1])
+                and ev.startswith("log silent")
+            ):
+                continue
+            gen = "warn" if stage == "WARN" else f"decide{int(now // 600)}"
+            findings.append(
+                Finding(
+                    f"hang/{ident}/{stage.lower()}",
+                    "hang",
+                    ident,
+                    "HANG",
+                    (
+                        f"no progress {parts[2]}m: {ev}"
+                        + (" -> MAIN decides: salvage/stop/kick" if stage != "WARN" else "")
+                    )[:200],
+                    f"WHY:{'HANG10' if stage == 'WARN' else 'HANG20'}",
+                    "bin/main-ops/board",
+                    generation=gen,
+                    observed=now,
+                )
+            )
+        elif len(parts) >= 4 and parts[0] == "WAIT":
+            findings.append(
+                Finding(
+                    f"bgwait/{escaped(parts[1])}/{int(now // 1800)}",
+                    "bgwait",
+                    escaped(parts[1]),
+                    "WAIT",
+                    " ".join(parts[2:])[:200],
+                    "-",
+                    "bin/main-ops/board",
+                    generation=str(int(now // 1800)),
+                    observed=now,
+                )
+            )
+        elif len(parts) >= 3 and parts[0] == "IDLE5":
+            findings.append(
+                Finding(
+                    f"idle5/{escaped(parts[1])}/{slot}",
+                    "idle5",
+                    escaped(parts[1]),
+                    "IDLE5",
+                    f"idle {parts[2]}m",
+                    "-",
+                    "bin/main-ops/board",
+                    generation=str(slot),
+                    observed=now,
+                )
+            )
+        elif len(parts) >= 2 and parts[0] in ("CAPIDLE", "HOSTIDLE"):
+            is_mac = parts[1] == "mac"
+            findings.append(
+                Finding(
+                    f"capidle/{escaped(parts[1])}/{slot}",
+                    "capidle",
+                    escaped(parts[1]),
+                    "HOSTIDLE" if is_mac else "CAPIDLE",
+                    (
+                        " ".join(parts[2:])
+                        or ("main Mac free: feed it now (mac-queue)" if is_mac else "")
+                    )[:100],
+                    "WHY:HOSTIDLE" if is_mac else "-",
+                    "bin/main-ops/board",
+                    generation=str(slot),
+                    observed=now,
+                )
+            )
+        elif len(parts) >= 2 and parts[0] == "MACOFFLINE":
+            findings.append(
+                Finding(
+                    f"macoffline/{slot}",
+                    "mac",
+                    "main-mac",
+                    "MACOFFLINE",
+                    (" ".join(parts[2:]) or "main Mac unreachable")[:120],
+                    "WHY:MAC-OFFLINE",
+                    "bin/main-ops/board",
+                    generation=str(slot),
+                    observed=now,
+                )
+            )
+    return findings
+
+
+def stophang_recover(root, units, now, stop=None, idle=180):
+    W = root / "state/workers"
+    done = []
+    for unit, st in sorted(units.items()):
+        m = re.fullmatch(r"mdaai-w-(.+)\.service", unit)
+        if not m or st not in ACTIVE:
+            continue
+        wid = m.group(1)
+        ev, res = W / f"{wid}.events.jsonl", W / f"{wid}.result"
+        if (
+            not ID.fullmatch(wid)
+            or res.exists()
+            or not ev.is_file()
+            or now - ev.stat().st_mtime < idle
+        ):
+            continue
+        last = None
+        try:
+            with open(ev, errors="replace") as fh:
+                for raw in fh:
+                    if '"assistant"' not in raw:
+                        continue
+                    try:
+                        e = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if e.get("type") != "assistant":
+                        continue
+                    texts = [
+                        b.get("text", "")
+                        for b in (e.get("message") or {}).get("content") or []
+                        if isinstance(b, dict)
+                        and b.get("type") == "text"
+                        and b.get("text", "").strip()
+                    ]
+                    if texts:
+                        last = texts[-1].strip()
+        except OSError:
+            continue
+        if not last:
+            continue
+        line = next((l.strip() for l in reversed(last.splitlines()) if l.strip()), "")
+        if not re.match(rf"(DID|DIDNT) {re.escape(wid)}(\s|$)", line):
+            continue
+        line = line + " (result recovered by watchdog: stop-hook hang)"
+        atomic_write(res, line + "\n")
+        try:
+            with open(root / "state/inbox/inbox.tsv", "a") as fh:
+                fh.write(
+                    "%s\thelper\t%s\t%s\t-\t%s\t%s\n"
+                    % (
+                        datetime.fromtimestamp(now, LOCAL_TZ).strftime("%F %T"),
+                        wid,
+                        line.split()[0],
+                        line[:120].replace("\t", " "),
+                        res,
+                    )
+                )
+        except OSError:
+            pass
+        if stop:
+            stop(unit)
+        done.append(wid)
+    return done
+
+
+def _stop_unit(unit):
+    command("systemctl", "--user", "stop", unit)
+
+
+def lockhog_findings(root, now):
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "lockhog")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    findings = []
+    slot = int(now // 1800)
+    for line in out.splitlines():
+        m = re.match(r"LOCKHOG (\S+) held (\d+) by (\S+) waiters=(\d+)", line)
+        if m:
+            name = escaped(os.path.basename(m.group(1)))
+            findings.append(
+                Finding(
+                    f"lockhog/{name}/{slot}",
+                    "lockhog",
+                    name,
+                    "LOCKHOG",
+                    line[8:][:150],
+                    "WHY:LOCKHOG",
+                    "bin/main-ops/lockhog",
+                    generation=str(slot),
+                    observed=now,
+                )
+            )
+    return findings
+
+
+def unfiled_findings(root, now):
+    if not (root / "private/chat").is_dir():
+        return []
+    try:
+        out = subprocess.run(
+            [
+                str(Path(__file__).resolve().parent / "handover-gate"),
+                "--unfiled",
+                "--alarm",
+                "--mark",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    findings = []
+    for line in out.splitlines():
+        kind, _, rest = line.partition(" ")
+        key = rest.split(" ", 1)[0] if rest else ""
+        if kind == "UNFILED" and re.fullmatch(r"[0-9a-f]{12}", key):
+            findings.append(
+                Finding(
+                    f"chat/unfiled/{key}/{int(now)}",
+                    "chat",
+                    f"unfiled-{key}",
+                    "UNFILED",
+                    f"owner msg {key} unfiled >10m: file in private/orders or private/chat/FILED.tsv",
+                    "WHY:UNFILED",
+                    "bin/main-ops/handover-gate --unfiled",
+                    generation=str(int(now)),
+                    observed=now,
+                )
+            )
+    return findings
+
+
+def mac_stall_findings(now):
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "mac-queue"), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+        ).stdout
+        queue = json.loads(out)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+    stall, waiters = queue.get("stall_s"), queue.get("waiters") or []
+    if not stall or not waiters:
+        return []
+    first = escaped(str(waiters[0].get("card", "?")))
+    start = int(now - stall)
+    return [
+        Finding(
+            f"macstall/{start}",
+            "mac",
+            first,
+            "HOSTSTALL",
+            f"{stall // MINUTE}m",
+            "WHY:HOSTSTALL",
+            f"{len(waiters)} waiting",
+            generation=str(start),
+            observed=start,
+        )
+    ]
+
+
+_LEDGER = {}
+
+
+def ledger_closed(state, ident):
+    path = state / "cards/LEDGER.tsv"
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return False
+    if _LEDGER.get("mtime") != mtime:
+        rows = {}
+        for line in path.read_text(errors="replace").splitlines():
+            if line and not line.startswith("#"):
+                p = line.split("\t")
+                if len(p) > 1:
+                    rows[p[0]] = p[1]
+        _LEDGER.update(mtime=mtime, rows=rows)
+    rows = _LEDGER["rows"]
+    st = rows.get(ident) or rows.get(ident.split(".")[0])
+    return st in ("ABANDONED", "DONE", "LANDED", "SUPERSEDED", "OLD", "HOLD")
+
+
+def keeper_summary(findings, pending):
+    dead = [escaped(f.ident) for f in findings if f.code == "WHY:DEAD"]
+    stalled = [escaped(f.ident) for f in findings if f.status == "STALL"]
+    return f"Watchdog dead {describe(dead)} | stalled {describe(stalled)} | pending {describe(pending)}."
+
+
+def worker_activity(previous, tree, generation, now):
+    last = now
+    if previous and previous["generation"] == generation:
+        before = previous["ticks"]
+        if all(ticks <= before.get(identity, 0) for identity, ticks in tree.items()):
+            last = previous["last"]
+    return {"generation": generation, "ticks": tree, "last": last}
+
+
+def atomic_write(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def worker_result(path, message):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            os.fchmod(stream.fileno(), 0o644)
+            stream.write(message)
+            stream.flush()
+            if path.exists() and not nonempty(path):
+                os.replace(tmp, path)
+            else:
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    return False
+        finally:
+            tmp.unlink(missing_ok=True)
+    return True
+
+
+def orphan_bg_findings(units, now):
+    out = []
+    for name, state in sorted(units.items()):
+        if not name.startswith("mdaai-bg-") or state not in ACTIVE:
+            continue
+        ident = name.removeprefix("mdaai-bg-").removesuffix(".service")
+        parents = [
+            f"mdaai-w-{ident[:i]}.service" for i in range(len(ident)) if ident[i] == "-" and i
+        ]
+        if any(units.get(p) in ACTIVE for p in parents):
+            continue
+        shown = command("systemctl", "--user", "show", "-p", "WorkingDirectory", "--value", name)
+        cwd = shown.stdout.strip().lstrip("!-")
+        if shown.returncode or not cwd or os.path.exists(cwd):
+            continue
+        out.append(
+            Finding(
+                f"orphanbg/{name}/{int(now // 3600)}",
+                "ORPHAN-BG",
+                name,
+                "WARN",
+                "parent inactive, cwd gone",
+                "WHY:ORPHAN",
+                generation=str(int(now // 3600)),
+                observed=now,
+            )
+        )
+    return out
+
+
+class Watchdog:
+    def __init__(self, root, worktrees, host, now, transcripts=None):
+        self.root = root
+        self.state = root / "state"
+        self.worktrees = worktrees
+        self.host = host
+        self.now = now
+        self.transcripts = transcripts
+        self.inbox = self.state / "inbox/inbox.tsv"
+        self.statefile = self.state / "watchdog/state.json"
+
+    def scan(self, memory):
+        units = self.host.units()
+        cards, workers = self.host.processes()
+        findings, launched = [], set(cards) | set(workers)
+        busy = bool(cards) or any(workers.values())
+        busy |= any(state in ACTIVE for state in units.values())
+        worker_samples = {}
+        for kind, dir_name, suffix in (
+            ("helper", "workers", ".run.sh"),
+            ("card", "jobs", ".launch.log"),
+        ):
+            directory = self.state / dir_name
+            for marker in sorted(directory.glob(f"*{suffix}")):
+                ident = marker.name.removesuffix(suffix)
+                if not ID.fullmatch(ident):
+                    continue
+                stat = file_stat(marker)
+                if not stat:
+                    continue
+                base = ident.removesuffix(".r2") if kind == "card" else ident
+                launched.add(base)
+                if self.now - stat.st_mtime > LAUNCH_WINDOW:
+                    continue
+                key = f"{kind}/{ident}"
+                generation = f"{stat.st_ino}:{stat.st_mtime_ns}"
+                result = directory / f"{ident}.result"
+                out = self.worktrees / "_out" / ident
+                line = f"DIDNT {ident} WHY:DEAD (watchdog)\n"
+                if nonempty(result):
+                    if kind != "helper" or not synthetic_result(result, line):
+                        continue
+                if kind == "card":
+                    if nonempty(out / "result"):
+                        continue
+                    live = base in cards
+                    cwd = self.worktrees / base
+                else:
+                    tree = workers.get(ident, {})
+                    unit_state = units.get(f"mdaai-w-{ident}.service")
+                    live = unit_state in ACTIVE if unit_state is not None else bool(tree)
+                if not live and ledger_closed(self.state, base):
+                    continue
+                if not live:
+                    if self.now - stat.st_mtime < MINUTE:
+                        continue
+                    findings.append(
+                        Finding(
+                            f"dead/{key}",
+                            kind,
+                            ident,
+                            "DIDNT",
+                            line.strip() if kind == "helper" else "-",
+                            "WHY:DEAD",
+                            str(result.relative_to(self.root)) if kind == "helper" else "-",
+                            result if kind == "helper" else None,
+                            generation,
+                            stat.st_mtime,
+                        )
+                    )
+                    continue
+                if kind == "card":
+                    last = max(
+                        stat.st_mtime,
+                        modified(directory / f"{ident}.log"),
+                        latest_change(out),
+                        latest_change(cwd, self.state),
+                    )
+                elif tree:
+                    sample = worker_activity(
+                        memory.get("worker_cpu", {}).get(ident), tree, generation, self.now
+                    )
+                    worker_samples[ident] = sample
+                    last = sample["last"]
+                else:
+                    continue
+                age = int((self.now - last) // MINUTE)
+                if age >= 30:
+                    findings.append(
+                        Finding(
+                            f"stall/{key}",
+                            kind,
+                            ident,
+                            "STALL",
+                            f"{age}m",
+                            generation=generation,
+                            observed=stat.st_mtime,
+                        )
+                    )
+
+        since = memory.get("last_scan", self.now - 5 * MINUTE)
+        failed = self.host.failed_bg(since)
+        failed.update(
+            name
+            for name, state in units.items()
+            if name.startswith("mdaai-bg-") and state == "failed"
+        )
+        reported = tail(self.state / "inbox/inbox.tsv", 4 << 20) if failed else b""
+        watchers = self.watcher_findings(units, memory)
+        findings.extend(watchers)
+        told = {finding.ident for finding in watchers}
+        for name in sorted(failed):
+            ident = name.removeprefix("mdaai-bg-").removesuffix(".service")
+            if ident in told:
+                continue
+            if f"\tbg\t{ident}\tDIDNT\trc=".encode() in reported:
+                continue
+            log = modified(self.state / "out" / f"bg-{ident}.log") if ID.fullmatch(ident) else 0
+            findings.append(
+                Finding(
+                    f"failed/{name}",
+                    "bg",
+                    ident,
+                    "DIDNT",
+                    "failed unit",
+                    "WHY:FAILED",
+                    generation=str(log),
+                    observed=log,
+                )
+            )
+        findings.extend(orphan_bg_findings(units, self.now))
+        findings.extend(mac_idle_findings(self.now))
+        findings.extend(mac_stall_findings(self.now))
+        findings.sort(key=lambda finding: finding.observed, reverse=True)
+        pending = pending_work(self.state, launched, self.worktrees)
+        idle_since = None if busy or not pending else memory.get("idle_since")
+        if not busy and pending:
+            if idle_since is None:
+                idle_since = self.now
+            idle = (self.now - idle_since) // MINUTE
+            if idle >= 15:
+                findings.append(Finding("idle/15", "watchdog", "15m", "IDLE", describe(pending)))
+            if idle >= 60:
+                findings.append(Finding("idle/60", "watchdog", "60m", "IDLE", "HARD"))
+        return findings, pending, idle_since, worker_samples
+
+    def stopped(self, job, entry):
+        if tail(self.state / f"out/bg-{job}.end", 256).startswith(b"rc=0 "):
+            return True
+        stem = WATCHER.sub("", job)
+        names = {f"{name}.stop" for name in (job, stem, stem.lower())} | set(entry.get("stops", ()))
+        since = entry.get("first", entry["seen"] - 60 * MINUTE)
+        return any(
+            modified(path) >= since
+            for name in names
+            for pattern in (name, f"*/{name}")
+            for path in (self.state / "out").glob(pattern)
+        )
+
+    @staticmethod
+    def replaced(job, known, running):
+        base, number = watcher_line(job)
+        return any(
+            watcher_line(other)[0] == base
+            and watcher_line(other)[1] > number
+            and known[other]["first"] >= known[job]["seen"] - 10 * MINUTE
+            for other in running
+        )
+
+    def watcher_findings(self, units, memory):
+        known = memory.setdefault("watchers", {})
+        running = {}
+        jobs = set(known)
+        for name, state in units.items():
+            job = name.removeprefix("mdaai-bg-").removesuffix(".service")
+            if name.startswith("mdaai-bg-") and ID.fullmatch(job) and WATCHER.search(job):
+                jobs.add(job)
+                if state in ACTIVE:
+                    running[job] = name
+        for job, name in running.items():
+            entry = known.setdefault(job, {})
+            if "first" not in entry or entry.pop("gone", False):
+                entry["first"] = self.now
+                entry["stops"] = self.host.unit_stop_names(name)
+            entry["seen"] = self.now
+        today = datetime.fromtimestamp(self.now, LOCAL_TZ).strftime("%Y-%m-%d")
+        findings = []
+        for job in sorted(jobs):
+            entry = known.setdefault(job, {"seen": self.now})
+            problem = None
+            if job in running:
+                cpu = self.host.unit_cpu(running[job])
+                if cpu is None or cpu != entry.get("cpu"):
+                    entry["cpu"], entry["since"] = cpu, self.now
+                elif self.now - entry["since"] >= 30 * MINUTE:
+                    idle = int((self.now - entry["since"]) // MINUTE)
+                    problem = f"watcher used no processor time for {idle}m, unit still running"
+            elif (
+                self.stopped(job, entry)
+                or self.replaced(job, known, running)
+                or self.now - entry["seen"] > 7 * 24 * 60 * MINUTE
+            ):
+                del known[job]
+                continue
+            else:
+                entry.pop("cpu", None)
+                entry["gone"] = True
+                problem = "watcher unit ended without a stop file"
+            if problem and entry.get("told") != today:
+                entry["told"] = today
+                findings.append(
+                    Finding(
+                        f"watcher/{job}/{today}",
+                        "bg",
+                        job,
+                        "WATCHER",
+                        problem,
+                        "WHY:WATCHER",
+                        f"state/out/bg-{job}.log",
+                        generation=today,
+                        observed=self.now,
+                    )
+                )
+        return findings
+
+    def main_deaf(self, findings, memory):
+        quiet = self.now - (modified(self.state / "main/heartbeat") or self.now)
+        if self.transcripts:
+            sid = tail(self.state / "main/session-id", 64).decode(errors="replace").strip()
+            if ID.fullmatch(sid):
+                quiet = self.now - (modified(self.transcripts / f"{sid}.jsonl") or self.now)
+        missing = quiet > 5 * MINUTE and main_bell_missing()
+        streak = memory.get("nobell", 0) + 1 if missing else 0
+        memory["nobell"] = streak
+        if streak >= 2:
+            return "MAIN has no bell: start bin/main-ops/inbox-wait --every 300 --max-lines 20 (run_in_background)"
+        unread = unread_age(self.state, self.now)
+        if unread > 10 * MINUTE:
+            return "inbox unread over 10m"
+        heartbeat = modified(self.state / "main/heartbeat")
+        if self.transcripts:
+            session = tail(self.state / "main/session-id", 64).decode(errors="replace").strip()
+            if ID.fullmatch(session):
+                heartbeat = modified(self.transcripts / f"{session}.jsonl") or heartbeat
+        alerts = memory.get("alerts", {})
+        new_findings = any(alerts.get(f.key) != f.generation for f in findings)
+        if (
+            (new_findings or (unread and findings))
+            and heartbeat
+            and self.now - heartbeat > 15 * MINUTE
+        ):
+            return "MAIN idle over 15m"
+        return None
+
+    def publish(self, finding, memory):
+        self.inbox.parent.mkdir(parents=True, exist_ok=True)
+        if finding.result:
+            expected = finding.evidence + "\n"
+            if nonempty(finding.result):
+                if not synthetic_result(finding.result, expected):
+                    return False
+            elif not worker_result(finding.result, expected):
+                return False
+        stamp = datetime.fromtimestamp(self.now, LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        row = (
+            "\t".join(
+                (
+                    stamp,
+                    finding.kind,
+                    escaped(finding.ident),
+                    finding.status,
+                    finding.code,
+                    finding.evidence[:120],
+                    finding.detail,
+                )
+            )
+            + "\n"
+        )
+        memory.setdefault("outbox", []).append([finding.key, finding.generation, row])
+        return True
+
+    def flush(self, memory):
+        rows = memory.get("outbox")
+        if not rows:
+            return
+        fd = os.open(self.inbox.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with self.inbox.open("a+b") as stream:
+                if "offset" not in memory:
+                    memory["offset"] = stream.seek(0, os.SEEK_END)
+                    atomic_write(self.statefile, json.dumps(memory) + "\n")
+                stream.seek(memory["offset"])
+                remaining = {row.encode() for _, _, row in rows}
+                while remaining:
+                    row = stream.readline()
+                    if not row:
+                        break
+                    remaining.discard(row)
+                stream.seek(0, os.SEEK_END)
+                if stream.tell():
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) != b"\n":
+                        stream.write(b"\n")
+                for key, generation, row in rows:
+                    if row.encode() in remaining:
+                        stream.write(row.encode())
+                    memory["alerts"][key] = generation
+                stream.flush()
+                os.fsync(stream.fileno())
+            del memory["outbox"]
+            del memory["offset"]
+            atomic_write(self.statefile, json.dumps(memory) + "\n")
+        finally:
+            os.close(fd)
+
+    def run(self, dry_run=False, summary=False):
+        paused = (self.state / "rules/REST").exists()
+        if paused and summary:
+            print("Watchdog paused by REST.")
+        if paused and (dry_run or summary or not self.statefile.exists()):
+            return
+        if dry_run or summary:
+            self.evaluate(dry_run, summary)
+            return
+        self.statefile.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.statefile.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if (self.state / "rules/REST").exists():
+                memory = json.loads(self.statefile.read_text()) if self.statefile.exists() else {}
+                if memory.get("idle_since") is not None or memory.get("worker_cpu"):
+                    memory["idle_since"] = None
+                    memory.pop("worker_cpu", None)
+                    atomic_write(self.statefile, json.dumps(memory) + "\n")
+            else:
+                self.evaluate(False, False)
+        finally:
+            os.close(fd)
+
+    def evaluate(self, dry_run, summary):
+        memory = json.loads(self.statefile.read_text()) if self.statefile.exists() else {}
+        if not dry_run and not summary and memory.get("outbox"):
+            self.flush(memory)
+        limit_findings = []
+        if not dry_run and not summary:
+            enforce_silent(self.root, self.now)
+            limit_findings = worker_limit_findings(self.root, self.now)
+            for finding in limit_findings:
+                if self.publish(finding, memory):
+                    print(finding.display())
+            self.flush(memory)
+        findings, pending, idle_since, worker_samples = self.scan(memory)
+        findings.extend(limit_findings)
+        if summary:
+            print(keeper_summary(findings, pending))
+            return
+        if not dry_run and not summary:
+            findings.extend(live_alarm_findings(self.root, self.now))
+            findings.extend(unfiled_findings(self.root, self.now))
+            findings.extend(cardwait_findings(self.root, self.now))
+            findings.extend(okwait_findings(self.root, self.now))
+            findings.extend(githyg_findings(self.root, self.now))
+            findings.extend(enforce_findings(self.root, self.now))
+            findings.extend(idle_findings(self.root, self.now))
+            findings.extend(progress_findings(self.root, self.now))
+            findings.extend(extlanehang_findings(self.root, self.now))
+            findings.extend(idle5_findings(self.root, self.now))
+            findings.extend(lockhog_findings(self.root, self.now))
+            try:
+                stophang_recover(self.root, self.host.units(), self.now, _stop_unit)
+            except Exception:
+                pass
+        reason = self.main_deaf(findings, memory)
+        wake = reason and self.now - memory.get("wake_at", float("-inf")) >= 10 * MINUTE
+        if dry_run:
+            for finding in findings:
+                print(finding.display())
+            print(keeper_summary(findings, pending))
+            if wake and self.host.owner_allows_wake():
+                print(f"WATCHDOG would wake MAIN ({reason}).")
+            return
+
+        previous = json.dumps(memory, sort_keys=True)
+        active = {f.key: f.generation for f in findings}
+        memory["alerts"] = {
+            key: generation
+            for key, generation in memory.get("alerts", {}).items()
+            if active.get(key) == generation
+        }
+        memory["idle_since"] = idle_since
+        memory["worker_cpu"] = worker_samples
+        memory["last_scan"] = self.now
+        published = [
+            finding
+            for finding in findings
+            if finding.key not in memory["alerts"] and self.publish(finding, memory)
+        ]
+        self.flush(memory)
+        for finding in published:
+            print(finding.display())
+        if wake and not (self.state / "rules/REST").exists():
+            clock = datetime.fromtimestamp(self.now, LOCAL_TZ).strftime("%H:%M")
+            context = describe([f.display() for f in published or findings], limit=4)
+            line = f"WATCHDOG {clock}: {reason}"
+            if findings:
+                line += f" | {context}"
+            line += ". Act now."
+            if self.host.wake(f"<system-reminder>{line}</system-reminder>"):
+                memory["wake_at"] = self.now
+                print(line)
+        if json.dumps(memory, sort_keys=True) != previous:
+            atomic_write(self.statefile, json.dumps(memory) + "\n")
+
+
+def main():
+    os.umask(0o022)
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--dry-run", action="store_true")
+    modes.add_argument("--summary", action="store_true")
+    parser.add_argument(
+        "--pending-selftest", metavar="STATEDIR", help="print pending list and exit"
+    )
+    parser.add_argument("--now", type=float, help="epoch override for --pending-selftest")
+    parser.add_argument(
+        "--orphan-selftest", action="store_true", help="print ORPHAN-BG findings and exit"
+    )
+    parser.add_argument(
+        "--extlanehang-selftest", metavar="ROOT", help="run the EXTLANEHANG pass on ROOT and exit"
+    )
+    args = parser.parse_args()
+    if args.extlanehang_selftest:
+        for f in extlanehang_findings(Path(args.extlanehang_selftest), args.now or time.time()):
+            print(f.display())
+        return 0
+    if args.orphan_selftest:
+        units = Host(Path(".")).units()
+        for f in orphan_bg_findings(units, args.now or time.time()):
+            print(f.kind, f.ident, f.code, f.evidence)
+        return 0
+    if args.pending_selftest:
+        state = Path(args.pending_selftest)
+        print("\n".join(pending_work(state, set(), state / "wt", args.now)))
+        return 0
+    try:
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        config = config_home / "systemd/user/mdaai-watchdog.json"
+        settings = json.loads(config.read_text()) if config.is_file() else {}
+        root = Path(
+            os.environ.get("MDAAI_ROOT")
+            or settings.get("root")
+            or Path(__file__).resolve().parents[2]
+        ).resolve()
+        worktrees = Path(
+            os.environ.get("MDAAI_WATCHDOG_WORKTREES") or settings.get("worktrees") or root.parent
+        ).resolve()
+        transcripts = Path(
+            os.environ.get("MDAAI_TRANSCRIPTS")
+            or Path.home() / ".claude/projects" / re.sub(r"[^a-zA-Z0-9-]", "-", str(root))
+        )
+        Watchdog(root, worktrees, Host(root), time.time(), transcripts).run(
+            args.dry_run, args.summary
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(
+            f"watchdog: {type(error).__name__}: {json.dumps(str(error), ensure_ascii=True)}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

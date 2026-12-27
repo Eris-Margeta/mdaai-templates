@@ -1,0 +1,5 @@
+[Unit]
+Description=mdaai alarms of the test machines
+[Service]
+Type=oneshot
+ExecStart=/opt/mdaai/hq/bin/main-ops/ci-tools-alarm

@@ -1,0 +1,24 @@
+#!/bin/bash
+# ci-tools-alarm: posts an inbox alarm when a test runner reports that its tools are broken.
+# It reads the alarm file on this machine and on the other runner machines.
+# Without it, a runner can quietly stop taking jobs while checks wait for it.
+R=/opt/mdaai/hq
+K=${FLEET_SSH_KEY:-~/.ssh/id_ed25519}
+M=$R/state/inbox/.ci-tools-alarm-last
+f=$({
+  cat /var/tmp/ci-tools-alarm 2>/dev/null
+  ssh -i $K -o BatchMode=yes -o ConnectTimeout=10 user@192.0.2.2 'cat /var/tmp/ci-tools-alarm 2>/dev/null'
+  ssh -i $K -o BatchMode=yes -o ConnectTimeout=10 user@192.0.2.3 'cat /var/tmp/ci-tools-alarm 2>/dev/null'
+})
+[ -z "$f" ] && {
+  rm -f "$M"; exit 0
+}
+last=$(stat -c %Y "$M" 2>/dev/null || echo 0)
+[ $(($(date +%s) - last)) -lt 1800 ] && exit 0
+touch "$M"
+(
+  flock 9
+  printf '%s\n' "$f" | while read -r l; do
+    printf '%s\thelper\tCI-TOOLS\tALARM\t-\trunner tool manifest check failed, runner takes no jobs: %s\t-\n' "$(TZ=${TZ:-UTC} date '+%F %T')" "$l" >>$R/state/inbox/inbox.tsv
+  done
+) 9>$R/state/inbox/.bg.lock

@@ -1,0 +1,1014 @@
+#!/usr/bin/env python3
+# stopped-cards: Every card that stopped and that nobody works on, with the command that resumes it.
+"""stopped-cards: every card that stopped and that nobody is working on, with the command that moves it.
+
+  stopped-cards                 one pass: write state/out/stopped-cards/LIST.tsv (+ cmd/<card>.sh), print the list, send one
+                                inbox line per card after 10 minutes and one more after 60
+  stopped-cards --print         the same list, nothing written, nothing sent, nothing started
+  stopped-cards --replay <day> [--against <cards.tsv of lost-time>]
+                                what this program would have named on that day -> state/out/stopped-cards/REPLAY-<day>.tsv
+  stopped-cards --install       user timer mdaai-stopped-cards (every 2 minutes), prints the row for state/fleet/REGISTRY.md
+
+Stopped = the last event of the card and all its rounds is DIDNT, WORKERSTOP, LANDFAIL, FIXFAIL or BAD2 (every stop autoland
+reports counts), and there is no running worker, judge or landing, no newer round, no open autoland step, and the card is
+not landed, done, superseded by another card, abandoned or held.
+
+Classes:
+  AGAIN     INFRA, TOOL, a git lock, a refused start: the same step may run once more; the second time it is MAIN's
+  CONTINUE  a limit stopped the worker and the branch has commits: next round in the same worktree
+  BASE      the finish check is red with the same message in another card of the repo: wait until the base moved, check again
+  FILES     another card holds its files: wait until that card is closed, check again
+  MAIN      SPEC, OWN, GRANT and every other reason: a decision
+
+A finished card behind a hold file (hold-age) older than 60 minutes: one line with the command that releases it, again
+every 3 hours, one card per pass. HOLD-UNTIL: <valid future date or live card> is silent until over or dead; any other
+event, unknown card or impossible date: daily.
+
+It only prints and reports. With state/rules/STOPPED-AUTO = `on` (default: no file = off) a command of AGAIN, CONTINUE, BASE or
+FILES that is ready is started after 5 minutes, the same step of a card at most once: the start is written down before it happens.
+A source that cannot be read is an ALARM (rc 2, first line of the list, one inbox line): it never reads as "nothing waits",
+and nothing is started in that pass.
+Test hooks: STOPPED_ROOT, STOPPED_NOW, STOPPED_UNITS (file with unit names), STOPPED_START (command instead of systemd-run),
+STOPPED_UNMERGED (command instead of autoland --unmerged), STOPPED_BASE_TIME (epoch), STOPPED_UNIT_DIR, STOPPED_SYSTEMCTL."""
+
+import calendar
+import collections
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+os.environ.setdefault("TZ", "UTC")
+time.tzset()
+HERE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("STOPPED_ROOT") or HERE.parents[1])
+STATE = ROOT / "state"
+WORKERS = STATE / "workers"
+AUTO = STATE / "autoland"
+OUT = STATE / "out/stopped-cards"
+NOW = float(os.environ.get("STOPPED_NOW") or time.time())
+MIN = 60
+WINDOW = 48 * 3600
+STAGES = (10, 60)
+HOLD_AFTER, HOLD_EVERY, HOLD_DAILY = 60 * MIN, 180 * MIN, 1440 * MIN
+START_AFTER = 5 * MIN
+LEDGER_MAX_AGE = 60 * MIN
+LAST_ROUND = 5
+UNIT = "mdaai-stopped-cards"
+
+CARD = re.compile(r"[A-Z]\d{4}-[A-Z0-9][A-Za-z0-9-]*")
+STOPS = {"DIDNT", "WORKERSTOP", "LANDFAIL", "FIXFAIL", "BAD2"}
+MOVES = {"DID", "LANDED", "RELAUNCH", "DONE"}
+CLOSED = {"LANDED", "DONE", "ABANDONED", "ABANDONED-UNMERGED", "HOLD", "OLD"}
+GIT_LOCK = re.compile(
+    r"index\.lock|remove the file manually|cannot lock ref|another git process|\bTRANSIENT\b|\btransient x\d"
+)
+HOLDER = re.compile(r"held by ([A-Z]\d{4}-[A-Z0-9-]+)")
+
+alarms = []
+
+
+def alarm(source, why):
+    text = "%s: %s" % (source, why)
+    if text not in alarms:
+        alarms.append(text)
+
+
+def need(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError as e:
+        alarm(rel(path), e.strerror or "not readable")
+        return ""
+
+
+def maybe(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        alarm(rel(path), e.strerror or "not readable")
+        return ""
+
+
+def rel(path):
+    try:
+        return str(Path(path).relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
+def put(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(".%s.%d" % (path.name, os.getpid()))
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def at(text):
+    try:
+        return time.mktime(time.strptime(text[:19], "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def hm(t):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+
+
+def family(cid):
+    judge = cid[0] == "J" and re.search(r"-AJ\d+$", cid)
+    stem = cid
+    while True:
+        cut = re.sub(r"-(?:(?:R|AF|ACI|AC|AJ|MF)\d+|JUDGE)$", "", stem)
+        if cut == stem or cut.count("-") < 1:
+            break
+        stem = cut
+    return "?" + stem[1:] if judge else stem
+
+
+
+
+class Event:
+    __slots__ = ("t", "id", "source", "end", "text")
+
+    def __init__(self, t, cid, source, end, text):
+        self.t, self.id, self.source, self.end, self.text = t, cid, source, end, text
+
+
+def read_events(lo, hi):
+    out, seen = collections.defaultdict(list), 0
+    first = hm(lo)
+    for line in need(STATE / "inbox/inbox.tsv").splitlines():
+        if line < first:
+            continue
+        f = line.split("\t")
+        t = at(f[0]) if len(f) > 5 else None
+        if t is None or t > hi:
+            continue
+        seen += 1
+        cid, source, end = f[2].strip('"'), f[1], f[3]
+        if source in ("bg", "hang", "stopped-cards") or not CARD.fullmatch(cid):
+            continue
+        if end in MOVES:
+            out[family(cid)].append(Event(t, cid, source, end, f[5]))
+        elif end in STOPS and source in ("helper", "workers", "autoland", "lander"):
+            if cid[0] == "J" and family(cid)[0] == "?":
+                continue
+            why = re.match(r"WHY:([A-Z0-9-]+)", f[4])
+            if source in ("autoland", "lander") and why:
+                end = why.group(1)
+            out[family(cid)].append(Event(t, cid, source, end, f[4] + " " + f[5]))
+    read_results(out, lo, hi)
+    if not seen and not alarms:
+        alarm("state/inbox/inbox.tsv", "no line in the last %d hours" % ((hi - lo) / 3600))
+    return out
+
+
+def read_results(out, lo, hi):
+    try:
+        with os.scandir(WORKERS) as it:
+            fresh = [(e.name[:-7], e.stat().st_mtime) for e in it if e.name.endswith(".result")]
+    except OSError as e:
+        alarm(rel(WORKERS), e.strerror)
+        return
+    for cid, t in fresh:
+        if not lo <= t <= hi or not CARD.fullmatch(cid) or family(cid)[0] == "?":
+            continue
+        text = maybe(WORKERS / (cid + ".result")).strip()
+        evs = out[family(cid)] if family(cid) in out else []
+        if not text.startswith("DIDNT") or any(e.id == cid and e.t >= t - 2 * MIN for e in evs):
+            continue
+        out[family(cid)] = sorted([*evs, Event(t, cid, "helper", "DIDNT", text)], key=lambda e: e.t)
+
+
+def read_ledger():
+    path = STATE / "cards/LEDGER.tsv"
+    rows = {}
+    for line in need(path).splitlines():
+        f = line.split("\t")
+        if len(f) > 6 and not line.startswith("#") and f[0] != "id":
+            rows[f[0]] = (f[1], f[3], f[6])
+    if path.exists():
+        if not rows:
+            alarm(rel(path), "no card in it")
+        elif NOW - path.stat().st_mtime > LEDGER_MAX_AGE:
+            alarm(rel(path), "not written since " + hm(path.stat().st_mtime))
+    return rows
+
+
+def first_words(text):
+    return {l.split()[0] for l in text.splitlines() if l.strip() and not l.startswith("#")}
+
+
+def read_units():
+    stub = os.environ.get("STOPPED_UNITS")
+    if stub:
+        names = need(stub).split()
+    else:
+        try:
+            r = subprocess.run(
+                "systemctl --user list-units mdaai-* --no-legend --plain --state=active,activating".split(),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if r.returncode:
+                raise OSError(0, (r.stderr.strip() or "rc=%d" % r.returncode)[:100])
+            names = [l.split()[0] for l in r.stdout.splitlines() if l.strip()]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            alarm("systemctl", getattr(e, "strerror", None) or "no answer")
+            return set()
+    busy = set()
+    for name in names:
+        m = re.match(
+            r"mdaai-(?:w|wr|relaunch|stopped|bg-land|bg-recheck)-(.+?)(?:\.service)?$", name
+        )
+        if m:
+            busy.add(family(re.sub(r"-\d{9,}$", "", m.group(1))))
+    return busy
+
+
+def read_archive():
+    out = collections.defaultdict(list)
+    folder = AUTO / "archive"
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return out
+    except OSError as e:
+        alarm(rel(folder), e.strerror)
+        return out
+    for n in names:
+        m = re.fullmatch(r"(.+)\.(\d{8}T\d{6})Z\.json", n)
+        if m:
+            t = time.strptime(m.group(2) + " UTC", "%Y%m%dT%H%M%S %Z")
+            out[family(m.group(1))].append(calendar.timegm(t))
+    return out
+
+
+def autoland_state(cid):
+    text = maybe(AUTO / (cid + ".json"))
+    if not text:
+        return {}
+    try:
+        got = json.loads(text)
+        return got if isinstance(got, dict) else {}
+    except ValueError:
+        alarm("state/autoland/%s.json" % cid, "not JSON")
+        return {}
+
+
+def members(stem, extra=()):
+    fix = ["-%s%d" % (k, i) for k in ("AF", "AC", "ACI", "MF") for i in range(1, 4)]
+    rounds = [stem] + ["%s-R%d" % (stem, i) for i in range(1, 10)]
+    ids = rounds + [stem + f for f in fix] + [r + f for r in rounds[1:4] for f in fix[:9]]
+    judges = ["J%s-AJ%d" % (r[1:], i) for r in rounds[:5] for i in range(1, 7)]
+    return list(dict.fromkeys(ids + judges + list(extra)))
+
+
+def births(paths):
+    paths, out = [p for p in paths if os.path.exists(p)], {}
+    for i in range(0, len(paths), 500):
+        try:
+            r = subprocess.run(
+                ["stat", "-c", "%W %Y %n", *paths[i : i + 500]], capture_output=True, text=True
+            )
+        except OSError as e:
+            alarm("stat", e.strerror)
+            return out
+        for line in r.stdout.splitlines():
+            b, m, p = line.split(" ", 2)
+            out[p] = (float(b) if b.isdigit() and int(b) else float(m), float(m))
+    return out
+
+
+def moves_of(stem, events, archive, ledger, hi):
+    ids = members(stem, {e.id for e in events})
+    base = str(WORKERS) + "/"
+    born = births([base + i + s for i in ids for s in (".run.sh", ".brief.md")])
+    out = [e.t for e in events if e.end in MOVES] + archive.get(stem, [])
+    for i in ids:
+        run = born.get(base + i + ".run.sh")
+        brief = born.get(base + i + ".brief.md")
+        if run:
+            out += [run[0], run[1]]
+        elif brief and (NOW - brief[0] < 10 * MIN or ledger.get(i, ("",))[0] == "HOLD"):
+            out.append(
+                brief[0]
+            )
+    return sorted(t for t in out if t <= hi)
+
+
+def halts(events, moves):
+    out = []
+    for e in events:
+        if e.end in MOVES:
+            continue
+        if out and not any(out[-1][0] < m <= e.t for m in moves):
+            out[-1][1] = e
+        else:
+            out.append([e.t, e])
+    done = []
+    for first, last in out:
+        later = [m for m in moves if m > last.t]
+        done.append((first, last, later[0] if later else None))
+    return done
+
+
+
+
+def full_text(e):
+    if e.source == "helper":
+        text = maybe(WORKERS / (e.id + ".result")).strip()
+        if text.startswith("DIDNT"):
+            return text
+    return e.text
+
+
+def step_of(e):
+    if e.source in ("helper", "workers"):
+        return "work"
+    return "land" if e.end == "LANDFAIL" else "autoland"
+
+
+def signature(text):
+    m = re.search(r"\brc=\d+:\s*(.*)", text, re.S)
+    if not m:
+        return ""
+    s = re.sub(r"\blog=\S*.*|\(was: .*", "", m.group(1), flags=re.S)
+    s = re.sub(r"\S*/\S*|\b[A-Z]\d{4}-[A-Z0-9-]+|\b[0-9a-f]{7,40}\b|\d+", "#", s)
+    s = " ".join(s.split())[:60]
+    dull = re.sub(
+        r"exited with code|SOME FAIL|script|error|RESULT|FAIL(ED)?|PASS|ok\b|remote-run|check cmd|[^A-Za-z ]",
+        "",
+        s,
+    )
+    return s if len(dull.replace(" ", "")) >= 16 else ""
+
+
+def reason_of(text):
+    found = re.findall(r"\bWHY[: ]([A-Z][A-Z0-9-]+)", text)
+    found = [f for f in found if f not in ("LANDFAIL", "FIXFAIL", "CIRED2", "LAUNCHFAIL")]
+    return found[0] if found else ""
+
+
+def classify(e, text):
+    why = reason_of(text)
+    if e.end == "BAD2":
+        return "MAIN", "BAD2"
+    if GIT_LOCK.search(text) and why in ("", "TRANSIENT", "TOOL", "INFRA"):
+        return "AGAIN", "git lock"
+    if why in ("LIMIT", "STALL"):
+        return "CONTINUE", why
+    if why == "OWNCHECK":
+        return "CHECK", "OWNCHECK"
+    if why == "CLAIM" and HOLDER.search(text):
+        return "FILES", "CLAIM"
+    if why in ("INFRA", "TOOL"):
+        return "AGAIN", why
+    if not why and e.end == "LAUNCHFAIL":
+        return "AGAIN", "start refused"
+    if not why and "ended without a result" in text:
+        return "AGAIN", "landing ended without a result"
+    return "MAIN", why or e.end
+
+
+
+
+def run_info(cid):
+    text = maybe(WORKERS / (cid + ".run.sh"))
+    cwd = re.search(r'^cd\s+"?([^"\n|]+?)"?\s*(?:\|\||$)', text, re.M)
+    model = re.search(r'^runc\s+"?([A-Za-z0-9._-]+)', text, re.M)
+    lane = "extlane" if "extlane -p" in text or "extlane-slot.sh" in text else "claude"
+    return lane, model.group(1) if model else "", cwd.group(1) if cwd else ""
+
+
+def repo_of(ids):
+    for i in ids:
+        m = re.search(r"(?m)^REPO:\s*`?([^\s`,;]+)", maybe(WORKERS / (i + ".brief.md")))
+        if m:
+            return m.group(1)
+    return ""
+
+
+def base_time(repo):
+    if os.environ.get("STOPPED_BASE_TIME"):
+        return float(os.environ["STOPPED_BASE_TIME"])
+    r = subprocess.run(
+        ["git", "-C", repo or "/nonexistent", "log", "-1", "--format=%ct", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode or not r.stdout.strip().isdigit():
+        alarm("base of " + (repo or "a card without REPO line"), "not readable")
+        return 0
+    return float(r.stdout)
+
+
+def commits(stem):
+    cmd = os.environ.get("STOPPED_UNMERGED")
+    cmd = shlex.split(cmd) if cmd else [str(HERE / "autoland"), "--unmerged"]
+    try:
+        r = subprocess.run([*cmd, stem], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        r = None
+    if r is None or r.returncode:
+        alarm("autoland --unmerged " + stem, "no answer")
+        return None
+    m = re.search(r"(?m)^(\d+) [0-9a-f]+\s*$", r.stdout)
+    return int(m.group(1)) if m else 0
+
+
+def next_round(stem, e, note, ledger):
+    old = e.id if re.search(r"-R\d+$", e.id) or e.id == stem else ""
+    if not old:
+        rounds = [stem] + ["%s-R%d" % (stem, i) for i in range(1, 10)]
+        old = next((r for r in reversed(rounds) if (WORKERS / (r + ".run.sh")).exists()), stem)
+    text = maybe(WORKERS / (old + ".brief.md")).rstrip()
+    lane, model, cwd = run_info(old)
+    if not text or not cwd:
+        return "", "", "no brief or no start of %s is kept" % old
+    if not Path(cwd).is_dir():
+        return "", "", "worktree %s is gone" % cwd
+    used = [
+        i
+        for i in range(1, 30)
+        if any((WORKERS / ("%s-R%d%s" % (stem, i, s))).exists() for s in (".brief.md", ".run.sh"))
+    ]
+    n = max(used + [1]) + 1
+    if n > LAST_ROUND:
+        return "", "", "%d rounds already" % (n - 1)
+    if lane == "extlane":
+        model = ledger.get(old, ("", "", ""))[1]
+    if model in ("", "?", "-"):
+        return "", "", "model of %s is not known" % old
+    new = "%s-R%d" % (stem, n)
+    lines = text.split("\n")
+    lines[0] = lines[0].replace(old, new, 1)
+    lines[-1] = re.sub(r"\b(DIDNT|DID) %s(?![\w-])" % re.escape(old), r"\1 " + new, lines[-1])
+    lines.insert(-1 if len(lines) > 1 else 1, "ROUND: %s continues %s: %s" % (new, e.id, note))
+    brief = OUT / "cmd" / (new + ".brief.md")
+    tool = "extlane-worker.sh" if lane == "extlane" else "claude-worker.sh"
+    cmd = [str(ROOT / "bin/main-ops" / tool), new, model, str(brief), cwd]
+    return shlex.join(cmd), "\n".join(lines) + "\n", ""
+
+
+def recheck(e, text):
+    was = re.search(r"\(was: (DID .+?)\)?\s*$", text, re.S)
+    lane, _, cwd = run_info(e.id)
+    if not was or not cwd or not Path(cwd).is_dir():
+        return ""
+    did = was.group(1).strip()
+    if did.count("(") > did.count(")"):
+        did += ")"
+    folder = OUT / "check" / e.id
+    ids = {e.id, family(e.id)}
+    res = folder / (e.id + ".result")
+    steps = ["mkdir -p %s" % shlex.quote(str(folder))]
+    steps += [
+        "cp %s %s/" % (shlex.quote(str(WORKERS / (i + ".brief.md"))), shlex.quote(str(folder)))
+        for i in sorted(ids)
+        if (WORKERS / (i + ".brief.md")).exists()
+    ]
+    gate = [
+        "python3",
+        "-I",
+        str(ROOT / "bin/main-ops/cardgate_lane.py"),
+        "post",
+        lane,
+        e.id,
+        cwd,
+        str(res),
+    ]
+    goal = WORKERS / (e.id + ".result")
+    steps += [
+        "printf '%%s\\n' %s >%s" % (shlex.quote(did), shlex.quote(str(res))),
+        shlex.join(gate),
+        "grep -q '^DID ' %s" % shlex.quote(str(res)),
+        "cp %s %s.new" % (shlex.quote(str(res)), shlex.quote(str(goal))),
+        "mv %s.new %s" % (shlex.quote(str(goal)), shlex.quote(str(goal))),
+    ]
+    bg = [str(ROOT / "bin/main-ops/bg"), "recheck-" + e.id, "--", "bash", "-c", " && ".join(steps)]
+    return shlex.join(bg)
+
+
+
+
+def ownership(stem, last, ledger, busy, held, gone):
+    if stem in busy or "?" + stem[1:] in busy:
+        return "at work"
+    ids = {stem, last.id}
+    for i in ids:
+        if i in gone:
+            return "abandoned"
+        if i in held or (AUTO / (i + ".hold")).exists():
+            return "held"
+        state, _, evidence = ledger.get(i, ("", "", ""))
+        if state in CLOSED:
+            return state.lower()
+        if state == "SUPERSEDED":
+            by = CARD.search(evidence)
+            if not by or family(by.group(0)) != stem:
+                return "superseded"
+            if last.id == i and i != stem:
+                return "superseded"
+    for i in ids:
+        step = autoland_state(i).get("step")
+        if step and step != "done":
+            return "autoland: " + str(step)
+    return ""
+
+
+def cases(ledger, events):
+    held = first_words(maybe(STATE / "main/AUTOLAND-HOLD-CARDS"))
+    gone = first_words(maybe(STATE / "main/abandoned.txt"))
+    busy, archive = read_units(), read_archive()
+    if not AUTO.is_dir():
+        alarm("state/autoland", "is not there")
+    judged = {k: v for k, v in events.items() if k[0] == "?"}
+    signs = signatures(events)
+    out = []
+    for stem, evs in sorted(events.items()):
+        if stem[0] == "?" or evs[-1].end in MOVES:
+            continue
+        both = sorted(evs + judged.get("?" + stem[1:], []), key=lambda e: e.t)
+        moves = moves_of(stem, both, archive, ledger, NOW)
+        for i in {stem, evs[-1].id}:
+            did = autoland_state(i).get("did")
+            res = WORKERS / (i + ".result")
+            if isinstance(did, (int, float)):
+                moves.append(did)
+            if maybe(res).startswith("DID ") and res.stat().st_mtime > evs[-1].t + MIN:
+                moves.append(res.stat().st_mtime)
+        all_halts = halts(evs, sorted(moves))
+        first, last, again = all_halts[-1]
+        if again is not None or ownership(stem, last, ledger, busy, held, gone):
+            continue
+        out.append(judge(stem, first, last, all_halts[:-1], ledger, signs))
+    return out
+
+
+def signatures(events):
+    out = collections.defaultdict(set)
+    for stem, evs in events.items():
+        for e in evs:
+            if e.end in STOPS or e.source == "autoland":
+                s = signature(e.text)
+                if s:
+                    out[s[:40]].add(stem)
+    return out
+
+
+def shared_red(stem, e, signs):
+    s = signature(e.text)
+    return sorted(signs.get(s[:40], set()) - {stem}) if s else []
+
+
+def judge(stem, first, e, before, ledger, signs):
+    text = full_text(e)
+    kind, why = classify(e, text)
+    step = step_of(e)
+    ids = [e.id, stem]
+    cmd = brief = ""
+    ready = True
+    note = ""
+    if kind == "AGAIN" and any(
+        step_of(x) == step and classify(x, x.text)[0] == "AGAIN" for _, x, _ in before
+    ):
+        kind, note = "MAIN", "this step already ran once more"
+    if kind == "CONTINUE":
+        n = commits(stem)
+        if not n:
+            kind = "MAIN"
+            note = "stopped by a limit without a commit" if n == 0 else "commits not readable"
+        else:
+            note = "%d commits" % n
+    if kind == "CHECK":
+        same = [
+            c for c in shared_red(stem, e, signs) if repo_of([c]) == repo_of(ids) and repo_of(ids)
+        ]
+        if same:
+            kind, note = "BASE", "same red in " + " ".join(same[:3])
+            ready = base_time(repo_of(ids)) > e.t
+        else:
+            kind, note = "MAIN", "red in this card only"
+    if kind == "FILES":
+        holder = HOLDER.search(text).group(1)
+        ready = ledger.get(holder, ("",))[0] in CLOSED | {"SUPERSEDED"}
+        note = "files of %s, %s" % (holder, "now closed" if ready else "still open")
+    if kind != "MAIN":
+        land = [str(ROOT / "bin/main-ops/autoland")]
+        if step == "land":
+            cmd = shlex.join([*land, "--retry-land", stem])
+        elif step == "autoland" and kind != "CONTINUE":
+            cmd = shlex.join([*land, "--restart", stem])
+        elif kind in ("BASE", "FILES"):
+            cmd = recheck(e, text)
+            if not cmd:
+                kind, note = "MAIN", note + "; the finished result is not in the result line"
+        else:
+            told = "it stopped WHY:%s; look at the commits on the branch and finish what is missing"
+            cmd, brief, no = next_round(stem, e, told % why.replace(" ", "-"), ledger)
+            if no:
+                kind, note = "MAIN", no
+    return dict(
+        card=stem,
+        id=e.id,
+        since=first,
+        last=e.t,
+        kind=kind,
+        why=why,
+        step=step,
+        note=note,
+        ready=ready and bool(cmd),
+        cmd=cmd,
+        brief=brief,
+        text=" ".join(text.split()),
+    )
+
+
+def table(rows):
+    lines = ["ALARM\t%s\tthe list is not complete" % a for a in alarms]
+    lines.append("card\tround\tstopped\tminutes\tclass\treason\tnote\tready\tcommand\ttext")
+    for r in rows:
+        lines.append(
+            "\t".join(
+                [
+                    r["card"],
+                    r["id"],
+                    hm(r["since"]),
+                    "%d" % ((NOW - r["since"]) / MIN),
+                    r["kind"],
+                    r["why"],
+                    r["note"] or "-",
+                    "yes" if r["ready"] else "MAIN" if r["kind"] == "MAIN" else "waits",
+                    r["cmd"] or "-",
+                    r["text"][:300],
+                ]
+            )
+        )
+    return "\n".join(lines) + "\n"
+
+
+def send(card, end, why, text):
+    line = [time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW)), "stopped-cards", card, end]
+    line += ["WHY:" + why, " ".join(text.split())[:300], rel(OUT / "LIST.tsv")]
+    with open(STATE / "inbox/inbox.tsv", "a") as f:
+        f.write("\t".join(line) + "\n")
+
+
+def say_hourly():
+    note = OUT / "alarm-memory"
+    if not note.exists() or NOW - note.stat().st_mtime > 3600:
+        send("STOPPED-CARDS", "ALARM", "SOURCE", alarms[-1])
+        put(note, "")
+        os.utime(note, (NOW, NOW))
+
+
+def message(r):
+    text = "%d min nobody at work: %s %s" % ((NOW - r["since"]) / MIN, r["id"], r["why"])
+    if r["note"]:
+        text += " (%s)" % r["note"]
+    if r["kind"] == "MAIN":
+        return text + " -> decide: " + r["text"][:140]
+    run = " -> %s: bash %s" % (
+        "ready" if r["ready"] else "when that is over",
+        rel(OUT / "cmd" / (r["card"] + ".sh")),
+    )
+    return text + run
+
+
+def start(r):
+    stub = os.environ.get("STOPPED_START")
+    name = "mdaai-stopped-%s" % r["card"]
+    argv = (
+        shlex.split(stub)
+        if stub
+        else ["systemd-run", "--user", "--quiet", "--collect", "--unit", name]
+        + ["-E", "PATH=" + os.environ.get("PATH", ""), "--working-directory", str(ROOT)]
+    )
+    try:
+        done = subprocess.run([*argv, "bash", "-c", r["cmd"]], capture_output=True, timeout=60)
+        return done.returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return 1
+
+
+def write_commands(rows):
+    folder, keep = OUT / "cmd", set()
+    for r in rows:
+        if not r["cmd"]:
+            continue
+        if r["brief"]:
+            new = re.search(r"\S+/([^/\s]+\.brief\.md)", r["cmd"]).group(1)
+            put(folder / new, r["brief"])
+            keep.add(new)
+        put(folder / (r["card"] + ".sh"), "cd %s && %s\n" % (shlex.quote(str(ROOT)), r["cmd"]))
+        keep.add(r["card"] + ".sh")
+    for p in folder.glob("*") if folder.is_dir() else []:
+        if p.name not in keep and p.name.endswith((".sh", ".brief.md")):
+            p.unlink()
+
+
+def held_cards():
+    try:
+        done = subprocess.run(
+            [sys.executable, str(HERE / "hold-age"), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env=dict(os.environ, HOLD_AGE_ROOT=str(ROOT), HOLD_AGE_NOW=str(NOW)),
+        )
+        return json.loads(done.stdout)["open"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError) as e:
+        alarm("hold-age", "the held cards are not readable (%s)" % type(e).__name__)
+        return []
+
+
+def release(card):
+    return (
+        "cd %s && mkdir -p state/autoland/archive && mv -n state/autoland/%s.hold "
+        "state/autoland/archive/%s.$(date -u +%%Y%%m%%dT%%H%%M%%SZ).hold"
+        % (shlex.quote(str(ROOT)), card, card)
+    )
+
+
+def hold_table(holds):
+    out = []
+    for r in holds:
+        note = r.get("note") or ("HOLD-UNTIL: " + r["until"] if r["until"] else "-")
+        f = [
+            r["id"],
+            r["id"],
+            hm(r["since"]),
+            "%d" % ((NOW - r["since"]) / MIN),
+            "HOLD",
+            r["project"],
+        ]
+        out.append(
+            "\t".join(
+                [
+                    *f,
+                    note,
+                    "waits" if r["wait"] == "wait" else "MAIN",
+                    release(r["id"]),
+                    r["reason"],
+                ]
+            )
+        )
+    return "".join(line + "\n" for line in out)
+
+
+def hold_due(holds, told):
+    due = []
+    for r in holds:
+        if r["wait"] == "wait":
+            continue
+        every = HOLD_DAILY if r["wait"] == "daily" else HOLD_EVERY
+        last = told.get(r["id"], 0)
+        if NOW - r["since"] >= HOLD_AFTER and NOW - last >= every:
+            due.append((last, r["since"], r["id"], r))
+    return min(due)[3] if due else None
+
+
+def one_pass(dry):
+    memory_file = OUT / "seen.json"
+    memory = {"told": {}, "started": {}, "alarms": {}, "holds": {}}
+    text = maybe(memory_file)
+    if text:
+        try:
+            memory.update(json.loads(text))
+        except ValueError:
+            alarm(rel(memory_file), "not JSON: nothing is started until it is repaired or removed")
+    ledger = read_ledger()
+    rows = cases(ledger, read_events(NOW - WINDOW, NOW))
+    rows.sort(key=lambda r: r["since"])
+    for r in rows:
+        r["key"] = "%s|%s|%s" % (r["card"], r["id"], r["step"])
+        if r["key"] in memory["started"] and r["kind"] != "MAIN":
+            r["kind"], r["ready"], r["cmd"], r["brief"] = "MAIN", False, "", ""
+            r["note"] = "started once at %s, stopped again" % hm(memory["started"][r["key"]])
+    if any("systemctl" in a or "inbox.tsv" in a for a in alarms):
+        rows = []
+    holds = held_cards()
+    listing = table(rows) + hold_table(holds)
+    sys.stdout.write(listing)
+    if dry:
+        return 2 if alarms else 0
+
+    switch = maybe(STATE / "rules/STOPPED-AUTO").split()[:1] == ["on"]
+    write_commands(rows)
+    put(OUT / "LIST.tsv", listing)
+
+    def remember():
+        put(memory_file, json.dumps(memory, indent=1, sort_keys=True))
+
+    intact = not any(rel(memory_file) in a for a in alarms)
+    if not intact:
+        say_hourly()
+        return 2
+    for a in alarms:
+        if a not in memory["alarms"]:
+            send(
+                "STOPPED-CARDS",
+                "ALARM",
+                "SOURCE",
+                a + ": the list of stopped cards is not complete",
+            )
+    memory["alarms"] = {a: memory["alarms"].get(a, NOW) for a in alarms}
+    for r in rows:
+        age = NOW - r["since"]
+        if switch and r["ready"] and not alarms and age >= START_AFTER:
+            memory["started"][r["key"]] = NOW
+            remember()
+            rc = start(r)
+            send(
+                r["card"], "STARTED" if not rc else "STOPPED", r["kind"], message(r) + " rc=%d" % rc
+            )
+            continue
+        told = "%s|%d" % (r["card"], r["since"])
+        due = [s for s in STAGES if age >= s * MIN]
+        if due and memory["told"].get(told, [0, 0])[0] < due[-1]:
+            send(r["card"], "STOPPED", r["kind"], message(r))
+            memory["told"][told] = [due[-1], NOW]
+            remember()
+    r = hold_due(holds, memory["holds"])
+    if r:
+        tail = "%s; %s" % (r["note"], r["reason"]) if r.get("note") else r["reason"]
+        text = "held %dh, card is DID, not merged -> release: %s | %s" % (
+            (NOW - r["since"]) / 3600,
+            release(r["id"]),
+            tail,
+        )
+        send(r["id"], "HELD", "HOLD", text)
+        memory["holds"][r["id"]] = NOW
+        remember()
+    memory["holds"] = {k: v for k, v in memory["holds"].items() if any(h["id"] == k for h in holds)}
+    memory["told"] = {k: v for k, v in memory["told"].items() if NOW - v[1] < 2 * WINDOW}
+    memory["started"] = {k: v for k, v in memory["started"].items() if NOW - v < 2 * WINDOW}
+    remember()
+    return 2 if alarms else 0
+
+
+
+
+def replay(day, against):
+    lo = at(day + " 00:00:00")
+    if lo is None:
+        print("usage: stopped-cards --replay YYYY-MM-DD", file=sys.stderr)
+        return 64
+    hi = min(lo + 86400, NOW)
+    events = read_events(lo - WINDOW, hi)
+    archive, signs = read_archive(), signatures(events)
+    found = collections.defaultdict(list)
+    for stem, evs in events.items():
+        if stem[0] == "?" or not any(e.t >= lo for e in evs):
+            continue
+        both = sorted(evs + events.get("?" + stem[1:], []), key=lambda e: e.t)
+        for first, last, again in halts(evs, moves_of(stem, both, archive, {}, hi)):
+            if first >= lo:
+                kind, why = classify(last, full_text(last))
+                if kind == "CHECK":
+                    kind = "BASE" if shared_red(stem, last, signs) else "MAIN"
+                found[stem].append((first, again or hi, kind, why, last.id))
+    lines = ["card\tround\tstopped\ttaken up\tminutes\tclass\treason\tline after 10\tline after 60"]
+    for stem, hs in sorted(found.items()):
+        for a, b, kind, why, cid in hs:
+            m = (b - a) / MIN
+            told = ["yes" if m >= s else "-" for s in STAGES]
+            lines.append("\t".join([stem, cid, hm(a), hm(b), "%.0f" % m, kind, why, *told]))
+    whole = [(b - a) / MIN for hs in found.values() for a, b, *_ in hs]
+    head = "# %s: %d stops of %d cards; %d stood 10 minutes or more, %d stood 60 or more" % (
+        day,
+        len(whole),
+        len(found),
+        sum(m >= 10 for m in whole),
+        sum(m >= 60 for m in whole),
+    )
+    lines.insert(0, head)
+    if against:
+        lines[1:1] = compare(day, need(against), found)
+    text = "\n".join(lines) + "\n"
+    put(OUT / ("REPLAY-%s.tsv" % day), text)
+    print("\n".join(l for l in lines if l.startswith("#")))
+    print("-> " + rel(OUT / ("REPLAY-%s.tsv" % day)))
+    return 2 if alarms else 0
+
+
+def compare(day, text, found):
+    cards = named = lines10 = lines60 = 0
+    missed, lost, after = [], 0.0, 0.0
+    for line in text.splitlines():
+        f = line.split("\t")
+        spans = re.findall(r"(\d\d:\d\d)-\d\d:\d\d:stopped=([\d.]+)", f[-1])
+        if not spans or f[0] == "id":
+            continue
+        cards += 1
+        told, seen = set(), False
+        for begin, minutes in spans:
+            lo, lost = at("%s %s:00" % (day, begin)), lost + float(minutes)
+            hi = lo + float(minutes) * MIN
+            near = [
+                (a, b) for a, b, *_ in found.get(family(f[0]), []) if a < hi + MIN and b > lo - MIN
+            ]
+            seen |= any(min(b, hi) - a >= 2 * MIN for a, b in near)
+            due = [
+                (a + s * MIN, s) for a, b in near for s in STAGES if a + s * MIN <= min(b, hi) + 5
+            ]
+            told |= {s for _, s in due}
+            if due:
+                t = max(min(due)[0], lo)
+                after += (hi - t) / 3600
+            elif float(minutes) >= STAGES[0]:
+                missed.append("%s %s (%s min)" % (f[0], begin, minutes))
+        named += seen
+        lines10 += bool(told)
+        lines60 += 60 in told
+    return [
+        "# lost-time measured %d stopped cards, %.1f h together" % (cards, lost / 60),
+        "# %d of %d are on the list at the next pass (every 2 minutes); the others were taken up before it"
+        % (named, cards),
+        "# %d get the first inbox line at 10 minutes, %d also the line at 60; the rest was taken up "
+        "before 10 minutes" % (lines10, lines60),
+        "# %.1f h of the standing time lie after the first line" % after,
+        "# measured as stopped for 10 minutes or more, no line: " + (", ".join(missed) or "none"),
+    ]
+
+
+def install():
+    if (ROOT / ".git").is_file():
+        print(
+            "REFUSED --install from a worktree (%s): run it from the main folder after landing"
+            % ROOT
+        )
+        return 1
+    units = Path(os.environ.get("STOPPED_UNIT_DIR") or Path.home() / ".config/systemd/user")
+    put(
+        units / (UNIT + ".service"),
+        "[Unit]\nDescription=MDAAI-HQ stopped cards and who moves them\n\n"
+        "[Service]\nType=oneshot\nEnvironment=TZ=${TZ:-UTC}\n"
+        "Environment=PATH=%%h/.local/bin:%%h/.bun/bin:/usr/local/bin:/usr/bin:/bin\n"
+        "SuccessExitStatus=2\n"
+        "WorkingDirectory=%s\nExecStart=%s/bin/main-ops/stopped-cards\nTimeoutStartSec=300\n"
+        % (ROOT, ROOT),
+    )
+    put(
+        units / (UNIT + ".timer"),
+        "[Unit]\nDescription=every 2 minutes: MDAAI-HQ stopped cards\n\n"
+        "[Timer]\nOnCalendar=*:0/2\nAccuracySec=10\n\n[Install]\nWantedBy=timers.target\n",
+    )
+    ctl = [os.environ.get("STOPPED_SYSTEMCTL") or "systemctl", "--user"]
+    subprocess.run([*ctl, "daemon-reload"], check=True)
+    subprocess.run([*ctl, "enable", "--now", UNIT + ".timer"], check=True)
+    print("installed %s.timer. Registry row for state/fleet/REGISTRY.md:" % UNIT)
+    print(
+        "- %s host-main (user): `%s.service`+`.timer` (every 2 min; `bin/main-ops/stopped-cards`, "
+        "switch state/rules/STOPPED-AUTO, output state/out/stopped-cards/)"
+        % (time.strftime("%d.%m"), UNIT)
+    )
+    return 0
+
+
+def main(argv):
+    if argv in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    if argv[:1] == ["--replay"] and len(argv) in (2, 4) and argv[2:3] in ([], ["--against"]):
+        return replay(argv[1], argv[3] if len(argv) == 4 else None)
+    if argv == ["--install"]:
+        return install()
+    if argv == ["--print"]:
+        return one_pass(True)
+    if argv:
+        print("unknown argument, see --help", file=sys.stderr)
+        return 64
+    if (ROOT / ".git").is_file() and "STOPPED_ROOT" not in os.environ:
+        print(
+            "REFUSED from a worktree: the state is in the main folder (use --print or STOPPED_ROOT)"
+        )
+        return 1
+    OUT.mkdir(parents=True, exist_ok=True)
+    with open(OUT / ".lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("BUSY: another pass runs")
+            return 0
+        try:
+            return one_pass(False)
+        except Exception as e:
+            alarm("stopped-cards", "%s: %s" % (type(e).__name__, str(e)[:150]))
+            say_hourly()
+            raise
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

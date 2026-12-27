@@ -1,0 +1,261 @@
+#!/usr/bin/env -S python3 -I
+# lessons-for: picks the recorded lessons and rules that fit a given task brief.
+# Called by the worker launcher and related tools, or by hand.
+# Without it, a worker can repeat a mistake that was already written down.
+import os, re, subprocess, sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+FAILED = []
+
+F = os.environ.get("LESSONS_FILE", "/opt/mdaai/hq/state/rules/LESSONS.md")
+CAP = int(os.environ.get("LESSONS_CAP", "1200"))
+KW = {
+    "git": r"git (checkout|switch|reset|stash|rebase|merge|push|clean|worktree)|\brebase\b|\bcherry-pick\b|force.push",
+    "worktree": r"worktree|git checkout|git switch|/opt/mdaai/work/shopapp|\bcard/",
+    "shopapp-checkout": r"shopapp",
+    "tests": r"\btests?\b|\bsuite\b|\be2e\b|cargo test|playwright|vitest|xcuitest",
+    "ci": r"ci-local|\bci\b|host-(?:main|[bc])|github actions|\bgate\b",
+    "bash-script": r"\.sh\b|\bbash\b|bin/main-ops|systemd|\bfeeder\b|\bunit\b",
+    "mac": r"\bmac\b|xcodebuild|mac-ios|simulator",
+    "android": r"android|gradle|\bapk\b",
+    "ios": r"\bios\b|swift|xcode|testflight|app store",
+    "testflight": r"testflight|app store connect|\basc\b",
+    "agents": r"\bextlane\b|\bworker|nudge|\blane|\bwall\b|subagent|helper",
+    "rust": r"\brust\b|cargo|clippy|postgres|\bsqlx\b",
+    "toolchain": r"\bbun\b|\bnode\b|npm|prettier|formatter|pre-commit",
+    "examplelib": r"\bexamplelib\b",
+    "exampledb": r"\bexampledb\b",
+    "storage": r"\bstorage\b|\bdisk\b|\bdu\b|/opt/mdaai/work/tmp",
+    "cutter": r"cutter|card.cutting|ROLE:\s*cutter|\bcut (tonight|the next|\d+ )?cards?\b",
+    "landing": r"\blanding\b|main-land|\bland\b|integration branch|\bstaging\b",
+    "time": r"\btz\b|timezone|utc",
+    "paths": r"state/out|state/jobs|absolute path|\bcwd\b",
+    "infra": r"\bdns\b|hosting|deploy",
+}
+
+
+def load():
+    L = []
+    for l in open(F, encoding="utf-8"):
+        m = re.match(r"- (L\d+) \[([^\]]*)\]", l)
+        if m:
+            L.append(
+                (
+                    int(m.group(1)[1:]),
+                    m.group(1),
+                    set(t.strip() for t in m.group(2).split(",")),
+                    l.rstrip("\n"),
+                )
+            )
+    return L
+
+
+def brief_text(p):
+    return open(p, encoding="utf-8", errors="replace").read()
+
+
+def explicit(txt):
+    m = re.search(r"^[ \t]*LESSONS:[ \t]*(.*)$", txt, re.M)
+    if not m:
+        return None
+    v = m.group(1).strip()
+    if re.match(r"none\b", v, re.I):
+        return []
+    return re.findall(r"L\d+", v)
+
+
+PATHTAGS = [
+    (
+        r"ios-app|\.swift$|\.xcodeproj|\.pbxproj|mac-ios",
+        {"ios", "swiftui", "mac"},
+    ),
+    (r"apps/phone/android/|\.kt$|\.gradle", {"android"}),
+    (r"backend/|\.rs$|(^|/)Cargo\.(toml|lock)$", {"rust", "shopapp-checkout"}),
+    (r"bin/main-ops/|\.sh$", {"bash-script"}),
+    (r"\.github/workflows/", {"ci"}),
+    (r"examplelib", {"examplelib"}),
+    (r"exampledb", {"exampledb"}),
+    (r"shopapp", {"shopapp-checkout"}),
+    (r"(^|/)tests?/|test-[^/]*$|_test\.|\.test\.", {"tests"}),
+]
+PIN = [
+    (r"\.example$", [], r"^$")
+]
+
+
+def files_of(txt):
+    ps = []
+    for m in re.finditer(r"^[ \t]*(?:FILES|TESTFILES|NEW):[ \t]*(.*)$", txt, re.M):
+        ps += re.split(r"[\s,]+", m.group(1).strip())
+    return [
+        p.strip("`'\"")
+        for p in ps
+        if p and "/" in p or p.endswith((".sh", ".py", ".swift", ".rs", ".kt"))
+    ]
+
+
+def engine():
+    d = os.path.join(os.environ.get("HHS_ENGINE", "/opt/mdaai/work/matching-engine"), "src")
+    sys.dont_write_bytecode = True
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import hhs
+
+    return hhs
+
+
+def match(txt, L):
+    body = re.sub(r"^[ \t]*LESSONS:.*$", "", txt, flags=re.M)
+    try:
+        m = engine()
+        paths = files_of(txt)
+        return m.match_tagged(
+            L,
+            m.topics_in(body, KW),
+            m.path_topics(paths, PATHTAGS) if paths else None,
+            topics=lambda x: x[2],
+            age=lambda x: x[0],
+        )
+    except Exception as e:
+        if not FAILED:
+            FAILED.append("%s: %s" % (type(e).__name__, e))
+        return []
+
+
+def pins(txt, L, have):
+    paths = files_of(txt)
+    byid = {x[1]: x for x in L}
+    out = []
+    for rx, ids, ex in PIN:
+        if any(re.search(rx, p) and not re.search(ex, p) for p in paths):
+            out += [byid[i] for i in ids if i in byid and i not in have and byid[i] not in out]
+    return out
+
+
+MUST = {}
+
+
+def must(txt, L, have):
+    body = re.sub(r"^[ \t]*LESSONS:.*$", "", txt, flags=re.M)
+    byid = {x[1]: x for x in L}
+    return [
+        byid[i] for i, rx in MUST.items() if i in byid and i not in have and re.search(rx, body)
+    ]
+
+
+def pick(txt, L):
+    ex = explicit(txt)
+    byid = {x[1]: x for x in L}
+    if ex is not None:
+        sel = [byid[i] for i in ex if i in byid]
+        sel = pins(txt, L, {x[1] for x in sel}) + sel
+        return sel + must(txt, L, {x[1] for x in sel}), "picked"
+    out, used = [], 0
+    mm = pins(txt, L, set())
+    mm += must(txt, L, {x[1] for x in mm})
+    out = list(mm)
+    for x in [y for y in match(txt, L) if y not in mm]:
+        n = len(x[3].encode()) + 1
+        if used + n > CAP:
+            continue
+        out.append(x)
+        used += n
+    return out, "auto"
+
+
+def is_cutter(txt, wid):
+    sys.path.insert(0, HERE)
+    sys.dont_write_bytecode = True
+    from cutgate import is_cutter as f
+
+    return f(wid, txt)
+
+
+def card_text(txt):
+    keep = re.findall(r"^(?:#(?!#)|(?:ORDER|GOAL|TASK|DO|CUT|WHAT):)[ \t]*(.*)$", txt, re.M)
+    return "\n".join(keep) if len(" ".join(keep).split()) >= 8 else txt
+
+
+def rules(txt):
+    cmd = [os.path.join(HERE, "hhs"), "find", "-n", "5"]
+    for p in files_of(txt):
+        cmd += ["--path=" + p]
+    try:
+        r = subprocess.run(
+            cmd + ["-"], input=card_text(txt), capture_output=True, text=True, timeout=60
+        )
+    except Exception as e:
+        return [], "%s: %s" % (type(e).__name__, e)
+    if r.returncode in (0, 1):
+        return r.stdout.splitlines(), None
+    return [], r.stderr.strip() or "hhs rc %d" % r.returncode
+
+
+def rules_block(txt):
+    hits, why = rules(txt)
+    if why:
+        return (
+            "RULES FOR THIS CARD: LOOKUP FAILED (%s). Read state/rules/STANDING.md yourself.\n"
+            % why
+        )
+    if not hits:
+        return "RULES FOR THIS CARD: none found (bin/main-ops/hhs find).\n"
+    return (
+        "RULES THAT TOUCH THIS CARD (bin/main-ops/hhs find; put what binds the work into the brief):\n"
+        + "".join("- %s\n" % h for h in hits)
+    )
+
+
+def main():
+    a = sys.argv[1:]
+    mode = "ids"
+    if a and a[0] in ("--block", "--line", "--rules"):
+        mode, a = a[0][2:], a[1:]
+    if not a:
+        sys.exit("usage: lessons-for [--block|--line|--rules] <brief> [ID]")
+    txt = brief_text(a[0])
+    if mode == "rules":
+        sys.stdout.write(rules_block(txt))
+        return
+    L = load()
+    wid = a[1] if len(a) > 1 else "?"
+    sel, how = pick(txt, L)
+    if mode == "ids":
+        print(
+            " ".join(
+                x[1]
+                for x in (
+                    sel
+                    if explicit(txt) is not None
+                    else pins(txt, L, set())
+                    + [y for y in match(txt, L) if y not in pins(txt, L, set())]
+                    + must(txt, L, {y[1] for y in match(txt, L)})
+                )
+            )
+        )
+        sys.stderr.write(rules_block(txt))
+        if FAILED:
+            sys.exit("LESSONS LOOKUP FAILED: %s; read state/rules/LESSONS.md yourself" % FAILED[0])
+        return
+    body = "".join(x[3] + "\n" for x in sel)
+    if mode == "line":
+        print(
+            "LESSONS %s attached=%s (%d B, %s)"
+            % (
+                wid,
+                ",".join(x[1] for x in sel) or ("LOOKUP-FAILED" if FAILED else "none"),
+                len(body.encode()),
+                how,
+            )
+        )
+        return
+    if sel:
+        sys.stdout.write("LESSONS (binding; MAIN-%s, state/rules/LESSONS.md):\n%s" % (how, body))
+    if FAILED:
+        print("LESSONS LOOKUP FAILED: %s. Read state/rules/LESSONS.md yourself." % FAILED[0])
+    if is_cutter(txt, wid):
+        sys.stdout.write("\n" + rules_block(txt))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# owner-q: keeps the list of questions that wait for the owner, and of promises made to the owner.
+# Run by the main session; it looks for a rule that already answers the question first.
+# Without it, questions get lost or are asked twice.
+set -euo pipefail
+USAGE='usage: owner-q [--answered-by <rule or order> | --none-found] "<ID> <text>" | --decide <ID> "<answer>" | --promise "<text>" | -h | --help'
+[ $# -ge 1 ] || {
+  echo "$USAGE" >&2; exit 2
+}
+ROOT=${MDAAI_ROOT:-$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)}
+export TZ=${TZ:-UTC}
+at=${OO_NOW:+@$OO_NOW}
+at=${at:-now}
+W="$ROOT/state/owner/WAITING.md"
+HHS=${HHS:-$(dirname "$(readlink -f "$0")")/hhs}
+look=""
+ref=""
+case "$1" in
+--none-found)
+  look=none
+  shift
+  ;;
+--answered-by)
+  look=by
+  ref=${2:-}
+  [ -n "$ref" ] || {
+    echo "$USAGE" >&2; exit 2
+  }
+  shift 2
+  ;;
+esac
+if [ -n "$look" ]; then
+  case "${1:-}" in
+  "" | -*)
+    echo "$USAGE" >&2; exit 2
+    ;;
+  esac
+fi
+case "$1" in
+--decide)
+  [ $# -eq 3 ] || {
+    echo "usage: owner-q --decide <ID> \"<answer>\"" >&2; exit 2
+  }
+  id=$2
+  ans=$3
+  hm=$(date -d "$at" '+%H:%M')
+  n=$(grep -c -- "^- OPEN .* $id " "$W" || true)
+  [ "$n" = 1 ] || {
+    echo "owner-q: expected 1 OPEN line with ' $id ', found $n" >&2; exit 1
+  }
+  ID="$id" ANS="$ans" HM="$hm" python3 - "$W" <<'PY'
+import os, sys
+p = sys.argv[1]; id_, ans, hm = os.environ['ID'], os.environ['ANS'], os.environ['HM']
+out = []
+for line in open(p, encoding='utf-8'):
+    if line.startswith('- OPEN ') and f' {id_} ' in line:
+        line = f'- DECIDED {ans} by owner {hm} - ' + line[len('- OPEN '):]
+        print(line.rstrip())
+    out.append(line)
+open(p, 'w', encoding='utf-8').writelines(out)
+PY
+  ;;
+--promise)
+  [ $# -eq 2 ] || {
+    echo "usage: owner-q --promise \"<text>\"" >&2; exit 2
+  }
+  echo "- OPEN $(date -d "$at" '+%d.%m %H:%M') $2" | tee -a "$ROOT/state/owner/PROMISES.md"
+  ;;
+-h | --help)
+  echo "$USAGE"
+  exit 0
+  ;;
+*)
+  case "$1" in
+  -*)
+    echo "owner-q: unknown flag or question starting with '-': $1; see --help" >&2
+    exit 2
+    ;;
+  esac
+  rc=0
+  if [ ! -d "${HHS_ENGINE:-/opt/mdaai/work/matching-engine}/src" ]; then
+    from=${HHS_ROOT:-$ROOT}
+    if [ ! -s "$from/state/rules/STANDING.md" ]; then
+      rc=4
+    elif [ "$look" = by ]; then
+      hits=$(grep -F -- "$ref" "$from/state/rules/STANDING.md") || rc=$?
+    else
+      words=$(grep -oE '[[:alpha:]]{5,}' <<<"$*" | sort -u) || true
+      hits=$(grep -iwF -m 5 -- "${words:-$*}" "$from/state/rules/STANDING.md") || rc=$?
+    fi
+  elif [ "$look" = by ]; then
+    hits=$("$HHS" show "$ref") || rc=$?
+  else
+    hits=$("$HHS" find -n 5 -- "$*") || rc=$?
+  fi
+  case "$rc" in
+  0 | 1) ;;
+  *)
+    echo "owner-q: the rule lookup FAILED (rc $rc), nothing added. This does not mean that no rule exists." >&2
+    exit 4
+    ;;
+  esac
+  if [ "$look" = by ]; then
+    [ "$rc" = 0 ] || {
+      echo "owner-q: no standing rule or newer order '$ref' (bin/main-ops/hhs show), nothing added" >&2; exit 1
+    }
+    printf 'rule: %s\n' "$hits" | cut -c1-300 >&2
+    echo "- ANSWERED by $ref $(date -d "$at" '+%d.%m %H:%M') $*" | tee -a "$W"
+  elif [ "$look" = none ]; then
+    [ "$rc" = 1 ] || printf 'owner-q: asked although these touch it:\n%s\n' "$hits" >&2
+    echo "- OPEN $(date -d "$at" '+%d.%m %H:%M') $*" | tee -a "$W"
+  else
+    {
+      echo "owner-q: NOT added yet. Rules and newer orders that touch this question:"
+      if [ "$rc" = 0 ]; then echo "$hits"; else echo "(none found)"; fi
+      echo "Read them, then run it again with --answered-by <id> (a rule answers it) or --none-found (none does)."
+    } >&2
+    exit 3
+  fi
+  ;;
+esac
+"$(dirname "$(readlink -f "$0")")/promise-due" --sweep >/dev/null 2>&1 || true

@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+# promise-due: lists promises and waiting items that are past their due date.
+# Run by hand, and with --gate by the bell-guard.py hook.
+# Without it, something promised to the owner can be quietly forgotten.
+import os, re, sys
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+ROOT = os.environ.get("MDAAI_ROOT", "/opt/mdaai/hq")
+FILES = {"P": "state/owner/PROMISES.md", "W": "state/owner/WAITING.md"}
+today = (
+    date.fromisoformat(os.environ["PROMISE_DUE_TODAY"])
+    if os.environ.get("PROMISE_DUE_TODAY")
+    else datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC")).date()
+)
+YEAR = today.year
+
+
+def d(dd, mm):
+    try:
+        x = date(YEAR, int(mm), int(dd))
+    except ValueError:
+        return None
+    return (
+        x - timedelta(days=366) if x > today + timedelta(days=60) else x
+    )
+
+
+def last_due(l):
+    ms = list(re.finditer(r"\bDUE (\d\d)\.(\d\d)\b", l))
+    return ms[-1] if ms else None
+
+
+LIVE_P = re.compile(r"^- (\d\d)\.(\d\d) \d\d:\d\d (OPEN|ON HOLD)\b")
+CLOSED_W = re.compile(r"\b(ANSWERED|DONE|DROPPED|SUPERSEDED|CANCELLED)\b")
+DONE_P = re.compile(
+    r"^- (?:\d\d\.\d\d(?: \d\d:\d\d)? )?(?:DONE|DROPPED)\b"
+)
+DONE_W = re.compile(
+    r"^- (?:\d\d\.\d\d \d\d:\d\d Q\S+ (?:DONE|DECIDED)\b|(?:DONE|DECIDED)\b|ANSWERED\b.*-> DONE\b)"
+)
+
+
+def sweep():
+    stamp = datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC")).strftime("%d.%m %H:%M")
+    counts = []
+    for rel, rx in (("state/owner/PROMISES.md", DONE_P), ("state/owner/WAITING.md", DONE_W)):
+        path = os.path.join(ROOT, rel)
+        lines = open(path, encoding="utf-8").read().split("\n")
+        gone = [l for l in lines if rx.match(l)]
+        if gone:
+            arch = path.replace(".md", "-DONE.md")
+            if not os.path.exists(arch):
+                open(arch, "w", encoding="utf-8").write(
+                    "# "
+                    + os.path.basename(arch)
+                    + " (moved out of the open list when marked DONE; verbatim, nothing deleted)\n"
+                )
+            with open(arch, "a", encoding="utf-8") as f:
+                for l in gone:
+                    f.write(f"{l} (dropped {stamp})\n")
+            tmp = path + ".tmp"
+            open(tmp, "w", encoding="utf-8").write("\n".join(l for l in lines if not rx.match(l)))
+            os.replace(tmp, path)
+        counts.append(len(gone))
+    return tuple(counts)
+
+
+def scan(write):
+    rows, out = [], {}
+    for key, rel in FILES.items():
+        path = os.path.join(ROOT, rel)
+        lines = open(path, encoding="utf-8").read().split("\n")
+        changed = False
+        for i, l in enumerate(lines):
+            if key == "P":
+                m = LIVE_P.match(l)
+                live = bool(m)
+            else:
+                live = l.startswith("- ") and not CLOSED_W.search(l.split(" Q")[0] + " " + l)
+                m = re.match(r"^- (\d\d)\.(\d\d)\b", l) if live else None
+                live = live and bool(m)
+            if not live:
+                continue
+            created = d(m.group(1), m.group(2))
+            due_m = last_due(l)
+            due = (
+                d(due_m.group(1), due_m.group(2))
+                if due_m
+                else (created + timedelta(days=2) if created else None)
+            )
+            if due is None:
+                continue
+            stale = due < today
+            tag = re.search(r"\[STALE since \d\d\.\d\d\]", l)
+            new = l
+            if write:
+                if not due_m:
+                    new = new.rstrip() + f" DUE {due:%d.%m} (default)"
+                if tag and not stale:
+                    new = re.sub(r" ?\[STALE since \d\d\.\d\d\]", "", new)
+                if stale and not tag:
+                    new = new.rstrip() + f" [STALE since {due:%d.%m}]"
+                if new != l:
+                    lines[i], changed = new, True
+            if stale:
+                rows.append((key, i + 1, f"{due:%d.%m}", l[2:110]))
+        if write and changed:
+            tmp = path + ".tmp"
+            open(tmp, "w", encoding="utf-8").write("\n".join(lines))
+            os.replace(tmp, path)
+    return rows
+
+
+OPEN_TOK = re.compile(r"\b(OPEN|ON HOLD|PARTLY|PARKED|AFTER|RESCHEDULED|WAITING)\b")
+CLOSED_HEAD = re.compile(
+    r"^- (?:\d\d\.\d\d(?: \d\d(?::\d[\dx])?)? )?(?:DONE|DROPPED|SUPERSEDED|CANCELLED)\b"
+)
+
+
+def open_lines():
+    out = []
+    path = os.path.join(ROOT, FILES["P"])
+    for i, l in enumerate(open(path, encoding="utf-8").read().split("\n")):
+        head = l[:45]
+        if not l.startswith("- ") or not OPEN_TOK.search(head) or CLOSED_HEAD.match(l):
+            continue
+        cm = re.search(r"\b(\d\d)\.(\d\d)\b", head)
+        dm = last_due(l)
+        out.append(
+            (
+                i + 1,
+                d(cm.group(1), cm.group(2)) if cm else None,
+                d(dm.group(1), dm.group(2)) if dm else None,
+                l,
+            )
+        )
+    return out
+
+
+def extras():
+    ol = open_lines()
+    due_today = [(n, l[2:110]) for n, c, du, l in ol if du == today]
+    nodue = sorted(
+        (c or date.min, n)
+        for n, c, du, l in ol
+        if not re.search(r"\bDUE\b", l) and (c is None or c < today - timedelta(days=2))
+    )
+    return due_today, nodue
+
+
+def overdue_close():
+    ol = []
+    for n, c, du, l in open_lines():
+        eff = du if du is not None else (c + timedelta(days=2) if c is not None else None)
+        if eff is not None and eff < today:
+            ol.append((n, eff, du is None, l))
+    return ol, [(n, eff, is_def, l) for n, eff, is_def, l in ol if (today - eff).days > 7]
+
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "--list"
+_mp, _mw = sweep()
+if mode == "--sweep":
+    print(f"moved={_mp}/{_mw}")
+    sys.exit(0)
+rows = scan(mode == "--mark")
+if mode == "--gate":
+    if rows:
+        print(
+            f"PROMISES-DUE: {len(rows)} past-due promise/waiting item(s) (state/owner/PROMISES.md, WAITING.md). Mark each DONE, DROPPED (with owner order) "
+            f"or RESCHEDULED (new 'DUE DD.MM') via bin/main-ops/promise-due --list; MAIN never drops on its own. First: "
+            + " | ".join(f"{k}{n} due {dd}" for k, n, dd, _ in rows[:8]),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    sys.exit(0)
+for k, n, dd, t in rows:
+    print(f"{k}:{n}\tdue {dd}\t{t}")
+if mode == "--list":
+    _today, _nodue = extras()
+    for n, t in _today:
+        print(f"DUE-TODAY P:{n}\t{t}")
+    _over, _close = overdue_close()
+    print(f"OVERDUE {len(_over)}: " + (" ".join(f"L{n}" for n, _, _, _ in _over) or "none"))
+    for n, du, is_def, t in _close:
+        kind = "default, " if is_def else ""
+        print(
+            f"CLOSE? P:{n}\tdue {du:%d.%m} ({kind}{(today - du).days} d past): mark DONE / DROPPED (owner order)\t{t[2:110]}"
+        )
+    print(f"NODUE {len(_nodue)}: " + (" ".join(f"L{n}" for _, n in _nodue[:5]) or "none"))
+print(f"{len(rows)} stale")

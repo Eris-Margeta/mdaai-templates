@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+# machine-settings: compares the settings files kept in state/rules/machine-settings with a machine.
+# Run by hand after a reinstall or a change; it writes only with --apply and the machine's name.
+# Without it, a setting tuned by hand is lost with the next reinstall.
+import argparse
+import os
+import posixpath
+import re
+import sys
+import tempfile
+from dataclasses import dataclass
+
+HEADER_RE = re.compile(r"^#\s*([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+SECTION_RE = re.compile(r"^\[([^\]]+)\]$")
+REQUIRED_HEADERS = ("target", "machines", "cause", "way-back")
+KNOWN_FACTS = frozenset({"all", "runs docker", "spinning disks", "has systemd"})
+
+
+class RuleError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Rule:
+    source_path: str
+    raw_text: str
+    target: str
+    clauses: tuple[str, ...]
+    cause: str
+    way_back: str
+
+
+def default_rules_dir() -> str:
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    return os.path.join(repo, "state", "rules", "machine-settings")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="machine-settings",
+        description="Compare machine setting files under a root folder with state/rules/machine-settings/.",
+        allow_abbrev=False,
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    cmp_p = sub.add_parser(
+        "compare",
+        help="Compare applicable repo settings against files under --root (read-only unless --apply --machine <name>).",
+        allow_abbrev=False,
+    )
+    cmp_p.add_argument(
+        "--root",
+        required=True,
+        help="Root folder of the machine to inspect (e.g. / or a planted folder under $TMPDIR).",
+    )
+    cmp_p.add_argument(
+        "--machine",
+        default=None,
+        help="Machine name (optional for compare; required when using --apply).",
+    )
+    cmp_p.add_argument(
+        "--rules",
+        default=None,
+        help="Override rules folder (default: state/rules/machine-settings).",
+    )
+    cmp_p.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write missing or changed applicable setting files under --root (requires --machine <name>).",
+    )
+    return parser
+
+
+def join_root(root: str, target: str) -> str:
+    return os.path.join(root, target.lstrip("/"))
+
+
+def validate_target(raw_target: str, source_path: str) -> str:
+    t = raw_target.strip()
+    if not t.startswith("/"):
+        raise RuleError(f"{source_path}: target must be an absolute path: {raw_target!r}")
+    parts = [p for p in t.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise RuleError(f"{source_path}: invalid target path: {raw_target!r}")
+    return posixpath.normpath(t)
+
+
+def parse_clauses(raw_machines: str, source_path: str) -> tuple[str, ...]:
+    clauses = tuple(c.strip() for c in raw_machines.split(",") if c.strip())
+    if not clauses:
+        raise RuleError(f"{source_path}: empty machines selector")
+    for clause in clauses:
+        low = clause.lower()
+        if low in KNOWN_FACTS:
+            continue
+        if low.startswith("machine:") and clause.split(":", 1)[1].strip():
+            continue
+        raise RuleError(f"{source_path}: unknown machine fact {clause!r}")
+    return clauses
+
+
+def parse_rule_file(path: str) -> Rule:
+    with open(path, encoding="utf-8") as fh:
+        raw_text = fh.read()
+    headers: dict[str, str] = {}
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("#"):
+            break
+        m = HEADER_RE.match(stripped)
+        if m:
+            key = m.group(1).strip().lower()
+            val = m.group(2).strip()
+            if key in REQUIRED_HEADERS:
+                headers[key] = val
+    missing = [k for k in REQUIRED_HEADERS if not headers.get(k)]
+    if missing:
+        raise RuleError(f"{path}: missing required header(s): {', '.join(missing)}")
+    target = validate_target(headers["target"], path)
+    clauses = parse_clauses(headers["machines"], path)
+    return Rule(
+        source_path=path,
+        raw_text=raw_text,
+        target=target,
+        clauses=clauses,
+        cause=headers["cause"],
+        way_back=headers["way-back"],
+    )
+
+
+def load_rules(rules_dir: str) -> list[Rule]:
+    if not os.path.isdir(rules_dir):
+        raise RuleError(f"rules directory not found: {rules_dir}")
+    rules: list[Rule] = []
+    for entry in sorted(os.listdir(rules_dir)):
+        if entry.startswith((".", "README")):
+            continue
+        full = os.path.join(rules_dir, entry)
+        if not os.path.isfile(full):
+            continue
+        rules.append(parse_rule_file(full))
+    return rules
+
+
+def read_machine_facts(root: str) -> set[str]:
+    facts_path = join_root(root, "/etc/machine-facts")
+    if not os.path.isfile(facts_path):
+        return set()
+    facts: set[str] = set()
+    try:
+        with open(facts_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    facts.add(s.lower())
+    except OSError:
+        return set()
+    return facts
+
+
+def effective_machine_name(root: str, machine_name: str | None) -> str:
+    if machine_name:
+        return machine_name.strip()
+    hp = join_root(root, "/etc/hostname")
+    if os.path.isfile(hp):
+        try:
+            with open(hp, encoding="utf-8", errors="replace") as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def has_spinning_disks(root: str, facts: set[str]) -> bool:
+    if "spinning disks" in facts:
+        return True
+    sys_block = join_root(root, "/sys/block")
+    if not os.path.isdir(sys_block):
+        return False
+    try:
+        entries = sorted(os.listdir(sys_block))
+    except OSError:
+        return False
+    for dev in entries:
+        if dev.startswith(("sr", "loop", "ram", "zram")):
+            continue
+        rot = os.path.join(sys_block, dev, "queue", "rotational")
+        try:
+            with open(rot, encoding="utf-8", errors="replace") as fh:
+                if fh.read().strip() == "1":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def clause_matches(clause: str, root: str, machine_name: str | None, facts: set[str]) -> bool:
+    low = clause.lower()
+    if low == "all":
+        return True
+    if low == "runs docker":
+        return (
+            "runs docker" in facts
+            or os.path.exists(join_root(root, "/etc/docker"))
+            or os.path.exists(join_root(root, "/usr/bin/docker"))
+            or os.path.exists(join_root(root, "/usr/bin/dockerd"))
+        )
+    if low == "spinning disks":
+        return has_spinning_disks(root, facts)
+    if low == "has systemd":
+        return "has systemd" in facts or os.path.exists(join_root(root, "/etc/systemd"))
+    if low.startswith("machine:"):
+        want = clause.split(":", 1)[1].strip().lower()
+        got = effective_machine_name(root, machine_name).lower()
+        return bool(got) and (got == want or got == f"dev-{want}")
+    return False
+
+
+def rule_applies(rule: Rule, root: str, machine_name: str | None, facts: set[str]) -> bool:
+    return all(clause_matches(c, root, machine_name, facts) for c in rule.clauses)
+
+
+def effective_lines(text: str) -> list[str]:
+    out: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        out.append(s)
+    return out
+
+
+def parse_effective_settings(text: str) -> tuple[str, dict[str, list[str]] | list[str]]:
+    lines = effective_lines(text)
+    if not lines:
+        return ("lines", [])
+    kv: dict[str, list[str]] = {}
+    section = ""
+    for line in lines:
+        sec_m = SECTION_RE.match(line)
+        if sec_m:
+            section = sec_m.group(1).strip()
+            continue
+        if "=" not in line:
+            return ("lines", lines)
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k:
+            return ("lines", lines)
+        full_key = f"{section}.{k}" if section else k
+        kv.setdefault(full_key, []).append(v)
+    return ("kv", kv)
+
+
+def fmt_values(vals: list[str] | None) -> str:
+    if vals is None:
+        return "<missing>"
+    if len(vals) == 1:
+        return vals[0]
+    return ",".join(vals)
+
+
+def compare_rule(rule: Rule, root: str) -> tuple[str, str | None]:
+    machine_path = join_root(root, rule.target)
+    if not os.path.exists(machine_path):
+        return ("MISSING", f"MISSING {rule.target}")
+    with open(machine_path, encoding="utf-8", errors="replace") as fh:
+        machine_text = fh.read()
+    repo_kind, repo_data = parse_effective_settings(rule.raw_text)
+    mach_kind, mach_data = parse_effective_settings(machine_text)
+    if repo_kind == "kv" and mach_kind == "kv":
+        assert isinstance(repo_data, dict) and isinstance(mach_data, dict)
+        keys = list(repo_data.keys()) + [k for k in mach_data if k not in repo_data]
+        diffs: list[str] = []
+        for k in keys:
+            if repo_data.get(k) != mach_data.get(k):
+                diffs.append(
+                    f"{k}: repo={fmt_values(repo_data.get(k))} machine={fmt_values(mach_data.get(k))}"
+                )
+        if not diffs:
+            return ("MATCH", None)
+        return ("CHANGED", f"CHANGED {rule.target} " + "; ".join(diffs))
+    rl = effective_lines(rule.raw_text)
+    ml = effective_lines(machine_text)
+    if rl == ml:
+        return ("MATCH", None)
+    rs = "; ".join(rl) if rl else "<empty>"
+    ms = "; ".join(ml) if ml else "<empty>"
+    return ("CHANGED", f'CHANGED {rule.target} repo="{rs}" machine="{ms}"')
+
+
+def apply_rule(rule: Rule, root: str) -> None:
+    dest = join_root(root, rule.target)
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".machine-settings-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rule.raw_text)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def find_unknowns(applicable_rules: list[Rule], root: str) -> list[str]:
+    known_targets = {r.target for r in applicable_rules}
+    managed_dirs = sorted(
+        {
+            posixpath.dirname(r.target)
+            for r in applicable_rules
+            if posixpath.basename(posixpath.dirname(r.target)).endswith(".d")
+        }
+    )
+    unknowns: list[str] = []
+    for d in managed_dirs:
+        host_dir = join_root(root, d)
+        if not os.path.isdir(host_dir):
+            continue
+        for entry in sorted(os.listdir(host_dir)):
+            if entry.startswith((".", "README")) or entry.endswith("~"):
+                continue
+            full = os.path.join(host_dir, entry)
+            if os.path.isdir(full):
+                continue
+            target_path = posixpath.join(d, entry)
+            if target_path not in known_targets:
+                unknowns.append(f"UNKNOWN {target_path}")
+    return unknowns
+
+
+def run_compare(args: argparse.Namespace) -> int:
+    if args.apply and (not args.machine or not args.machine.strip()):
+        print("machine-settings: REFUSED: --apply requires --machine <name>", file=sys.stderr)
+        return 2
+    root = args.root
+    if not os.path.isdir(root):
+        print(f"machine-settings: --root is not a directory: {root}", file=sys.stderr)
+        return 2
+    if args.apply:
+        hp = join_root(root, "/etc/hostname")
+        if os.path.exists(hp):
+            try:
+                with open(hp, encoding="utf-8", errors="replace") as fh:
+                    host = fh.read().strip()
+            except OSError as exc:
+                print(
+                    f"machine-settings: REFUSED: cannot read {hp} to verify --machine: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+            machine_name = args.machine.strip()
+            want = machine_name.lower()
+            got = host.lower()
+            if got not in (want, f"dev-{want}"):
+                print(
+                    f"machine-settings: REFUSED: --machine {machine_name!r} does not match {hp} ({host!r})",
+                    file=sys.stderr,
+                )
+                return 2
+    rules_dir = args.rules if args.rules is not None else default_rules_dir()
+    try:
+        rules = load_rules(rules_dir)
+    except RuleError as exc:
+        print(f"machine-settings: {exc}", file=sys.stderr)
+        return 2
+
+    facts = read_machine_facts(root)
+    applicable = [r for r in rules if rule_applies(r, root, args.machine, facts)]
+
+    seen_targets: dict[str, str] = {}
+    for r in applicable:
+        if r.target in seen_targets:
+            print(
+                f"machine-settings: duplicate target {r.target} in {seen_targets[r.target]} and {r.source_path}",
+                file=sys.stderr,
+            )
+            return 2
+        seen_targets[r.target] = r.source_path
+
+    findings: list[str] = []
+    for r in applicable:
+        status, line = compare_rule(r, root)
+        if status == "MATCH":
+            continue
+        if args.apply:
+            apply_rule(r, root)
+            print(f"APPLIED {r.target}")
+        else:
+            assert line is not None
+            findings.append(line)
+
+    unknowns = find_unknowns(applicable, root)
+    findings.extend(unknowns)
+    for line in findings:
+        print(line)
+    return 1 if findings else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "compare":
+        return run_compare(args)
+    print(f"machine-settings: unknown command {args.command!r}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

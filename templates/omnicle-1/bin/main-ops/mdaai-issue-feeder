@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# mdaai-issue-feeder: turns each open issue of the repository in setup.toml ([issues] repo) into one
+# card that cuts the work.
+# Started by its timer; --dry-run only prints.
+# Without it, issues lie open until somebody reads them.
+import fcntl, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+_DIR = str(Path(__file__).resolve().parent)
+if _DIR not in sys.path:
+    sys.path.insert(0, _DIR)
+import localstamp
+
+ROOT = Path(os.environ.get("MDAAI_ROOT", "/opt/mdaai/hq"))
+GH = os.environ.get("GH_BIN", "gh")
+REPO = os.environ.get("ISSUE_REPO", "")
+WORKER = os.environ.get("WORKER_BIN", str(ROOT / "bin/main-ops/claude-worker.sh"))
+MAP = ROOT / "state/main/mdaai-issue-cards.tsv"
+CLAIMS = ROOT / "state/main/mdaai-issue-claims"
+INBOX = ROOT / "state/inbox/inbox.tsv"
+SKIP_LABELS = ("downtime", "hold")
+MAX_CUTTERS = 2
+PRESEED = []
+
+
+def inbox(kind, ident, text):
+    INBOX.parent.mkdir(parents=True, exist_ok=True)
+    line = "%s\thelper\t%s\t%s\t-\t%s\t-\n" % (localstamp.stamp(), ident, kind, text[:200])
+    with open(ROOT / "state/inbox/.bg.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        with open(INBOX, "a") as f:
+            f.write(line)
+
+
+def load_map():
+    rows = {}
+    if MAP.exists():
+        for l in MAP.read_text().splitlines():
+            p = l.split("\t")
+            if len(p) >= 3 and p[0].isdigit():
+                rows[p[0]] = (p + [""] * 4)[:4]
+    else:
+        for n, c, s, no in PRESEED:
+            rows[n] = [n, c, s, no]
+    return rows
+
+
+def save_map(rows):
+    MAP.parent.mkdir(parents=True, exist_ok=True)
+    tmp = MAP.with_suffix(".tmp")
+    tmp.write_text(
+        "".join("\t".join(r) + "\n" for _, r in sorted(rows.items(), key=lambda kv: int(kv[0])))
+    )
+    tmp.replace(MAP)
+
+
+def card_state(cid):
+    ab = ROOT / "state/main/abandoned.txt"
+    if ab.exists() and any(l.split(" ")[0] == cid for l in ab.read_text().splitlines()):
+        return "ended-abandoned"
+    res = ROOT / "state/workers" / (cid + ".result")
+    if res.exists():
+        last = [l for l in res.read_text().splitlines() if l.strip()][-1:] or [""]
+        w = last[0].split()
+        if w[:1] == ["DIDNT"]:
+            return "ended-DIDNT"
+        if w[:1] == ["DID"]:
+            return "done"
+    return "live"
+
+
+def owner_card(n):
+    name = REPO.rsplit("/", 1)[-1]
+    ref = re.compile(
+        r"(?<![\w/-])(?:%s|%s)#%s(?!\d)" % (re.escape(REPO), re.escape(name), re.escape(n))
+    )
+    num = re.compile(r"(?<![\w&])#%s\b" % re.escape(n))
+    dep = re.compile(r"(?i)^[#\-\s]*(?:HOLD|UNHELD|DEPS|DEP|DEPENDS|WAIT|BLOCKED-BY)\b")
+    fixtok = re.compile(r"W\d{4}-ISS%s(?![0-9])[A-Z0-9-]*" % re.escape(n))
+    cands = []
+    for bp in (ROOT / "state/workers").glob("*.brief.md"):
+        cid = bp.name[: -len(".brief.md")]
+        try:
+            mt = bp.stat().st_mtime
+            if time.time() - mt > 14 * 86400 or "CUT" in cid:
+                continue
+            text = bp.read_text(errors="replace")
+        except OSError:
+            continue
+        if re.search(r"(?mi)^ROLE:\s*cutter\b", text):
+            continue
+        lines = [l for l in text.splitlines() if not dep.match(l)]
+        text = "\n".join(lines)
+        if any(
+            t != cid and not cid.startswith(t + "-R") for t in fixtok.findall(text)
+        ) and not fixtok.search(cid):
+            continue
+        title = lines[0] if lines else ""
+        hit = bool(ref.search(text))
+        if not hit and re.search(r"(?m)^(?:REPO|Repo)\s+/opt/mdaai/hq\s*$", text):
+            for m in num.finditer(title):
+                pre = title[max(0, m.start() - 14) : m.start()].upper()
+                if not ("MISTAKE" in pre or "ORDER" in pre or "PR " in pre):
+                    hit = True
+        if hit and card_state(cid) in ("live", "done"):
+            cands.append((mt, cid))
+    return max(cands)[1] if cands else None
+
+
+def cutters_running():
+    if "CUTTERS_RUNNING" in os.environ:
+        return int(os.environ["CUTTERS_RUNNING"])
+    r = subprocess.run(
+        [
+            "systemctl",
+            "--user",
+            "list-units",
+            "mdaai-w-*CUT*",
+            "--no-legend",
+            "--plain",
+            "--state=active,activating",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return len([l for l in r.stdout.splitlines() if l.strip()])
+
+
+def brief(cid, it):
+    body = (it.get("body") or "").strip()
+    return (
+        "# %s (opus, ROLE: cutter; wall 60) cut issue #%s into worker cards\nROLE: cutter\n"
+        "Source: GitHub issue %s#%s `%s` (labels: %s).\n\nISSUE BODY:\n%s\n\n"
+        "TASK: cut the smallest worker card(s) that solve this issue (lowest fitting model; FILES disjoint from running cards per "
+        "state/cards cards-running/claims; a DATASAFE line; a TEST; a last line) and launch them via bin/main-ops/claude-worker.sh. "
+        "Every worker card gets its OWN worktree: run `bin/main-ops/card-worktree /opt/mdaai/hq <ID>` (branch card/<ID> from the "
+        "current main tip), write `WORKTREE: /opt/mdaai/work/worktrees/<ID> (branch card/<ID>)` in the brief and pass that path as the cwd "
+        "argument of claude-worker.sh. NEVER cwd /opt/mdaai/hq for a worker: that commits straight onto main = self-land. "
+        "If this issue belongs to a project repository, do not cut it here: `gh issue transfer <n> <project repo>` per state/ISSUE-REPOS.tsv and end "
+        "`DID <ID> cards=transferred:<repo>#<n>`; new problems you find go to the project's own repo (bin/main-ops/issue-file), never the one of this setup. "
+        "In every worker brief `REPO: <path>` stands alone on its line (nothing after the path); the commit rule goes on its own line (`ROLE-NOTE: Commit only on your branch. ...`). "
+        "Worker cards that fix issue n end their last-line template with `fixed=#<n>` (or `attempted=#<n>` when only part is solved). "
+        "Before launching, run python3 -I /opt/mdaai/hq/bin/main-ops/cutgate.py briefcheck <every brief> --round <ids> and fix every REFUSED line (TESTFILES: put the asserting test in FILES; DONE: add REOPEN:); the post-gate turns your DID into DIDNT WHY:CUTCHECK otherwise. "
+        "Do not land them. Final line exactly: `DID %s cards=<ids>` or `DIDNT %s WHY:<reason>`.\n"
+        % (
+            cid,
+            it["number"],
+            REPO,
+            it["number"],
+            it["title"],
+            ",".join(l["name"] for l in it.get("labels", [])),
+            body,
+            cid,
+            cid,
+        )
+    )
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    if not REPO:
+        print("feeder: no repository: set issues.repo in setup.toml, then run mdaai-setup apply units")
+        return 2
+    lock = open(ROOT / "state/main/.mdaai-issue-feeder.lock", "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("feeder: another tick running")
+        return 0
+    r = subprocess.run(
+        [
+            GH,
+            "issue",
+            "list",
+            "-R",
+            REPO,
+            "--state",
+            "open",
+            "--limit",
+            "200",
+            "--json",
+            "number,title,labels,updatedAt,body",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        if r.returncode != 0:
+            raise ValueError("gh rc %d: %s" % (r.returncode, r.stderr.strip()[:120]))
+        issues = json.loads(r.stdout)
+        if not isinstance(issues, list):
+            raise ValueError("gh output not a list")
+    except ValueError as e:
+        msg = "mdaai-issue-feeder: gh issue list failed, no issue state known: %s" % e
+        print(msg)
+        if not dry:
+            inbox("ALARM", "MDAAI-ISSUE", msg)
+        return 1
+    rows = load_map()
+    running = cutters_running()
+    stop = (ROOT / "state/main/weekly-limit").exists() or (ROOT / "state/main/FREEZE").exists()
+    for it in sorted(issues, key=lambda i: i["number"]):
+        n = str(it["number"])
+        labels = {l["name"] for l in it.get("labels", [])}
+        row = rows.get(n)
+        skip = sorted(labels & set(SKIP_LABELS))
+        if skip:
+            tag = "label:" + skip[0]
+            print("#%s skipped (%s)" % (n, skip[0]))
+            if not dry and not (row and row[2] == "skipped"):
+                inbox(
+                    "INFO",
+                    "MDAAI-ISSUE",
+                    "WHY:MDAAI-ISSUE %s skipped, label %s (feeder does not cut it)" % (n, skip[0]),
+                )
+                rows[n] = [n, row[1] if row else "-", "skipped", tag]
+            continue
+        if row and row[2] == "skipped":
+            row = None
+            rows.pop(n, None)
+        if row:
+            cids = [c for c in row[1].split(",") if c and c != "-"]
+            sts = [card_state(c) for c in cids]
+            if "live" in sts or (cids and all(s == "done" for s in sts)):
+                print(
+                    "#%s -> %s (%s)"
+                    % (n, row[1], "live" if "live" in sts else "done, issue still open")
+                )
+                continue
+            bad = [(c, s) for c, s in zip(cids, sts) if s.startswith("ended-")]
+            if bad:
+                print("#%s -> %s ended %s" % (n, bad[0][0], bad[0][1][6:]))
+                if row[2] != "ended-noted" and not dry:
+                    inbox(
+                        "DIDNT",
+                        "MDAAI-ISSUE",
+                        "WHY:MDAAI-ISSUE %s card %s ended %s" % (n, bad[0][0], bad[0][1][6:]),
+                    )
+                    row[2] = "ended-noted"
+                continue
+        own = owner_card(n)
+        if own:
+            if dry:
+                print("#%s WOULD record owner %s" % (n, own))
+            else:
+                st = card_state(own)
+                rows[n] = [n, own, "card", "owner-brief " + time.strftime("%F")]
+                inbox(
+                    "INFO",
+                    "MDAAI-ISSUE",
+                    "WHY:MDAAI-ISSUE %s owned by %s (%s): launch that brief, no new cutter"
+                    % (n, own, st),
+                )
+                print("#%s owned by %s, no cutter" % (n, own))
+            continue
+        cid = "ISS%s-CUT" % n
+        if stop:
+            print("#%s needs a cutter, held: weekly-limit/FREEZE flag" % n)
+            continue
+        if running >= MAX_CUTTERS:
+            print("#%s needs a cutter, held: %d cutters running" % (n, running))
+            continue
+        if dry:
+            print("#%s WOULD launch cutter %s" % (n, cid))
+            running += 1
+            continue
+        CLAIMS.mkdir(parents=True, exist_ok=True)
+        try:
+            os.close(os.open(CLAIMS / n, os.O_CREAT | os.O_EXCL))
+        except FileExistsError:
+            print("#%s claim exists, no second cutter" % n)
+            continue
+        bp = ROOT / "state/workers" / (cid + ".brief.md")
+        bp.write_text(brief(cid, it))
+        p = subprocess.run(
+            [WORKER, cid, "opus", str(bp)], capture_output=True, text=True, cwd=str(ROOT)
+        )
+        if p.returncode != 0:
+            (CLAIMS / n).unlink(missing_ok=True)
+            msg = "cutter %s for issue %s not launched rc %d: %s" % (
+                cid,
+                n,
+                p.returncode,
+                (p.stdout + p.stderr).strip()[-120:],
+            )
+            print(msg)
+            inbox("ALARM", "MDAAI-ISSUE", msg)
+            continue
+        rows[n] = [n, cid, "cutter", time.strftime("%F %T")]
+        running += 1
+        print("#%s launched cutter %s" % (n, cid))
+    if not dry:
+        save_map(rows)
+    return 0
+
+
+sys.exit(main())

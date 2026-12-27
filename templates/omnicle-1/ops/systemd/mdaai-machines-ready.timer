@@ -1,0 +1,9 @@
+[Unit]
+Description=every tool of the projects on every machine
+
+[Timer]
+OnCalendar=*:12:00
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

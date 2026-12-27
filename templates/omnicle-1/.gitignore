@@ -1,10 +1,8 @@
-# secrets never live in this folder
-.env
-*.key
-*.pem
-secrets/
-# scratch
-tmp/
-*.tmp
-# the private denylist for tools/privacy-scan.sh is kept outside the repository
-denylist*.txt
+setup.toml
+ops/newhost/settings.toml
+.htim/
+private/
+state/secrets/
+state/out/
+__pycache__/
+*.pyc

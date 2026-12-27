@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# heavy-lock: runs a heavy command only when a slot is free; otherwise it waits in line.
+# Put in front of test and CI commands by other tools, or by hand; --gate runs it alone.
+# Without it, too many heavy jobs run at once and they slow down or fail each other.
+set -u
+LOCK=${HEAVY_LOCK:-${SITE_BROWSER_LOCK:-/tmp/company-site-browser-suite.flock}}
+CAP_FILE=${HEAVY_LOCK_CAP_FILE:-/opt/mdaai/hq/state/rules/HEAVY-LOCK-CAP}
+CAP_FLAG=
+gate=0
+status=0
+nopts=0
+while [ $# -gt 0 ]; do
+  case $1 in
+  --gate)
+    gate=1
+    nopts=$((nopts + 1)); shift
+    ;;
+  --cap)
+    CAP_FLAG=${2:?--cap needs N}
+    nopts=$((nopts + 2)); shift 2
+    ;;
+  --status)
+    status=1
+    nopts=$((nopts + 1)); shift
+    ;;
+  --)
+    nopts=$((nopts + 1)); shift; break
+    ;;
+  -*)
+    echo "heavy-lock: REFUSED unknown option '$1'" >&2; exit 2
+    ;;
+  *) break ;;
+  esac
+done
+USAGE="usage: heavy-lock [--gate] [--cap N] -- <cmd...> | heavy-lock --status"
+if [ $status -eq 1 ]; then
+  [ $nopts -eq 1 ] && [ $# -eq 0 ] || {
+    echo "$USAGE" >&2; exit 2
+  }
+fi
+[ $status -eq 1 ] || [ $# -ge 1 ] || {
+  echo "$USAGE" >&2; exit 2
+}
+if [ -n "$CAP_FLAG" ]; then
+  [[ $CAP_FLAG =~ ^[1-9][0-9]*$ ]] || {
+    echo "heavy-lock: bad cap '$CAP_FLAG'" >&2; exit 2
+  }
+elif [ -n "${HEAVY_LOCK_CAP:-}" ]; then
+  [[ $HEAVY_LOCK_CAP =~ ^[1-9][0-9]*$ ]] || {
+    echo "heavy-lock: bad cap '$HEAVY_LOCK_CAP'" >&2; exit 2
+  }
+fi
+CAP=2
+CAP_SRC=default
+cap_warned=0
+cap_now() {
+  local v
+  if [ -n "$CAP_FLAG" ]; then
+    CAP=$CAP_FLAG
+    CAP_SRC=flag; return
+  fi
+  if [ -n "${HEAVY_LOCK_CAP:-}" ]; then
+    CAP="$HEAVY_LOCK_CAP"
+    CAP_SRC=env; return
+  fi
+  CAP=2
+  CAP_SRC=default
+  [ -r "$CAP_FILE" ] || return 0
+  v=$(head -n1 "$CAP_FILE" 2>/dev/null | tr -d '[:space:]')
+  if [[ $v =~ ^[1-9][0-9]*$ ]]; then
+    CAP="$v"
+    CAP_SRC=file
+  elif [ $cap_warned -eq 0 ]; then
+    cap_warned=1
+    echo "heavy-lock: bad cap file $CAP_FILE '$v' -> 2" >&2
+  fi
+}
+
+if [ $status -eq 1 ]; then
+  cap_now
+  echo "cap=$CAP source=$CAP_SRC"
+  lk=$(readlink -f "$LOCK" 2>/dev/null || echo "$LOCK")
+  locks=$(lslocks -n -o PID,MODE,PATH 2>/dev/null)
+  unit_of() { grep -o 'mdaai-[A-Za-z0-9_.-]*\.service' "/proc/$1/cgroup" 2>/dev/null | head -n1 | sed 's/\.service$//'; }
+  pinfo() { ps -o etime= -o args= -p "$1" 2>/dev/null | sed 's/^ *//' | cut -c1-140; }
+  max=$CAP
+  for f in "$LOCK".slot*; do
+    [ -e "$f" ] || continue
+    k=${f##*.slot}
+    [[ $k =~ ^[0-9]+$ ]] && [ "$k" -gt "$max" ] && max=$k
+  done
+  for i in $(seq 1 "$max"); do
+    p=$(awk -v a="$LOCK.slot$i" -v b="$lk.slot$i" '$3==a||$3==b{print $1; exit}' <<<"$locks")
+    if [ -n "$p" ]; then
+      u=$(unit_of "$p")
+      inf=$(pinfo "$p")
+      et=${inf%% *}
+      cm=${inf#* }
+      kd=$(head -n1 "$LOCK.slot$i" 2>/dev/null | tr -cd 'a-z')
+      echo "slot$i pid=$p kind=${kd:-shared} unit=${u:--} etime=${et:-?} cmd=$(printf %s "$cm" | cut -c1-120)"
+    else
+      echo "slot$i free"
+    fi
+  done
+  mainl=$(awk -v a="$LOCK" -v b="$lk" '$3==a||$3==b{print $1" "$2}' <<<"$locks")
+  if [ -n "$mainl" ]; then
+    while read -r p m; do
+      case $m in READ* | SHARED*) m=shared ;; *) m=exclusive ;; esac
+      echo "main $m pid=$p"
+    done <<<"$mainl"
+  else
+    echo "main free"
+  fi
+  wl=
+  for m in "$LOCK".wait.*; do
+    [ -e "$m" ] || continue
+    wp=${m##*.wait.}
+    [[ $wp =~ ^[0-9]+$ ]] || continue
+    if kill -0 "$wp" 2>/dev/null; then
+      inf=$(pinfo "$wp")
+      et=${inf%% *}
+      wl+="waiter pid=$wp etime=${et:-?} cmd=$(head -c 120 "$m" 2>/dev/null | tr '\n' ' ')"$'\n'
+    else
+      rm -f -- "$m"
+    fi
+  done
+  echo "waiters=$(printf %s "$wl" | grep -c .)"
+  printf %s "$wl"
+  exit 0
+fi
+
+is_company_dir() {
+  local d=$1
+  [ -d "$d" ] || return 1
+  git -C "$d" remote get-url origin 2>/dev/null | grep -q 'company-site' && return 0
+  local top
+  top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || top=$d
+  [ -f "$top/package.json" ] && grep -Eq '"name"[[:space:]]*:[[:space:]]*"[^"]*company-site' "$top/package.json" && return 0
+  return 1
+}
+company_by_repo() {
+  local rest=" $* " d
+  is_company_dir "$PWD" && return 0
+  while [[ $rest =~ [[:space:]]cd[[:space:]]+[\"\']?([^[:space:]\;\&\|\"\']+) ]]; do
+    d=${BASH_REMATCH[1]}
+    rest=${rest#*"${BASH_REMATCH[0]}"}
+    is_company_dir "$d" && return 0
+  done
+  return 1
+}
+if [ $gate -eq 0 ] && [[ " $* " == *verify* ]] && { [[ "$PWD $*" == *company-site* ]] || company_by_repo "$@"; }; then
+  gate=1
+  echo "heavy-lock: company-site gate -> --gate"
+fi
+
+held_mode=
+case ${HEAVY_LOCK_HELD:-} in "$LOCK":shared) held_mode=shared ;; "$LOCK":exclusive) held_mode=exclusive ;; "$LOCK":gate) held_mode=gate ;; esac
+[ -z "$held_mode" ] && [ "${SITE_BROWSER_LOCK_HELD:-}" = "$LOCK" ] && held_mode=gate
+if [ -n "$held_mode" ]; then
+  if [ "$held_mode" = shared ] && [ $gate -eq 1 ]; then
+    echo "heavy-lock: REFUSED lock-order: exclusive inside shared holder" >&2
+    exit 75
+  fi
+  echo "heavy-lock: re-entrant (held $held_mode)"
+  exec "$@"
+fi
+
+holder() {
+  local f=$1 p u
+  p=$(lslocks -n -o PID,PATH 2>/dev/null | awk -v f="$f" '$2==f{print $1; exit}')
+  [ -n "$p" ] || {
+    echo unknown; return
+  }
+  u=$(grep -o 'mdaai-[A-Za-z0-9_.-]*\.service' "/proc/$p/cgroup" 2>/dev/null | head -n1)
+  echo "$p${u:+/${u%.service}}"
+}
+waited=0
+announce() {
+  local now
+  now=$(date +%s)
+  if [ $waited -eq 0 ] || [ $((now - waited)) -ge 60 ]; then
+    echo "WAIT heavy-lock holder=$(holder "$1") waiting for host-wide browser lock ($LOCK)"
+    waited=$now
+  fi
+}
+
+exec 9>>"$LOCK" || {
+  echo "heavy-lock: cannot open $LOCK" >&2; exit 2
+}
+WAITM="$LOCK.wait.$$"
+printf '%s\n' "$*" >"$WAITM" 2>/dev/null
+trap 'rm -f -- "$WAITM"' EXIT
+got=0
+SLOT=0
+while [ $got -eq 0 ]; do
+  cap_now
+  for i in $(seq 1 "$CAP"); do
+    exec 8>>"$LOCK.slot$i" || continue
+    if flock -n -x 8; then
+      got=1
+      SLOT=$i; break
+    fi
+    exec 8>&-
+  done
+  [ $got -eq 1 ] || {
+    announce "$LOCK.slot1"
+    sleep 1
+  }
+done
+if [ $gate -eq 1 ]; then kind=gate; else kind=shared; fi
+printf '%s\n' "$kind" >"$LOCK.slot$SLOT" 2>/dev/null
+DOOR="$(dirname "$(readlink -f "$0")")/fair-yield"
+t0=$SECONDS
+no_said=
+while :; do
+  until flock -n -s 9; do
+    announce "$LOCK"
+    flock -w 5 -s 9 && break
+  done
+  [ -x "$DOOR" ] || break
+  ans=$("$DOOR" ask host-main "${BG_ID:-heavy-lock-$$}" --class browser --pid $$ --watch -- "$@" 2>/dev/null)
+  rc=$?
+  if [ $rc -ne 75 ]; then
+    [ $rc -ne 0 ] || [ "${ans##* }" = - ] || export FAIR_GRANT="${ans##* }"
+    break
+  fi
+  flock -u 9
+  [ "${HEAVY_LOCK_MAX:-0}" -eq 0 ] || [ $((SECONDS - t0)) -lt "$HEAVY_LOCK_MAX" ] || {
+    echo "heavy-lock: no threads within ${HEAVY_LOCK_MAX}s ($ans): not started, no test result" >&2; exit 75
+  }
+  [ -n "$no_said" ] && [ $((SECONDS - no_said)) -lt 60 ] || {
+    echo "WAIT heavy-lock for threads: ${ans#no }"
+    no_said=$SECONDS
+  }
+  sleep "${HEAVY_LOCK_ASK:-5}"
+done
+rm -f -- "$WAITM"
+trap - EXIT
+export HEAVY_LOCK_SLOT=$SLOT
+if [ $gate -eq 1 ]; then
+  prof=${HEAVY_LOCK_GATE_PROFILE_ROOT:-${TMPDIR:-/tmp}/heavy-lock-gate-profile}/slot$SLOT
+  mkdir -p -- "$prof" 2>/dev/null
+  export SITE_BROWSER_LOCK="$LOCK" SITE_BROWSER_LOCK_HELD="$LOCK" HEAVY_LOCK_HELD="$LOCK:gate"
+  export SITE_GATE_PORT=$((${HEAVY_LOCK_GATE_PORT_BASE:-47100} + SLOT - 1)) SITE_GATE_PROFILE_DIR="$prof"
+else
+  export HEAVY_LOCK_HELD="$LOCK:shared"
+fi
+exec "$@"

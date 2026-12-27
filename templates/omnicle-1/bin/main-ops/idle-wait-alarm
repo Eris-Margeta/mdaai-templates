@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+# idle-wait-alarm: reports a job that waits while a machine stands idle.
+# Run once a minute by a timer; a second timer watches that it runs.
+# Without it, work can stand still beside free machines and nobody sees it.
+"""idle-wait-alarm: a job waits while a machine stands idle = alarm.
+
+  idle-wait-alarm           one run (timer mdaai-idle-wait, once a minute)
+  idle-wait-alarm --watch   the watchdog of the first (own timer mdaai-idle-wait-watch): no run for 3 minutes = one inbox line
+
+A job waits: over 60 s in one of the queues for a machine:
+  - the marks of fair-yield, ci-local and the door (state/out/bg-*.qwait, last mark B or H, touched within 3 minutes);
+    the Mac's queue and waits for a card or a repository are no wait for a machine and do not count
+  - the door's own line ($FAIR_STATE/w-* and q-*, also for jobs without a mark)
+  - heavy-lock (<lock>.wait.<pid>)
+A machine is idle: load per core, used memory and disk wait (10 s) are ALL under 30 %. Files on a RAM disk (host-c) are not
+counted as used while 30 % of the memory is free: they lie there all day and would hide an idle machine for ever.
+Both = one inbox line per waiting job (machine, reason of the refusal), state/idle-wait/alarm.last (read by `feed`, which then
+refuses more builders for 30 minutes) and one row per run in state/idle-wait/<date>.tsv, whose last column adds up the day.
+A machine that cannot be asked is not idle; three runs in a row without an answer = one inbox line.
+The Slurm queue (`sinfo -N --json`, `squeue --json`, 5 s each; off only by the line `alarm 0` in
+state/rules/QUEUE-SWITCH), in the same run. Without -N sinfo merges machines in the same state into one record:
+  - a job pending over 60 s while a machine with its features and its size free is under 30 % busy = the alarm above
+  - a job no machine can take (size, or a tool that no machine has) = WHY:UNFIT at once, once, with what is missing
+  - a machine down or drained over 2 minutes (WHY:QUEUE-NODE), a controller without answer twice in a row
+    (WHY:QUEUE-CONTROLLER): one line, again every hour, one ...-OVER line at the end
+  The column queue_s_of_the_day adds up the seconds pending jobs waited beside an idle machine; "-" = not read.
+Reads only; writes state/idle-wait/ and the inbox. The question to a machine is one short ssh, ended there after 1 s.
+Test hooks: IDLE_ROOT, IDLE_RULES, IDLE_LOCK, IDLE_PROC, FAIR_STATE, ssh from PATH."""
+
+import os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)) + "/lib")
+import argguard
+
+argguard.check("0 --watch")
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+ENV = os.environ
+ROOT = ENV.get("IDLE_ROOT") or "/opt/mdaai/hq"
+OUT = os.path.join(ROOT, "state/idle-wait")
+RULES = ENV.get("IDLE_RULES") or os.path.join(ROOT, "state/rules/MACHINES.md")
+DOOR = ENV.get("FAIR_STATE") or "/tmp/fair-yield.%d" % os.getuid()
+LOCK = ENV.get("IDLE_LOCK") or "/tmp/company-site-browser-suite.flock"
+PROC = ENV.get("IDLE_PROC") or "/proc"
+LONG, IDLE, SILENT, FRESH = 60, 30.0, 180, 180
+SWITCH = os.path.join(ROOT, "state/rules/QUEUE-SWITCH")
+DOWN, AGAIN = 120, 3600
+BAD = {"DOWN", "DRAIN", "FAIL", "NOT_RESPONDING"}
+NOBODY = "no-tool"
+NOT_ROOM = {
+    "JobHeldUser",
+    "JobHeldAdmin",
+    "Dependency",
+    "DependencyNeverSatisfied",
+    "BeginTime",
+    "JobArrayTaskLimit",
+}
+QUEUES = r"(fair-yield|ci-host|door):"
+
+ASK = r"""echo "load $(cut -d' ' -f1 /proc/loadavg) $(nproc)"
+awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^Shmem:/{s=$2} END{print "mem", t, a, s+0}' /proc/meminfo
+awk '/^some/{sub("avg10=","",$2); print "io", $2}' /proc/pressure/io
+echo end"""
+
+
+def read(p):
+    try:
+        with open(p, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def write(name, text):
+    p = os.path.join(OUT, name)
+    with open(p + ".new", "w") as f:
+        f.write(text)
+    os.replace(p + ".new", p)
+
+
+def inbox(key, text):
+    d = os.path.join(ROOT, "state/inbox")
+    with open(d + "/.bg.lock", "a") as k:
+        fcntl.flock(k, fcntl.LOCK_EX)
+        with open(d + "/inbox.tsv", "a") as f:
+            row = [time.strftime("%Y-%m-%d %H:%M:%S"), "bg", key, "ALARM", "-"]
+            row += [re.sub(r"\s+", " ", text)[:400], "state/idle-wait/"]
+            f.write("\t".join(row) + "\n")
+    print(text, flush=True)
+
+
+def machine(host):
+    try:
+        if host == "host-main":
+            load = [read(PROC + "/loadavg").split()[0], os.cpu_count() or 1]
+            m = dict(re.findall(r"(?m)^(\w+):\s+(\d+)", read(PROC + "/meminfo")))
+            io = re.search(r"some avg10=([\d.]+)", read(PROC + "/pressure/io")).group(1)
+            rows = [
+                ["load", *load],
+                ["mem", m["MemTotal"], m["MemAvailable"], m.get("Shmem", 0)],
+                ["io", io],
+            ]
+        else:
+            opts = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=no"]
+            cmd = ["ssh", *opts, host, "timeout 1 sh -c '%s'" % ASK.replace("'", "'\\''")]
+            o = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL
+            )
+            rows = [x.split() for x in o.stdout.splitlines()]
+        v = {r[0]: r[1:] for r in rows if r and r[0] in ("load", "mem", "io")}
+        cpu = 100 * float(v["load"][0]) / int(v["load"][1])
+        total, free, ram_disk = (float(x) for x in v["mem"])
+        mem = 100 * (total - free) / total
+        if free > total * IDLE / 100:
+            mem = max(0.0, mem - 100 * ram_disk / total)
+        io = float(v["io"][0])
+    except (
+        subprocess.SubprocessError,
+        OSError,
+        LookupError,
+        AttributeError,
+        ValueError,
+        ZeroDivisionError,
+    ):
+        return None
+    parts = "processor %.0f %%, memory %.0f %%, disk wait %.0f %%" % (cpu, mem, io)
+    return (
+        max(cpu, mem, io),
+        parts,
+        [(r[2], int(r[1])) for r in rows if len(r) == 3 and r[0] == "ticket"],
+    )
+
+
+def born(pid):
+    try:
+        p = read("/proc/%d/stat" % pid).rsplit(")", 1)[1].split()
+        return "" if p[0] in "ZX" else p[19]
+    except IndexError:
+        return ""
+
+
+def waiting(now):
+    out, door = [], []
+    try:
+        names = os.listdir(DOOR)
+    except OSError:
+        names = []
+    for n in names:
+        if not re.fullmatch(r"[wq]-\d+(-[\w.]+)?", n):
+            continue
+        try:
+            r = json.loads(read(os.path.join(DOOR, n)))
+            if born(r["pid"]) == r["born"] and now - r.get("seen", now) <= FRESH:
+                door.append(r)
+        except (ValueError, KeyError, TypeError):
+            pass
+    marks = []
+    try:
+        for e in os.scandir(os.path.join(ROOT, "state/out")):
+            if e.name.endswith(".qwait") and now - e.stat().st_mtime <= FRESH:
+                marks.append((e.name[3:-6], read(e.path)))
+    except OSError:
+        pass
+    for i, text in marks:
+        last = [x.split(" ", 2) for x in text.splitlines() if re.match(r"[BEH] \d+", x)]
+        if not last or last[-1][0] == "E" or len(last[-1]) < 3:
+            continue
+        since = next((int(x[1]) for x in reversed(last) if x[0] == "B"), now)
+        if re.match(QUEUES, last[-1][2]):
+            why = re.sub(r"_+", " ", last[-1][2]).strip()
+            same = [
+                r
+                for r in door
+                if r.get("id") == i or abs(r["at"] - since) <= 3 and why.startswith("fair-yield")
+            ]
+            hosts = same[0]["hosts"] if same else None
+            door = [r for r in door if r not in same[:1]]
+            out.append((i, now - since, why, hosts))
+    for r in door:
+        full = [h for h in r["hosts"] if h in r.get("stuck", ())]
+        why = "the door: " + (
+            "%s over its limit" % ", ".join(full) if full else "no threads or behind others in line"
+        )
+        out.append((r["id"], now - r["at"], why, r["hosts"]))
+    d, base = os.path.split(LOCK)
+    for n in os.listdir(d) if os.path.isdir(d) else []:
+        m = re.fullmatch(re.escape(base) + r"\.wait\.(\d+)", n)
+        if m and born(int(m.group(1))):
+            p = os.path.join(d, n)
+            try:
+                since = os.stat(p).st_mtime
+            except OSError:
+                continue
+            what = " ".join(read(p).split())[:80] or "pid " + m.group(1)
+            out.append((what, now - since, "heavy-lock: all its places are taken", ["host-main"]))
+    return out
+
+
+def slurm(cmd, key):
+    try:
+        o = subprocess.run(
+            [*cmd, "--json"], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL
+        )
+        return json.loads(o.stdout)[key] if o.returncode == 0 else None
+    except (subprocess.SubprocessError, OSError, ValueError, LookupError, TypeError):
+        return None
+
+
+def hostlist(text):
+    out = set()
+    for head, ranges, plain in re.findall(r"([^,\[\]]+)\[([\d,-]+)\]|([^,\[\]]+)", text or ""):
+        if plain:
+            out.add(plain)
+        for r in ranges.split(",") if ranges else []:
+            a, _, b = r.partition("-")
+            out.update("%s%0*d" % (head, len(a), n) for n in range(int(a), int(b or a) + 1))
+    return out
+
+
+def node(r):
+    spec = r["resource_spec"]
+    size = {
+        "processors": r["cpus"]["total"]
+        - len(hostlist("c[%s]" % spec["cpus"]) if spec["cpus"] else ()),
+        "MB": r["memory"]["maximum"] - spec["memory"],
+    }
+    used = {"processors": r["cpus"]["allocated"], "MB": r["memory"]["allocated"]}
+    for k, text in (("size", r["gres"]["total"]), ("used", r["gres"]["used"])):
+        n = re.search(r"disk:(\d+)", text or "")
+        (size if k == "size" else used)["disk places"] = int(n.group(1)) if n else 0
+    return {
+        "name": r["nodes"]["nodes"][0],
+        "state": r["node"]["state"],
+        "features": set(filter(None, r["features"]["active"].split(","))),
+        "size": size,
+        "free": {k: size[k] - used[k] for k in size},
+    }
+
+
+def number(v):
+    return v["number"] if v and v.get("set") else 0
+
+
+def job(j):
+    cpus = number(j.get("cpus")) or 1
+    disk = re.search(r"disk(?::|=)(\d+)", j.get("tres_per_node") or "")
+    wants = [
+        {re.sub(r"\*\d+", "", f) for f in re.split(r"[&,]", part.strip("[]()")) if f}
+        for part in re.sub(r"[\[\]()]", "", j.get("features") or "").split("|")
+    ]
+    return {
+        "need": {
+            "processors": cpus,
+            "MB": number(j.get("memory_per_node")) or number(j.get("memory_per_cpu")) * cpus,
+            "disk places": int(disk.group(1)) if disk else 0,
+        },
+        "wants": wants,
+        "only": hostlist(j.get("required_nodes")),
+        "never": hostlist(j.get("excluded_nodes")),
+    }
+
+
+def missing(q, n, have):
+    out = []
+    if q["only"] and n["name"] not in q["only"] or n["name"] in q["never"]:
+        out.append("not asked for")
+    if not any(w <= n["features"] for w in q["wants"]):
+        out.append(
+            "no feature " + " or ".join("+".join(sorted(w - n["features"])) for w in q["wants"])
+        )
+    out += [
+        "%d %s asked, %d there" % (v, k, n[have][k]) for k, v in q["need"].items() if v > n[have][k]
+    ]
+    return out
+
+
+def queue(now, nodes, jobs, idle):
+    try:
+        mem = json.loads(read(os.path.join(OUT, "queue.json")) or "{}")
+    except ValueError:
+        mem = {}
+    ctl, down = mem.get("ctl") or {}, mem.get("down") or {}
+
+    def due(e):
+        if e.get("told") and now - e["told"] < AGAIN:
+            return False
+        e["told"] = now
+        return True
+
+    try:
+        nodes = [n for n in map(node, nodes) if n["name"] != NOBODY] if nodes else None
+    except (LookupError, TypeError, ValueError):
+        nodes = None
+    if nodes is None or jobs is None:
+        ctl = {"n": ctl.get("n", 0) + 1, "since": ctl.get("since") or now, "told": ctl.get("told")}
+        if ctl["n"] >= 2 and due(ctl):
+            inbox(
+                "QUEUE-CONTROLLER",
+                "WHY:QUEUE-CONTROLLER no answer from the Slurm controller within 5 s, %d runs in a row, since %d min:"
+                " no job starts. Look: scontrol ping; systemctl status slurmctld"
+                % (ctl["n"], (now - ctl["since"]) // 60),
+            )
+        mem["ctl"] = ctl
+        write("queue.json", json.dumps(mem))
+        print("queue: no answer from the controller")
+        return [], 0, None
+    if ctl.get("told"):
+        inbox(
+            "QUEUE-CONTROLLER-OVER",
+            "WHY:QUEUE-CONTROLLER-OVER the controller answers again after %d min"
+            % ((now - ctl["since"]) // 60),
+        )
+
+    for n in nodes:
+        h, e = n["name"], down.get(n["name"])
+        if BAD & set(n["state"]):
+            e = down[h] = e or {"since": now, "told": None}
+            if now - e["since"] > DOWN and due(e):
+                inbox(
+                    "QUEUE-NODE",
+                    "WHY:QUEUE-NODE %s is %s for %d min: the queue gives it no job. Look: scontrol show node %s"
+                    % (h, "+".join(n["state"]), (now - e["since"]) // 60, h),
+                )
+        elif down.pop(h, None) and e.get("told"):
+            inbox(
+                "QUEUE-NODE-OVER",
+                "WHY:QUEUE-NODE-OVER %s is back after %d min" % (h, (now - e["since"]) // 60),
+            )
+
+    part = min(60, now - mem["beat"]) if mem.get("beat") else 60
+    unfit, waits, pending, seconds = {}, [], 0, 0
+    for j in jobs:
+        if "PENDING" not in j.get("job_state", ()) or j.get("state_reason") in NOT_ROOM:
+            continue
+        pending += 1
+        q, name = job(j), "slurm %s %s" % (j["job_id"], j.get("name", ""))
+        sec = max(
+            0, now - max(number(j.get("submit_time")), min(now, number(j.get("eligible_time"))))
+        )
+        never = [(n["name"], missing(q, n, "size")) for n in nodes]
+        if all(m for _, m in never):
+            key = "%s@%d" % (j["job_id"], number(j.get("submit_time")))
+            unfit[key] = (mem.get("unfit") or {}).get(key)
+            if not unfit[key]:
+                unfit[key] = now
+                inbox(
+                    "UNFIT",
+                    "WHY:UNFIT %s can run on no machine: %s"
+                    % (name, "; ".join("%s: %s" % (h, ", ".join(m)) for h, m in never)),
+                )
+            continue
+        room = [
+            n["name"]
+            for n in nodes
+            if n["name"] in idle and not BAD & set(n["state"]) and not missing(q, n, "free")
+        ]
+        if sec > LONG and room:
+            waits.append((name, sec, "Slurm: %s" % j.get("state_reason"), None, room))
+            seconds += min(part, sec)
+    write("queue.json", json.dumps({"down": down, "unfit": unfit, "beat": now}))
+    return waits, pending, seconds
+
+
+def stamp(name):
+    try:
+        return os.stat(os.path.join(OUT, name)).st_mtime
+    except OSError:
+        return None
+
+
+def watch(now):
+    beat = stamp("beat")
+    if beat is None:
+        beat = stamp("watch.since")
+        if beat is None:
+            return write("watch.since", "")
+    if now - beat < SILENT:
+        return None
+    if read(os.path.join(OUT, "silent.told")) != str(beat):
+        write("silent.told", str(beat))
+        inbox(
+            "IDLE-WAIT-SILENT",
+            "WHY:IDLE-WAIT-SILENT no run of idle-wait-alarm for %d min: nobody sees waiting jobs beside idle machines."
+            " Look: systemctl --user status mdaai-idle-wait.timer mdaai-idle-wait.service"
+            % ((now - beat) // 60),
+        )
+    return None
+
+
+def run(now):
+    on = not re.search(r"(?m)^alarm\s+0\s*(#.*)?$", read(SWITCH))
+    hosts = ["host-main"] + re.findall(r"(?m)^HOST (\S+) \S+", read(RULES))
+    with ThreadPoolExecutor(len(hosts) + 2) as pool:
+        asked_queue = (
+            [pool.submit(slurm, *c) for c in ((["sinfo", "-N"], "sinfo"), (["squeue"], "jobs"))]
+            if on
+            else []
+        )
+        state = dict(zip(hosts, pool.map(machine, hosts)))
+    jobs = waiting(now)
+    jobs = [j for j in jobs if j[1] > LONG]
+
+    try:
+        blind = json.loads(read(os.path.join(OUT, "blind.json")) or "{}")
+    except ValueError:
+        blind = {}
+    blind = {h: blind.get(h, 0) + 1 for h, s in state.items() if s is None}
+    write("blind.json", json.dumps(blind))
+    for h, n in blind.items():
+        if n == 3:
+            inbox(
+                "IDLE-WAIT-BLIND",
+                "WHY:IDLE-WAIT-BLIND %s gave no answer in 3 runs: not known whether it is idle" % h,
+            )
+
+    idle = {h: s for h, s in state.items() if s and s[0] < IDLE}
+    old_queues = len(jobs)
+    jobs = [(*j, list(idle)) for j in jobs] if idle else []
+    seconds = None
+    if on:
+        waits, pending, seconds = queue(now, *(f.result() for f in asked_queue), idle)
+        jobs += waits
+    else:
+        try:
+            os.remove(os.path.join(OUT, "queue.json"))
+        except OSError:
+            pass
+    name = os.path.join(OUT, time.strftime("%Y-%m-%d", time.localtime(now)) + ".tsv")
+    old = read(name)
+    done = [
+        c[5] for c in (x.split("\t") for x in old.splitlines()[1:]) if len(c) > 6 and c[5].isdigit()
+    ]
+    day = int(done[-1]) if done else 0
+    if seconds is not None:
+        day += int(seconds)
+        print("queue: %d waiting, %d s beside an idle machine today" % (pending, day))
+    if jobs:
+        beat = stamp("beat")
+        part = 1.0 if beat is None else max(0.0, min(1.0, (now - beat) / 60))
+        try:
+            total = float(old.splitlines()[-1].split("\t")[-1])
+        except (IndexError, ValueError):
+            total = 0.0
+        told = dict(
+            x.split("\t", 1) for x in read(os.path.join(OUT, "told")).splitlines() if "\t" in x
+        )
+        told = {k: v for k, v in told.items() if now - float(v) < 86400}
+        rows = (
+            ""
+            if old
+            else "time\tjob\twaits_s\tidle_machines\treason\tqueue_s_of_the_day\tminutes_of_the_day\n"
+        )
+        for i, sec, why, asked, free in jobs:
+            best = "; ".join(
+                "%s idle (%s)" % (h, idle[h][1]) for h in sorted(free, key=lambda h: idle[h][0])
+            )
+            i = " ".join(i.split())
+            never = [h for h in free if asked and h not in asked]
+            if never:
+                why += "; never asked %s, only %s" % (", ".join(never), ", ".join(asked))
+            total += part
+            cols = [
+                time.strftime("%H:%M:%S", time.localtime(now)),
+                i,
+                "%d" % sec,
+                ",".join(free),
+                why,
+                "-" if seconds is None else "%d" % day,
+                "%.1f" % total,
+            ]
+            rows += "\t".join(cols) + "\n"
+            key = "%s@%d" % (i, (now - sec) // 10 * 10)
+            near = [
+                "%s@%d" % (i, (now - sec) // 10 * 10 + d) for d in (-10, 0, 10)
+            ]
+            if not any(k in told for k in near):
+                told[key] = str(now)
+                inbox(
+                    "IDLE-WAIT",
+                    "WHY:IDLE-WAIT %s waits %d s while %s. Refused: %s" % (i, sec, best, why),
+                )
+        with open(name, "a") as f:
+            f.write(rows)
+        write("told", "".join("%s\t%s\n" % x for x in told.items()))
+        write(
+            "alarm.last",
+            "%d\t%s\t%s\n" % (now, jobs[0][0].replace("\t", " "), ",".join(jobs[0][4])),
+        )
+    write("beat", "%d\n" % now)
+    for h, s in state.items():
+        print(h, "%.0f %% busy (%s)" % s[:2] if s else "no answer")
+    print("waiting over %d s: %d" % (LONG, old_queues))
+
+
+def main():
+    a = sys.argv[1:]
+    if a not in ([], ["--watch"]):
+        print(__doc__, file=sys.stderr)
+        return 64
+    os.umask(0o022)
+    os.makedirs(OUT, exist_ok=True)
+    if a:
+        watch(time.time())
+        return 0
+    with open(os.path.join(OUT, "lock"), "w") as k:
+        try:
+            fcntl.flock(k, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("another run is active")
+            return 0
+        run(time.time())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

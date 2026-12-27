@@ -1,0 +1,3 @@
+# Lanes that start workers: lane<TAB>adapter<TAB>launcher scripts in bin/main-ops, "," between.
+# A new lane = a row here, the calls of cardgate_lane.py in its launcher, and a green `bin/main-ops/test-cardgate-lane.sh <lane>`.
+claude	worktree	claude-worker.sh

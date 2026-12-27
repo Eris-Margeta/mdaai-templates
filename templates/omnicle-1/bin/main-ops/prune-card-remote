@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# prune-card-remote: deletes a card's branch on the remotes once its work is safely merged or archived.
+# Called after landing by land-card.sh, the lander and autoland.
+# Without it, old branches pile up, or a careless cleanup deletes work that was not merged.
+_g=$(readlink -f "$0") && _l=${_g%/*}/lib/argguard.sh && { [ -f "$_l" ] || _l=/opt/mdaai/hq/bin/main-ops/lib/argguard.sh; } && . "$_l" && argguard '2 --safe' "$@" || exit 2
+R=${1:?repo}
+BR=${2:?branch}
+MODE=${3:-}
+HERE=$(cd "$(dirname "$0")" && pwd)
+in_archive() {
+  local f b sum
+  for f in ${ARCHIVE_DIRS:-$HERE/../../state/out/*/ARCHIVE.md}; do
+    [ -f "$f" ] || continue
+    grep -q "^ARCHIVE-REF $1 " "$f" || continue
+    read -r _ b sum < <(grep -m1 '^ARCHIVE-BUNDLE ' "$f") || continue
+    cdir=${PRUNE_CACHE_DIR:-/opt/mdaai/work/cache/prune-card-remote}
+    ck=$cdir/prune-bundle-ok-$sum-$(stat -c %s-%Y "$b" 2>/dev/null)
+    mkdir -p "$cdir" 2>/dev/null || ck=/dev/null/none
+    if [ -f "$b" ] && { [ -n "$(find "$ck" -mmin -1440 2>/dev/null)" ] ||
+      { [ "$(sha256sum "$b" | cut -d' ' -f1)" = "$sum" ] && git bundle verify "$b" >/dev/null 2>&1 && { : >"$ck" 2>/dev/null || :; }; }; } &&
+      git bundle list-heads "$b" 2>/dev/null | grep -q "^$1 "; then return 0; fi
+  done
+  return 1
+}
+case "$BR" in main | master | develop | develop | release/* | ${PRUNE_PROTECT:-})
+  echo "REFUSED protected $BR"; exit 0
+  ;;
+esac
+for rem in $(git -C "$R" remote 2>/dev/null); do
+  url=$(git -C "$R" remote get-url "$rem" 2>/dev/null) || continue
+  case "$url" in /Users/*) continue ;; /*) [ -d "$url" ] || continue ;; esac
+  sha=$(timeout 30 git -C "$R" ls-remote --heads "$rem" "refs/heads/$BR" 2>/dev/null | cut -f1)
+  [ -n "$sha" ] || continue
+  if ! git -C "$R" merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
+    ok=
+    if [ "$MODE" = --safe ] && git -C "$R" cat-file -e "$sha^{commit}" 2>/dev/null; then
+      if ch=$(git -C "$R" cherry HEAD "$sha" 2>/dev/null) && ! grep -q '^+' <<<"$ch"; then ok=1; fi
+      [ -n "$ok" ] || { (cd "$R" && in_archive "$sha") && ok=1; }
+    fi
+    [ -n "$ok" ] || {
+      echo "KEPT-REMOTE $rem $BR (tip not merged into HEAD)"; continue
+    }
+  fi
+  if timeout 60 git -C "$R" push -q "$rem" "--force-with-lease=refs/heads/$BR:$sha" ":refs/heads/$BR" 2>/dev/null; then
+    echo "PRUNED-REMOTE $rem $BR"
+  else
+    echo "KEPT-REMOTE $rem $BR (push failed)"
+  fi
+done
+exit 0

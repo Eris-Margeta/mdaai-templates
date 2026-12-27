@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+# git-prune-remote: deletes old branches on a git remote, saving a copy of unmerged work first.
+# Run by hand or by the cleanup tools; protected and in-use branches are kept.
+# Without it, stale branches pile up, or a hasty cleanup loses work for good.
+import argparse, fnmatch, hashlib, os, re, shutil, subprocess, sys, tempfile, datetime
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STAMP = os.environ.get("GPR_STAMP") or datetime.date.today().strftime("%Y%m%d")
+DEFAULT_PROTECT = [
+    "main",
+    "master",
+    "develop",
+    "develop",
+    "gh-pages",
+    "production",
+    "prod",
+    "release/*",
+]
+
+
+def store_host():
+    h = os.environ.get("GPR_STORE_HOST")
+    if h:
+        return h
+    reg = os.environ.get("GPR_REGISTRY") or os.path.join(
+        HERE, "..", "..", "state", "fleet", "REGISTRY.md"
+    )
+    try:
+        rows = [l for l in open(reg, encoding="utf-8") if l.startswith("| STORE (")]
+    except OSError:
+        rows = []
+    for l in rows:
+        m = re.search(r"LAN ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) \(root", l)
+        if m:
+            return "root@" + m.group(1)
+    die("STORE host unknown: set GPR_STORE_HOST or fix the STORE row in state/fleet/REGISTRY.md")
+
+
+def ssh_cmd():
+    key = os.environ.get("GPR_SSH_KEY") or os.path.expanduser("~/.ssh/id_ed25519")
+    return ["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+
+
+def run(cmd, cwd=None, check=True, env=None, inp=None):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env, input=inp)
+    if check and p.returncode != 0:
+        die("failed: %s\n%s" % (" ".join(cmd[:6]), (p.stderr or p.stdout).strip()[-600:]))
+    return p
+
+
+def die(msg):
+    print("REFUSED: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def running_ids():
+    if os.environ.get("GPR_RUNNING") is not None:
+        return os.environ["GPR_RUNNING"].split()
+    p = subprocess.run([os.path.join(HERE, "cards-running")], capture_output=True, text=True)
+    ids = set()
+    for line in p.stdout.splitlines():
+        if line.startswith("jobs:"):
+            continue
+        for tok in re.split(r"[\s,]+", line):
+            tok = tok.replace("bg:", "")
+            if re.match(r"^[A-Z][A-Z0-9]*\d{3,4}-[A-Za-z0-9._-]+$", tok):
+                ids.add(tok)
+    return sorted(ids)
+
+
+def ls_remote(repo, remote):
+    out = run(["git", "ls-remote", "--heads", remote], cwd=repo).stdout
+    refs = {}
+    for l in out.splitlines():
+        sha, ref = l.split("\t")
+        refs[ref] = sha
+    return refs
+
+
+def remote_head_branch(repo, remote):
+    p = run(["git", "ls-remote", "--symref", remote, "HEAD"], cwd=repo, check=False)
+    for l in p.stdout.splitlines():
+        if l.startswith("ref:"):
+            return l.split()[1].replace("refs/heads/", "", 1)
+    return None
+
+
+def store_list(name):
+    if os.environ.get("GPR_NO_STORE"):
+        f = os.path.join(os.environ["GPR_ARCHIVE_DIR"], "%s-%s" % (name, STAMP), "LIST.tsv")
+        return set(l.split("\t")[0] for l in open(f)) if os.path.exists(f) else set()
+    root = os.environ.get("STORE_ARCHIVE_ROOT", "/opt/mdaai/archive/git-leftovers")
+    p = subprocess.run(
+        ssh_cmd() + [store_host(), "cat '%s/%s-%s/LIST.tsv'" % (root, name, STAMP)],
+        capture_output=True,
+        text=True,
+    )
+    return set(l.split("\t")[0] for l in p.stdout.splitlines()) if p.returncode == 0 else set()
+
+
+def archive(repo, name, remote, tmp, plan, url):
+    suffix = "" if remote == "origin" else "-" + remote
+    bname = "%s-remote%s-%s.bundle" % (name, suffix, STAMP)
+    bundle = os.path.join(tmp, bname)
+    refs = ["refs/heads/" + b for b, _ in plan]
+    run(["git", "bundle", "create", bundle] + refs, cwd=os.path.join(tmp, "x.git"))
+    run(["git", "bundle", "verify", bundle], cwd=os.path.join(tmp, "x.git"))
+    sha = hashlib.sha256()
+    with open(bundle, "rb") as f:
+        for ch in iter(lambda: f.read(1 << 20), b""):
+            sha.update(ch)
+    digest = sha.hexdigest()
+    listf = os.path.join(tmp, "LIST-remote.tsv")
+    with open(listf, "w") as f:
+        for b, s in plan:
+            f.write("refs/heads/%s\t%s\t%s\n" % (b, s, remote))
+    with open(bundle + ".sha256", "w") as f:
+        f.write("%s  %s\n" % (digest, bname))
+    if os.environ.get("GPR_NO_STORE"):
+        d = os.path.join(os.environ["GPR_ARCHIVE_DIR"], "%s-%s" % (name, STAMP))
+        os.makedirs(d, exist_ok=True)
+        for fn, dst in (
+            (bundle, bname),
+            (bundle + ".sha256", bname + ".sha256"),
+            (listf, "LIST-remote%s.tsv" % suffix),
+        ):
+            shutil.copy(fn, os.path.join(d, dst))
+        chk = run(["sha256sum", "-c", bname + ".sha256"], cwd=d, check=False)
+        if chk.returncode != 0:
+            die("archive checksum failed")
+        return bname, digest
+    root = os.environ.get("STORE_ARCHIVE_ROOT", "/opt/mdaai/archive/git-leftovers")
+    d = "%s/%s-%s" % (root, name, STAMP)
+    run(ssh_cmd() + [store_host(), "mkdir -p '%s'" % d])
+    ex = run(
+        ssh_cmd() + [store_host(), "test -e '%s/%s' && echo yes || echo no" % (d, bname)]
+    ).stdout.strip()
+    if ex == "yes":
+        bname = bname.replace(".bundle", "-%s.bundle" % datetime.datetime.now().strftime("%H%M"))
+        os.rename(bundle, os.path.join(tmp, bname))
+        bundle = os.path.join(tmp, bname)
+        with open(bundle + ".sha256", "w") as f:
+            f.write("%s  %s\n" % (digest, bname))
+    e = ["-e", " ".join(ssh_cmd())]
+    run(["rsync", "-a"] + e + [bundle, bundle + ".sha256", "%s:%s/" % (store_host(), d)])
+    run(["rsync", "-a"] + e + [listf, "%s:%s/LIST-remote%s.tsv" % (store_host(), d, suffix)])
+    chk = run(
+        ssh_cmd() + [store_host(), "cd '%s' && sha256sum -c '%s.sha256'" % (d, bname)], check=False
+    )
+    if chk.returncode != 0:
+        die("STORE checksum failed: " + chk.stdout.strip()[-200:])
+    return bname, digest
+
+
+def _hdr_has(hdr, sha):
+    for l in hdr.split("\n")[1:]:
+        if not l:
+            break
+        if l.startswith(sha + " "):
+            return True
+    return False
+
+
+_PROOF = {}
+
+
+def archive_proof(name, sha):
+    key = (name, sha)
+    if key in _PROOF:
+        return _PROOF[key]
+    r = _archive_proof(name, sha)
+    _PROOF[key] = r
+    return r
+
+
+def _archive_proof(name, sha):
+    local = bool(os.environ.get("GPR_NO_STORE"))
+    sub = "%s-%s" % (name, STAMP)
+    if local:
+        d = os.path.join(os.environ["GPR_ARCHIVE_DIR"], sub)
+        sf = os.path.join(d, "SHA256")
+        if not os.path.exists(sf):
+            return False, "no SHA256 file"
+        lines = open(sf).read().splitlines()
+    else:
+        d = "%s/%s" % (os.environ.get("STORE_ARCHIVE_ROOT", "/opt/mdaai/archive/git-leftovers"), sub)
+        p = subprocess.run(
+            ssh_cmd() + [store_host(), "cat '%s/SHA256'" % d], capture_output=True, text=True
+        )
+        if p.returncode != 0:
+            return False, "no SHA256 file"
+        lines = p.stdout.splitlines()
+    sums = {}
+    for l in lines:
+        parts = l.split(None, 1)
+        if len(parts) == 2:
+            sums[parts[1].strip().lstrip("*")] = parts[0]
+    bundles = [f for f in sorted(sums) if f.endswith(".bundle") and "/" not in f]
+    if not bundles:
+        return False, "no bundle in SHA256"
+    why = "bundle does not hold the sha"
+    for f in bundles:
+        if local:
+            bp = os.path.join(d, f)
+            if not os.path.isfile(bp):
+                why = "bundle missing"
+                continue
+            h = hashlib.sha256()
+            with open(bp, "rb") as fh:
+                for ch in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(ch)
+            if h.hexdigest() != sums[f]:
+                why = "sha256 mismatch"
+                continue
+            t = tempfile.mkdtemp(prefix="gpr-bv-", dir=os.environ.get("TMPDIR", "/tmp"))
+            try:
+                run(["git", "init", "-q", t])
+                if run(["git", "bundle", "verify", bp], cwd=t, check=False).returncode != 0:
+                    why = "bundle verify failed"
+                    continue
+                hl = run(["git", "bundle", "list-heads", bp], cwd=t, check=False)
+            finally:
+                shutil.rmtree(t, ignore_errors=True)
+            if hl.returncode == 0 and any(x.startswith(sha + " ") for x in hl.stdout.splitlines()):
+                return True, "ok"
+        else:
+            q = "'%s/%s'" % (d, f)
+            c = subprocess.run(
+                ssh_cmd() + [store_host(), "test -f %s && sha256sum %s | cut -d' ' -f1" % (q, q)],
+                capture_output=True,
+                text=True,
+            )
+            if c.returncode != 0:
+                why = "bundle missing"
+                continue
+            if c.stdout.strip() != sums[f]:
+                why = "sha256 mismatch"
+                continue
+            hd = subprocess.run(
+                ssh_cmd() + [store_host(), "head -c 4000000 %s | sed '/^$/q'" % q],
+                capture_output=True,
+                text=True,
+            )
+            if hd.returncode == 0 and _hdr_has(hd.stdout, sha):
+                return True, "ok"
+    return False, why
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("repo")
+    ap.add_argument("remote")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--integration")
+    ap.add_argument("--keep", action="append", default=[])
+    ap.add_argument("--name")
+    a = ap.parse_args()
+    try:
+        gb = int(os.environ.get("GPR_BATCH", "50"))
+        if gb < 1:
+            raise ValueError
+    except ValueError:
+        print(
+            "GPR_BATCH must be an integer >= 1 (got %r)" % os.environ.get("GPR_BATCH"),
+            file=sys.stderr,
+        )
+        return 2
+    repo = os.path.abspath(a.repo)
+    name = a.name or os.path.basename(repo.rstrip("/")).removesuffix(".git")
+    out = os.environ.get("OUT", "/opt/mdaai/work/tmp/git-prune-remote")
+    os.makedirs(out, exist_ok=True)
+    if not os.path.isdir(repo):
+        die("no repo " + repo)
+    url = run(["git", "remote", "get-url", a.remote], cwd=repo).stdout.strip()
+    if url.startswith("/") and not os.path.exists(url) or url.startswith("/Users/"):
+        die(
+            "remote %s is an unreachable path remote (%s): remove it locally, never delete there"
+            % (a.remote, url)
+        )
+    heads = ls_remote(repo, a.remote)
+    if not heads:
+        print("no remote branches on %s %s" % (name, a.remote))
+        return 0
+    headbr = remote_head_branch(repo, a.remote)
+    wanted = a.integration or (
+        "develop" if name == "shopapp" else None
+    )
+    integ = wanted or (
+        "main"
+        if "refs/heads/main" in heads
+        else "master"
+        if "refs/heads/master" in heads
+        else (headbr if a.remote == "origin" else "main")
+    )
+    integ_from = None
+    if not integ:
+        die("no integration branch found")
+    if "refs/heads/" + integ not in heads:
+        if a.remote != "origin":
+            integ_from = "origin"
+        else:
+            die("integration branch %s not on remote" % integ)
+    ids = running_ids()
+    prot_globs = DEFAULT_PROTECT + a.keep + [integ] + ([headbr] if headbr else [])
+
+    def protected(b):
+        if any(fnmatch.fnmatchcase(b, g) for g in prot_globs):
+            return "protected-branch"
+        for i in ids:
+            if i.lower() in b.lower():
+                return "running-card " + i
+        return None
+
+    tmp = tempfile.mkdtemp(prefix="gpr-", dir=os.environ.get("TMPDIR", "/tmp"))
+    try:
+        x = os.path.join(tmp, "x.git")
+        run(["git", "init", "-q", "--bare", x])
+        objs = run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-path", "objects"], cwd=repo
+        ).stdout.strip()
+        with open(os.path.join(x, "objects/info/alternates"), "w") as f:
+            f.write(objs + "\n")
+        run(["git", "fetch", "-q", url, "+refs/heads/*:refs/heads/*"], cwd=x)
+        if integ_from:
+            ourl = run(["git", "remote", "get-url", integ_from], cwd=repo).stdout.strip()
+            run(["git", "fetch", "-q", ourl, "+refs/heads/%s:refs/prune-integ" % integ], cwd=x)
+            isha = run(["git", "rev-parse", "refs/prune-integ"], cwd=x).stdout.strip()
+        else:
+            isha = run(["git", "rev-parse", "refs/heads/" + integ], cwd=x).stdout.strip()
+        old = None
+        merged, tobundle, kept = [], [], []
+        for ref, sha in sorted(heads.items()):
+            b = ref.replace("refs/heads/", "", 1)
+            why = protected(b)
+            if why:
+                kept.append((b, sha, why))
+                continue
+            if (
+                run(
+                    ["git", "merge-base", "--is-ancestor", sha, isha], cwd=x, check=False
+                ).returncode
+                == 0
+            ):
+                merged.append((b, sha, "merged"))
+                continue
+            if old is None:
+                old = store_list(name)
+            loc = run(
+                ["git", "rev-parse", "-q", "--verify", ref], cwd=repo, check=False
+            ).stdout.strip()
+            if ref in old and loc == sha:
+                okp, pwhy = archive_proof(name, sha)
+                if okp:
+                    merged.append((b, sha, "archived-old"))
+                else:
+                    kept.append((b, sha, "archive-unproven (%s)" % pwhy))
+            else:
+                tobundle.append((b, sha))
+        print(
+            "%s %s integration=%s remote-branches=%d merged/archived-old=%d to-archive=%d protected-kept=%d"
+            % (name, a.remote, integ, len(heads), len(merged), len(tobundle), len(kept))
+        )
+        logf = os.path.join(out, "%s-%s.log" % (name, a.remote))
+        if a.dry_run:
+            with open(logf + ".plan", "w") as f:
+                for b, s, w in merged:
+                    f.write("%s\t%s\t%s\tplan\n" % (b, s, w))
+                for b, s in tobundle:
+                    f.write("%s\t%s\tarchive-then-delete\tplan\n" % (b, s))
+                for b, s, w in kept:
+                    f.write("%s\t%s\tKEEP %s\tplan\n" % (b, s, w))
+            print("DRY-RUN plan: " + logf + ".plan")
+            return 0
+        todo = list(merged)
+        if tobundle:
+            bname, digest = archive(repo, name, a.remote, tmp, tobundle, url)
+            print("archived %d refs -> %s sha256=%s" % (len(tobundle), bname, digest[:12]))
+            todo += [(b, s, "archived") for b, s in tobundle]
+        batch = gb
+        deleted = 0
+        failed = 0
+        with open(logf, "a") as lg:
+            for i in range(0, len(todo), batch):
+                chunk = todo[i : i + batch]
+                cmd = ["git", "push", "--porcelain", a.remote]
+                for b, s, w in chunk:
+                    cmd.append("--force-with-lease=refs/heads/%s:%s" % (b, s))
+                for b, s, w in chunk:
+                    cmd.append(":refs/heads/" + b)
+                p = run(cmd, cwd=repo, check=False)
+                res = {}
+                for l in p.stdout.splitlines():
+                    parts = l.split("\t")
+                    if len(parts) >= 2 and parts[0].strip() == "-":
+                        res[
+                            parts[1].split(":")[1].replace("refs/heads/", "", 1)
+                            if ":" in parts[1]
+                            else parts[1]
+                        ] = "deleted"
+                    elif len(parts) >= 2 and parts[0].strip() == "!":
+                        res[parts[1].split(":")[-1].replace("refs/heads/", "", 1)] = (
+                            "REJECTED " + " ".join(parts[2:])[:80]
+                        )
+                for b, s, w in chunk:
+                    r = res.get(
+                        b, "deleted" if p.returncode == 0 else "NOT-DELETED rc=%d" % p.returncode
+                    )
+                    if r == "deleted":
+                        chk = run(
+                            ["git", "ls-remote", "--heads", a.remote, "refs/heads/" + b],
+                            cwd=repo,
+                            check=False,
+                        )
+                        if chk.returncode != 0 or chk.stdout.strip():
+                            r = "delete-failed (ref still on remote)"
+                            failed += 1
+                    if r == "deleted":
+                        deleted += 1
+                    elif not r.startswith("delete-failed"):
+                        failed += 1
+                    lg.write("%s\t%s\t%s\t%s\n" % (b, s, w, r))
+                lg.flush()
+        left = ls_remote(repo, a.remote)
+        print(
+            "DONE %s %s deleted=%d archived=%d protected-kept=%d remote-left=%d"
+            % (name, a.remote, deleted, len(tobundle), len(kept), len(left))
+        )
+        return 1 if failed else 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

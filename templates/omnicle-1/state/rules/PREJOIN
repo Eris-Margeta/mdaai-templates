@@ -1,0 +1,4 @@
+# on = before a card may join a group check, the cheap steps of its repository's CI job `check` run on the card alone;
+# a red card goes back to its worker and never spoils a group (bin/main-ops/autoland --help, `prejoin`).
+# off = no such run, cards join at once. No file = on.
+on

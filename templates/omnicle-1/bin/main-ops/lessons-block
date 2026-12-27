@@ -1,0 +1,3 @@
+#!/bin/bash
+# lessons-block: prints the past lessons that fit a brief; worker-prompt calls it, lessons-for does the work.
+exec /opt/mdaai/hq/bin/main-ops/lessons-for --block "$@"

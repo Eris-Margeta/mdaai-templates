@@ -1,0 +1,6 @@
+[Unit]
+Description=mdaai autoland alarm and restart (OnFailure of the autoland timer)
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/bash /opt/mdaai/hq/bin/main-ops/autoland-dead-alarm

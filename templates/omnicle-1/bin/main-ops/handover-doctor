@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# handover-doctor: opens one extra AI session that brings a stuck handover to its end.
+# Started by the main session, by main-handover.sh or by the keeper's regular check.
+# Without it, a failed handover can leave no working main session at all.
+"""handover-doctor: one Claude session that brings a stuck handover to its end
+
+  start "<reason>"     opens the doctor in tmux session handover-doctor (all permissions, like MAIN). Never two: a second
+                       call hands the new reason to the one that runs. MAIN starts it; the code starts it too when
+                       main-handover.sh refuses twice for the same reason or once at the hard limit, when the new session
+                       is dead or has not read everything, and when the old one is dead or does not answer in 10 minutes.
+  transcript [page]    the end of the old session's conversation, readable, in pages (the doctor must read all of them
+                       before its `handover-confirm ok` counts)
+  done "<what was wrong, what you did>"   the doctor's last command: refused until one MAIN lives and no handover is open;
+                       tells the owner and the inbox, then closes the doctor's session
+  status               is a doctor running, and why
+  refused <rc> <file>  called by main-handover.sh after a refusal
+  tick                 called by the keeper every 5 minutes: a dead watch or a dead doctor is started again
+Test hooks: DOCTOR_CMD (instead of claude), DOCTOR_END (seconds until its session closes), and those of handover-pack.
+"""
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+sys.dont_write_bytecode = True
+
+
+def load_pack():
+    import importlib.machinery
+    import importlib.util
+
+    ld = importlib.machinery.SourceFileLoader("handover_pack", str(HERE / "handover-pack"))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader("handover_pack", ld))
+    ld.exec_module(m)
+    return m
+
+
+hp = load_pack()
+ROOT = hp.ROOT
+STATE = ROOT / "state/main/doctor.json"
+PROMPT = ROOT / "state/main/doctor.prompt"
+REFUSAL = ROOT / "state/main/handover-refusal.txt"
+COUNTS = ROOT / "state/main/handover-refusals.json"
+PANE = "=handover-doctor:"
+TRIES = 3
+
+
+def read_json(p):
+    try:
+        d = json.loads(p.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def tell(status, text):
+    hp.log(f"handover doctor {status}: {text}")
+    hp.inbox("DOCTOR", status, text, "state/main/doctor.json")
+    if (ROOT / "state/main/silent").exists():
+        return
+    line = f"Handover doctor {status}: {text}"[:500]
+    say = ROOT / "bin/say"
+    if say.is_file():
+        env = dict(os.environ, SAY_DIR=str(ROOT / "state/say"))
+        subprocess.run([str(say), line], env=env, cwd=ROOT, capture_output=True, timeout=60)
+    for c in (hp.tmux("list-clients", "-t", "=main", "-F", "#{client_name}") or "").split():
+        hp.tmux("display-message", "-c", c, "-d", "15000", line.replace("#", "##"))
+
+
+def prompt(reason):
+    h, sid, ver = hp.load(), hp.current("session-id"), hp.current("version")
+    if h:
+        old, new = f"v{h['old_ver']} = {h['old']}", f"v{h['ver']} = {h['new'] or 'not started'}"
+        out = f"state/out/v{h['old_ver']}/handover-notes.md (its own), private/main/handover-notes.md (as handed over)"
+        where = hp.where(h)
+    else:
+        old, new = f"v{ver} = {sid} (it is MAIN)", "none yet"
+        out = f"state/out/v{ver}/handover-notes.md (write it from the end of the conversation if it is missing)"
+        where = "No handover is open: MAIN could not start one, or it was undone."
+    refusal = REFUSAL.read_text(errors="replace")[-3000:].strip() if REFUSAL.is_file() else "none"
+    return f"""You are the HANDOVER DOCTOR of MDAAI-HQ (host-main, {ROOT}). You have all permissions for the
+handover. You are not MAIN: do no other work, launch, land or deploy nothing.
+
+WHY YOU WERE STARTED: {reason}
+WHERE IT STANDS: {where}
+OLD SESSION: {old}
+NEW SESSION: {new}
+TRANSCRIPTS: {hp.TRANS}/<id>.jsonl
+NOTES: {out}
+LOG: state/main/restarts.log (last lines)
+LAST REFUSAL TEXT of bin/main-handover.sh:
+{refusal}
+
+WHAT YOU MUST REACH: the handover is done properly, nothing is lost, running work is untouched (never stop, restart or
+relaunch a worker), and at every moment at least one MAIN lives.
+
+HOW IT GOES
+1. bin/main-ops/handover-confirm status says what is open. The steps are in state/GOVERNANCE.md section 6.
+2. No handover open: find out why bin/main-handover.sh refused, clear the cause at its root (commit what must be committed with
+   bin/main-ops/mdaai-commit, fix a broken script), test with bin/main-handover.sh --dry-run <notes>, then run
+   bin/main-handover.sh <notes> yourself. If it says WAIT, the owner is writing: wait that long, then run it again.
+3. Handover open: get the new session to read everything (bin/main-ops/handover-pack check --ver N shows what is missing). The
+   old session does its check itself when it lives. If it is dead or silent, you do it: read every page of
+   bin/main-ops/handover-doctor transcript, compare it with the new session's debug statement (state/out/v<new>/handover-check.txt)
+   and with the pack private/main/pack/current/, send what is missing with bin/main-ops/handover-confirm send "<text>", then
+   bin/main-ops/handover-confirm ok. Only that ok archives the old session. Never archive or kill it by hand.
+4. Never start a second MAIN and never touch the tmux sessions main and anchor except through these commands.
+5. Finished: bin/main-ops/handover-doctor done "<what was wrong, what you did>" in one plain sentence. It is refused until
+   everything is right; it tells the owner and closes your session. A fault in a script that will come back: name it there.
+"""
+
+
+def running():
+    if hp.claude_in(PANE):
+        return True
+    return bool(hp.pane_of(PANE)) and time.time() - read_json(STATE).get("at", 0) < 60
+
+
+def start(reason, again=0):
+    with open(ROOT / "state/main/.doctor.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if running():
+            d = read_json(STATE)
+            if reason not in d.get("reasons", []):
+                d.setdefault("reasons", []).append(reason)
+                STATE.write_text(json.dumps(d, indent=1) + "\n")
+                hp.type_into(PANE, f"One more reason for you, the handover doctor: {reason}")
+            print(
+                "a handover doctor is already running (tmux session handover-doctor); it has the reason"
+            )
+            return 0
+        d = {
+            "reason": reason,
+            "reasons": [reason],
+            "at": time.time(),
+            "sid": str(uuid.uuid4()),
+            "main": hp.current("session-id"),
+            "tries": again + 1,
+        }
+        PROMPT.write_text(prompt(reason))
+        STATE.write_text(json.dumps(d, indent=1) + "\n")
+        hp.tmux("kill-session", "-t", "=handover-doctor")
+        size = ("-x", "200", "-y", "50")
+        cmd = (str(HERE / "handover-doctor"), "run")
+        if (
+            hp.tmux("new-session", "-d", "-s", "handover-doctor", *size, "-c", str(ROOT), *cmd)
+            is None
+        ):
+            tell("ALERT", f"could not be started: {reason}")
+            print("REFUSE handover-doctor: tmux did not open the session", file=sys.stderr)
+            return 1
+    tell("STARTED", reason)
+    print("handover doctor started in tmux session handover-doctor")
+    return 0
+
+
+def run():
+    d = read_json(STATE)
+    home = (
+        os.environ.get("MDAAI_PATH")
+        or f"{Path.home()}/.local/bin:{os.environ.get('PATH', '/usr/bin:/bin')}"
+    )
+    env = dict(os.environ, PATH=home, TERM="xterm-256color", TZ=os.environ.get("TZ") or "UTC")
+    for k in ("MDAAI_ROLE", "MDAAI_MAIN", "MDAAI_MAIN_BARE", "CLAUDECODE"):
+        env.pop(k, None)
+    os.chdir(ROOT)
+    cmd = os.environ.get("DOCTOR_CMD") or "claude"
+    args = ["--session-id", d["sid"], "--remote-control", "MDAAI-HQ HANDOVER DOCTOR (host-main)"]
+    args += ["--model", "opus", "--effort", "high", "--permission-mode", "bypassPermissions"]
+    args += [
+        "--setting-sources",
+        "project",
+        "--settings",
+        str(ROOT / "ops/main-bare.settings.json"),
+    ]
+    os.execvpe(cmd, [cmd, PROMPT.read_text(), *args], env)
+
+
+def transcript(page):
+    h = hp.load()
+    sid = h["old"] if h else hp.current("session-id")
+    pages, count = hp.end_pages(sid)
+    if not pages:
+        print(
+            f"REFUSE handover-doctor transcript: no conversation of {sid} in {hp.TRANS}",
+            file=sys.stderr,
+        )
+        return 1
+    if not 1 <= page <= len(pages):
+        print(f"REFUSE handover-doctor transcript: pages 1 to {len(pages)}", file=sys.stderr)
+        return 1
+    print(
+        f"END OF THE CONVERSATION OF {sid}, page {page} of {len(pages)} (the last page is the end)"
+    )
+    print(pages[page - 1])
+    if h and hp.caller() == "doctor":
+        with hp.edit() as h:
+            r = h.get("doctor_read") or {}
+            if r.get("count") != count:
+                r = {"count": count, "pages": []}
+            r["pages"] = sorted({*r["pages"], page})
+            h["doctor_read"] = r
+    return 0
+
+
+def done(text):
+    d = read_json(STATE)
+    if hp.caller() != "doctor":
+        why = "only the handover doctor itself ends its work"
+    elif not text.strip():
+        why = 'say in one sentence what was wrong and what you did: done "<text>"'
+    elif hp.load():
+        why = "the handover is still open: " + hp.where(hp.load())
+    elif not hp.claude_in("=main:"):
+        why = "no MAIN is alive in tmux session main"
+    elif (
+        "handover must be done" in " ".join(d.get("reasons", []))
+        and hp.current("session-id") == d["main"]
+    ):
+        why = "the same session is still MAIN: do the handover (bin/main-handover.sh <notes>)"
+    else:
+        d.update(done=time.time(), result=text)
+        STATE.write_text(json.dumps(d, indent=1) + "\n")
+        COUNTS.unlink(missing_ok=True)
+        tell("FINISHED", text)
+        end = os.environ.get("DOCTOR_END", "20")
+        hp.tmux("run-shell", "-b", "-d", end, "-C", "kill-session -t =handover-doctor")
+        print("finished; this session closes itself. Say nothing more.")
+        return 0
+    print(f"REFUSE handover-doctor done: {why}", file=sys.stderr)
+    return 1
+
+
+def refused(rc, path):
+    if rc in (0, 75) or hp.caller() != "main":
+        return 0
+    lines = [l for l in Path(path).read_text(errors="replace").splitlines() if l.strip()]
+    text = next(
+        (l for l in lines if re.match(r"REFUSE|HANDOVER (REFUSED|FAILED)", l)),
+        (lines or ["no text"])[-1],
+    )
+    REFUSAL.write_text("\n".join(lines[-40:]) + "\n")
+    sid = hp.current("session-id")
+    c = read_json(COUNTS)
+    if c.get("sid") != sid:
+        c = {"sid": sid, "n": {}}
+    key = re.sub(r"\d+", "N", text)[:160]
+    c["n"][key] = n = c["n"].get(key, 0) + 1
+    COUNTS.write_text(json.dumps(c, indent=1) + "\n")
+    gate = hp.module("hp_ctx_gate", HERE.parent / "gate/ctx-gate.py")
+    hook = hp.module("hp_mainhook", HERE.parent / "gate/_mainhook.py")
+    try:
+        tok = hook.transcript_tokens(str(hp.TRANS / f"{sid}.jsonl")) or 0
+    except OSError:
+        tok = 0
+    if n >= 2 or tok >= gate.LIMIT:
+        why = "at the hard memory limit" if tok >= gate.LIMIT else f"{n} times for the same reason"
+        return start(f"main-handover.sh refused {why}, the handover must be done: {text[:400]}")
+    print(
+        'Clear this and run bin/main-handover.sh again. Cannot clear it: bin/main-ops/handover-doctor start "<reason>" '
+        "(it starts by itself at the next refusal for the same reason).",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def tick():
+    if h := hp.load():
+        hp.ensure_watch(h)
+    d = read_json(STATE)
+    if d and not d.get("done") and not d.get("gave_up") and not running():
+        if d.get("tries", 1) >= TRIES:
+            d["gave_up"] = time.time()
+            STATE.write_text(json.dumps(d, indent=1) + "\n")
+            tell("ALERT", f"ended {TRIES} times without finishing: {d['reason']}")
+            return 1
+        return start(d["reason"], again=d.get("tries", 1))
+    return 0
+
+
+def main(a):
+    if a[:1] == ["start"] and len(a) > 1 and " ".join(a[1:]).strip():
+        return start(" ".join(a[1:]).strip())
+    if a == ["run"]:
+        return run()
+    if a[:1] == ["transcript"] and (len(a) == 1 or (len(a) == 2 and a[1].isdigit())):
+        return transcript(int(a[1]) if len(a) == 2 else 1)
+    if a[:1] == ["done"]:
+        return done(" ".join(a[1:]))
+    if a[:1] == ["refused"] and len(a) == 3:
+        return refused(int(a[1]), a[2])
+    if a == ["tick"]:
+        return tick()
+    if a == ["status"]:
+        d = read_json(STATE)
+        print(
+            f"handover doctor: {'running' if running() else 'not running'}; last reason: {d.get('reason', 'none')}"
+        )
+        return 0
+    print(__doc__.strip())
+    return 0 if a[:1] in (["-h"], ["--help"]) else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

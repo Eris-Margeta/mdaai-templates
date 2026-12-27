@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# pkill: refuses pkill.
+# Used by the shells of the main session.
+# Without it, one pattern can stop programs of other cards.
+d=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+"$d/bin/gate/gate-event" shadow-pkill refuse 0 "pkill $*" >/dev/null 2>&1
+echo "refused: pattern kill banned; use bin/gate/safe-kill PID or --unit NAME" >&2
+exit 3

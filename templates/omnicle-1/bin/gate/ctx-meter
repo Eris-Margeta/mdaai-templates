@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+# ctx-meter: measures how full the session context is and warns when it is time to wrap up.
+# Runs as a hook of the AI session after every tool call; it also flags oversized results.
+# Without it, a session can run out of room in the middle of its work.
+"""ctx-meter (context budget meter).
+Usage: ctx-meter [transcript.jsonl]   or as a Claude Code PostToolUse hook (JSON on stdin with transcript_path).
+Prints context tokens of the last assistant turn. Exit 0 below WARN; as hook, exit 2 (message to the model) at >= WARN.
+Thresholds: gated MAIN (session id = state/main/session-id; bare launch MDAAI_MAIN_BARE=1 or ctx-gate in settings)
+WARN 400k = ONE notice line per session (hand over automatically at the next quiet point), HARD 500k (ctx-gate.py
+refuses all but handover); helpers 120k/150k; other sessions WARN 200k, HARD 230k.
+Per-call size = only what the model sees (Bash stdout+stderr, Read file text, ...), never harness metadata such as
+bashEditDiff / structuredPatch / originalFile (they were once miscounted)."""
+
+from _summary import summary
+
+with summary() as verdict:
+    import sys
+
+    if sys.argv[1:] == ["--help"]:
+        print(__doc__ or "Usage: safe-kill [--unit UNIT | -SIGNAL PID ...]")
+        verdict.counts = "checks=0"
+        sys.exit(0)
+    import json, os, sys, time
+
+    _MAIN_OPS = os.path.abspath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "main-ops")
+    )
+    if _MAIN_OPS not in sys.path:
+        sys.path.insert(0, _MAIN_OPS)
+    import localstamp
+
+    T0 = time.monotonic()
+    R = os.environ.get("MDAAI_GATE_ROOT", "/opt/mdaai/hq")
+    META = {
+        "bashEditDiff",
+        "structuredPatch",
+        "originalFile",
+        "gitDiff",
+        "userModified",
+        "oldString",
+        "newString",
+        "old_string",
+        "new_string",
+        "replaceAll",
+        "interrupted",
+        "isImage",
+        "noOutputExpected",
+        "filePath",
+        "type",
+    }
+
+    def blen(v):
+        return (
+            len(v.encode("utf-8", "replace"))
+            if isinstance(v, str)
+            else len(json.dumps(v, ensure_ascii=False).encode())
+        )
+
+    def visible_bytes(tool, r):
+        try:
+            if isinstance(r, str):
+                return blen(r)
+            if isinstance(r, list):
+                return sum(visible_bytes(tool, x) for x in r)
+            if not isinstance(r, dict):
+                return blen(r)
+            if tool == "Bash" or "stdout" in r:
+                return blen(r.get("stdout") or "") + blen(r.get("stderr") or "")
+            if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                return 0
+            if tool == "Read" and isinstance(r.get("file"), dict):
+                return blen(r["file"].get("content") or "")
+            return blen({k: v for k, v in r.items() if k not in META})
+        except Exception:
+            return 0
+
+    def ev(verdict, why=""):
+        try:
+            import random
+
+            ts = time.strftime("%F %T", time.localtime())
+            with open((R + "/state/gates/events.tsv"), "a") as f:
+                f.write(
+                    f"{time.time_ns() % 10**10}{random.randint(0, 99)}\t{ts}\tctx-meter\t{verdict}\t{int((time.monotonic() - T0) * 1000)}\thook\t{why}\n"
+                )
+        except Exception:
+            pass
+
+    WARN, HARD = 200_000, 230_000
+    hook = not sys.stdin.isatty() and len(sys.argv) < 2
+    path = sys.argv[1] if len(sys.argv) > 1 else None
+    HELPER = os.environ.get("MDAAI_ROLE") == "helper"
+    if HELPER:
+        WARN, HARD = (
+            120_000,
+            150_000,
+        )
+    payload = {}
+    ROLE = "helper" if HELPER else "other"
+    GATED = False
+    if hook:
+        if not HELPER:
+            try:
+                os.utime((R + "/state/main/heartbeat")) if os.path.exists(
+                    (R + "/state/main/heartbeat")
+                ) else open((R + "/state/main/heartbeat"), "w").close()
+            except Exception:
+                pass
+        try:
+            payload = json.load(sys.stdin)
+            path = payload.get("transcript_path")
+        except Exception:
+            sys.exit(0)
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import _mainhook
+
+            ROLE = _mainhook.role(payload)
+        except Exception:
+            ROLE = "helper" if HELPER else "other"
+        if (
+            ROLE == "standby"
+        ):
+            sys.exit(0)
+        try:
+            _sid = payload.get("session_id") or ""
+            _seen_f = _mainhook.path("state/main/main-sids-seen")
+            _seen = open(_seen_f).read().split() if os.path.exists(_seen_f) else []
+            if ROLE == "main" and _sid and _sid not in _seen:
+                open(_seen_f, "a").write(_sid + "\n")
+            elif ROLE == "other" and _sid and _sid in _seen and not HELPER:
+                _al = _mainhook.path("state/main/ctxrole-alarmed")
+                _done = open(_al).read().split() if os.path.exists(_al) else []
+                if _sid not in _done:
+                    open(_al, "a").write(_sid + "\n")
+                    _msg = (
+                        f"ALARM WHY:CTXROLE ctx-meter: session {_sid} ran as MAIN but state/main/session-id is "
+                        f"{_mainhook.main_session_id()}; using 200k/230k instead of MAIN thresholds. Fix state/main/session-id."
+                    )
+                    with open(_mainhook.path("state/inbox/inbox.tsv"), "a") as _f:
+                        _f.write(f"{localstamp.stamp()}\talarm\tCTXROLE\tALARM\t-\t{_msg}\t-\n")
+                    ev("alarm", "CTXROLE " + _sid)
+        except Exception:
+            pass
+        GATED = os.environ.get("MDAAI_MAIN_BARE") == "1"
+        if not GATED:
+            try:
+                GATED = "ctx-gate.py" in open(_mainhook.path(".claude/settings.json")).read()
+            except Exception:
+                GATED = False
+        if ROLE == "main" and GATED:
+            WARN, HARD = 400_000, 500_000
+            try:
+                import runpy as _rp
+
+                _g = _rp.run_path(
+                    os.path.join(os.path.dirname(os.path.realpath(__file__)), "ctx-gate.py"),
+                    run_name="limits",
+                )
+                WARN, HARD = _g["DUE"], _g["LIMIT"]
+            except Exception:
+                pass
+    if not path or not os.path.exists(path):
+        sys.exit(0)
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        n = f.tell()
+        f.seek(max(0, n - 400_000))
+        tail = f.read().splitlines()
+    tok = None
+    for line in reversed(tail):
+        if b'"usage"' not in line:
+            continue
+        try:
+            u = json.loads(line)["message"]["usage"]
+            tok = (
+                u.get("input_tokens", 0)
+                + u.get("cache_read_input_tokens", 0)
+                + u.get("cache_creation_input_tokens", 0)
+            )
+            break
+        except Exception:
+            continue
+    if tok is None:
+        sys.exit(0)
+    if not hook:
+        print(tok)
+        sys.exit(1 if tok >= HARD else 0)
+    if hook:
+        ev("refuse" if tok >= HARD else "warn" if tok >= WARN else "pass", str(tok))
+    breach = ""
+    if hook:
+        rb = visible_bytes(payload.get("tool_name", ""), payload.get("tool_response", ""))
+        ib = len(json.dumps(payload.get("tool_input", ""), ensure_ascii=False).encode())
+        try:
+            focus = (
+                open((R + "/state/backlog/FOCUS")).read().strip()[:40]
+                if not HELPER
+                else os.environ.get("MDAAI_HELPER_ID", "helper")
+            )
+        except Exception:
+            focus = "-"
+        try:
+            with open(
+                _mainhook.path("state/gates/ctx-calls.tsv")
+                if "_mainhook" in globals()
+                else (R + "/state/gates/ctx-calls.tsv"),
+                "a",
+            ) as f:
+                f.write(
+                    f"{time.strftime('%F %T')}\t{ROLE}\t{payload.get('tool_name', '?')}\t{rb}\t{ib}\t{focus}\t{tok}\n"
+                )
+        except Exception:
+            pass
+        pack = "/private/main/pack/" in str((payload.get("tool_input") or {}).get("file_path", ""))
+        if (rb > 4000 and not pack) or (ib > 3000 and payload.get("tool_name") != "Write"):
+            breach = f"CTX-BUDGET breach: {payload.get('tool_name')} result {rb} B / input {ib} B (caps 4000/3000). Use bin/q or a helper."
+    try:
+        _ver = open(_mainhook.path("state/main/version")).read().strip() or "<N>"
+    except Exception:
+        _ver = "<N>"
+    _notes = f"state/out/v{_ver}/handover-notes.md"
+    if tok >= HARD and ROLE == "main" and GATED:
+        print(
+            f"CTX-METER HARD {tok} >= {HARD}: ctx-gate now refuses all but handover. Write your notes to "
+            f"{_notes}, then run: bin/main-handover.sh {_notes}  (the notes file is REQUIRED; the bare command refuses).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if tok >= HARD:
+        print(
+            f"CTX-METER HARD {tok} >= {HARD}: hard limit reached. Stop new work, write your notes to {_notes}, "
+            f"then run: bin/main-handover.sh {_notes}  (the notes file is REQUIRED; the bare command refuses).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if tok >= WARN and ROLE == "main" and GATED:
+        sid = payload.get("session_id", "")
+        try:
+            seen = open(_mainhook.path("state/main/ctx-notice")).read().split()
+        except Exception:
+            seen = []
+        if sid not in seen:
+            try:
+                open(_mainhook.path("state/main/ctx-notice"), "w").write(sid + "\n")
+            except Exception:
+                pass
+            print(
+                f"CTX-METER NOTICE {tok} >= {WARN}: hand over automatically at your next quiet point: write your "
+                f"notes to {_notes}, then run `bin/main-handover.sh {_notes}` (the notes file is REQUIRED; the bare "
+                f"command refuses with 'prompt file'). It prints WAIT while the owner wrote < 5 min ago. Hard stop {HARD}.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    elif tok >= WARN:
+        if HELPER:
+            print(
+                f"CTX-METER {tok} >= {WARN}: write RESULT now: DIDNT <id> WHY:SIZE <reason>, then stop.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        step = tok // 10_000
+        try:
+            last = int(open((R + "/state/main/ctx-warn-step")).read() or 0)
+        except Exception:
+            last = 0
+        if step != last:
+            open((R + "/state/main/ctx-warn-step"), "w").write(str(step))
+            print(
+                f"CTX-METER WARN {tok} >= {WARN}: {'handover-due (state/main/handover-due); ' if ROLE == 'main' else ''}finish current step, prepare handover prompt.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    if breach:
+        print(breach, file=sys.stderr)
+        sys.exit(2)

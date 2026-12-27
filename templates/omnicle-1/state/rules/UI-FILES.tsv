@@ -1,0 +1,25 @@
+# Files that change what a user sees. Read by bin/main-ops/ui-gate and bin/main-ops/judge_tier.py.
+# repository (folder name, * = all)<TAB>path (no "/" = that file name in any folder; ** = any folders); "!" in front = never
+# A card that touches a marked file lands only with pictures in state/screens/<id>/ and a verdict for each picture.
+# The template has no program that takes these pictures. So the marking rows are off; take away their "# " when you have one
+# as bin/main-ops/screens-bundle. ui-gate names the form of the folder it wants.
+# *	*.css
+# *	*.scss
+# *	*.tsx
+# *	*.jsx
+# *	*.vue
+# *	*.svelte
+# *	*.astro
+# *	**/*View.swift
+# *	**/*Screen.kt
+*	!*.test.*
+*	!*.spec.*
+*	!**/test/**
+*	!**/tests/**
+*	!**/__tests__/**
+*	!**/*Tests.swift
+*	!**/*UITests/**
+*	!**/androidTest/**
+*	!**/src/test/**
+*	!**/fixtures/**
+*	!e2e/**

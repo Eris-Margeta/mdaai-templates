@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+# dep-launch: starts waiting workers once the work they depend on has landed and a lane is free.
+# Run it for one pass, or with --lint to check briefs. autoland reuses some of its parts.
+# Without it, a worker can start before the work it builds on exists, or wait forever.
+import fcntl
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+LOCAL_TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+
+
+def local_now(fmt="%F %T"):
+    return datetime.now(LOCAL_TZ).strftime(fmt)
+
+
+ROOT = os.environ.get("MDAAI_ROOT", "/opt/mdaai/hq")
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from holdlines import *
+from holdlines import _cid
+
+TOOLS = os.path.join(ROOT, "bin/main-ops")
+DRY = "--dry-run" in sys.argv[1:]
+
+
+def log(msg):
+    line = "%s %s" % (local_now("%F %T"), msg)
+    print(line)
+    if not DRY:
+        os.makedirs(os.path.join(ROOT, "state/out"), exist_ok=True)
+        with open(os.path.join(ROOT, "state/out/dep-launch.log"), "a") as f:
+            f.write(line + "\n")
+
+
+def alarm_dep_parse(card, line2, reason):
+    if DRY:
+        log("DRY ALARM %s WHY:DEP-PARSE %s" % (card, reason))
+        return
+    key = "%s\t%s" % (card, hashlib.sha1(line2.encode()).hexdigest()[:16])
+    sp = os.path.join(ROOT, "state/out/dep-launch.alarmed")
+    try:
+        seen = open(sp).read().split("\n")
+    except OSError:
+        seen = []
+    if key in seen:
+        return
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    line = "%s\thelper\tDEP-LAUNCH\tALARM\t-\tWHY:DEP-PARSE %s %s\tstate/out/dep-launch.log" % (
+        local_now("%F %H:%M:%S"),
+        card,
+        reason,
+    )
+    p = os.path.join(ROOT, "state/inbox/inbox.tsv")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(os.path.join(ROOT, "state/inbox/.bg.lock"), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        with open(p, "a") as f:
+            f.write(line + "\n")
+        with open(sp, "a") as f:
+            f.write(key + "\n")
+    log("ALARM %s WHY:DEP-PARSE %s" % (card, reason))
+
+
+def alarm_once(card, keyx, why):
+    if DRY:
+        log("DRY ALARM %s %s" % (card, why))
+        return
+    key = "%s\t%s" % (card, keyx)
+    sp = os.path.join(ROOT, "state/out/dep-launch.alarmed")
+    try:
+        seen = open(sp).read().split("\n")
+    except OSError:
+        seen = []
+    if key in seen:
+        return
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    line = "%s\thelper\tDEP-LAUNCH\tALARM\t-\t%s\tstate/out/dep-launch.log" % (
+        local_now("%F %H:%M:%S"),
+        why,
+    )
+    p = os.path.join(ROOT, "state/inbox/inbox.tsv")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(os.path.join(ROOT, "state/inbox/.bg.lock"), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        with open(p, "a") as f:
+            f.write(line + "\n")
+        with open(sp, "a") as f:
+            f.write(key + "\n")
+    log("ALARM %s %s" % (card, why))
+
+
+UNAB_RE = re.compile(r"^UNABANDON:[ \t]*(\S.*)$", re.M)
+
+
+def abandoned_line(card):
+    try:
+        for ln in open(os.path.join(ROOT, "state/main/abandoned.txt")):
+            ln = ln.rstrip("\n")
+            if ln.startswith("#"):
+                continue
+            t = ln.split(None, 1)
+            if t and t[0] == card:
+                return ln
+    except OSError:
+        pass
+    return ""
+
+
+def lint(paths):
+    bad = 0
+    for path in paths:
+        card = os.path.basename(path)
+        card = card[: -len(".brief.md")] if card.endswith(".brief.md") else card
+        try:
+            lines = open(path).read().split("\n")
+        except OSError as e:
+            print("BAD %s unreadable: %s" % (card, e))
+            bad += 1
+            continue
+        w = wall_problem(lines)
+        if w:
+            print("BAD %s %s" % (card, w))
+            bad += 1
+            continue
+        if abandoned_line(card) and not UNAB_RE.search("\n".join(lines)):
+            print("BAD %s abandoned.txt lists it, no UNABANDON" % card)
+            bad += 1
+            continue
+        st, txt = parse_hold(lines[1]) if len(lines) > 1 else (None, None)
+        if st is None:
+            print("OK %s deps=- (no dependency hold)" % card)
+        elif st == "bad":
+            print("BAD %s %s" % (card, txt))
+            bad += 1
+        elif not card_ids(txt):
+            print("BAD %s no card IDs in dependency text: %s" % (card, txt))
+            bad += 1
+        else:
+            print("OK %s deps=%s" % (card, ",".join(card_ids(txt))))
+    return 1 if bad else 0
+
+
+def landed_set():
+    out = set()
+    try:
+        with open(os.path.join(ROOT, "state/cards/LEDGER.tsv")) as f:
+            for ln in f:
+                c = ln.rstrip("\n").split("\t")
+                if len(c) > 1 and c[1] == "LANDED":
+                    out.add(c[0])
+    except OSError:
+        pass
+    return out
+
+
+WALL_RE = re.compile(r"(^|[^A-Za-z0-9_-])wall[\s=:]+(\d+)(\s*(min|m))?([^A-Za-z0-9_-]|$)", re.I)
+LONGRUN_RE = re.compile(r"^[ \t]*LONGRUN:[ \t]*\S.*[ \t][1-9][0-9]*([ \t]*min)?[ \t]*$", re.M)
+
+
+def wall_problem(lines):
+    model, _ = lane_of(lines)
+    if model == "extlane":
+        return ""
+    m = WALL_RE.search(lines[0] if lines else "")
+    if not m:
+        return ""
+    ml = model.lower()
+    lane = next((x for x in ("opus", "fable", "sonnet", "haiku") if x in ml), model.split("-")[0])
+    lw = None
+    try:
+        for ln in open(os.path.join(ROOT, "state/rules/WORKER-LIMITS")):
+            mm = re.match(r"LANE\s+(\S+)\s+(?:.*?\s)?WALL=(\d+)", ln)
+            if mm and mm[1] == lane:
+                lw = int(mm[2])
+                break
+    except OSError:
+        pass
+    bw = int(m[2])
+    if lw is None or bw <= lw or LONGRUN_RE.search("\n".join(lines)):
+        return ""
+    return "header wall %d > lane %s WALL %d, no LONGRUN" % (bw, lane, lw)
+
+
+def ledger_state(card):
+    st = None
+    try:
+        with open(os.path.join(ROOT, "state/cards/LEDGER.tsv")) as f:
+            for ln in f:
+                c = ln.rstrip("\n").split("\t")
+                if len(c) > 1 and c[0] == card:
+                    st = c[1]
+    except OSError:
+        pass
+    return st
+
+
+def limits():
+    total, reserve, lanes = 20, 2, {}
+    try:
+        for ln in open(os.path.join(ROOT, "state/rules/WORKER-LIMITS")):
+            m = re.match(r"TOTAL CAP=(\d+) RESERVE=(\d+)", ln)
+            if m:
+                total, reserve = int(m[1]), int(m[2])
+            m = re.match(r"LANE (\w+) .*?CAP=(\d+)", ln)
+            if m:
+                lanes[m[1]] = int(m[2])
+    except OSError:
+        pass
+    return total - reserve, lanes
+
+
+def lane_of(path_lines):
+    first = path_lines[0] if path_lines else ""
+    txt = "\n".join(path_lines[:30])
+    if re.search(r"^LANE:\s*extlane\b", txt, re.M) or re.match(r"#\s*\S+\s*\((extlane|gemini)", first):
+        return "extlane", "extlane"
+    m = re.match(r"#\s*\S+\s*\(([A-Za-z0-9.-]+)", first)
+    model = m[1] if m else "sonnet"
+    return model, model.split("-")[0]
+
+
+def running_lanes():
+    ids = os.environ.get("DEP_RUNNING")
+    if ids is None:
+        r = subprocess.run(
+            [
+                "systemctl",
+                "--user",
+                "list-units",
+                "mdaai-w-*",
+                "--no-legend",
+                "--plain",
+                "--state=active,activating",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        ids = " ".join(
+            re.sub(r"^mdaai-w-|\.service$", "", ln.split()[0])
+            for ln in r.stdout.splitlines()
+            if ln.strip()
+        )
+    counts, total = {}, 0
+    for i in ids.split():
+        total += 1
+        try:
+            lines = open(os.path.join(ROOT, "state/workers", i + ".brief.md")).read().split("\n")
+        except OSError:
+            continue
+        lane = lane_of(lines)[1]
+        counts[lane] = counts.get(lane, 0) + 1
+    return total, counts
+
+
+def write_line2(path, lines, new2, others=None):
+    new = list(lines)
+    new[1] = new2
+    for i, txt in (others or {}).items():
+        new[i] = txt
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".dep-launch.")
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(new))
+    os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+    os.replace(tmp, path)
+
+
+def inbox(card, ok, rc, last):
+    line = "%s\tbg\t%s\t%s\trc=%s\t%s\tstate/out/dep-launch.log" % (
+        local_now("%F %H:%M:%S"),
+        "dep-launch-" + card,
+        "DID" if ok else "DIDNT",
+        rc,
+        (last or "-")[:120],
+    )
+    p = os.path.join(ROOT, "state/inbox/inbox.tsv")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(os.path.join(ROOT, "state/inbox/.bg.lock"), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        with open(p, "a") as f:
+            f.write(line + "\n")
+
+
+INFO_RE = re.compile(r"^(?:ROUTE-CLI|ROUTE|GUARD-OK|DUP_OK|PHASE|WIDEN|KEEP|LESSONS|CLEANED)\b")
+REASON_RE = re.compile(r"^(?:REFUSED|WAIT|DIDNT)\b")
+PLACE_RE = re.compile(
+    r"^REFUSED \S+: claude total \d+ >= \d+ \(TOTAL \d+"
+    r"|^REFUSED \S+: \S+ running \d+ >= cap \d+ \(state/rules/WORKER-LIMITS"
+    r"|^WAIT overlap \S"
+    r"|^(?:(?:HELD|REFUSED) \S+ )?WHY:LOAD\b"
+    r"|^(?:REFUSED \S+ WHY:)?NO-REASON\b",
+    re.M,
+)
+WAIT_MAX = float(os.environ.get("DEP_LAUNCH_WAIT_MAX", str(12 * 3600)))
+
+
+def pick_line(out):
+    ls = [l.strip() for l in out.splitlines() if l.strip()]
+    cand = [l for l in ls if not INFO_RE.match(l)]
+    for l in cand:
+        if REASON_RE.match(l):
+            return l
+    for l in cand:
+        if " WHY:" in l or l.startswith("WHY:"):
+            return l
+    return cand[-1] if cand else "NO-REASON no other output"
+
+
+def run(cmd, env=None):
+    e = dict(os.environ)
+    e.update(env or {})
+    r = subprocess.run(cmd, capture_output=True, text=True, env=e)
+    out = (r.stdout + r.stderr).strip()
+    why = pick_line(out)
+    if r.returncode and why.startswith("NO-REASON"):
+        why += " rc=%d" % r.returncode
+    return r.returncode, why, out
+
+
+def refusal_track(card, why):
+    sp = os.path.join(ROOT, "state/out/dep-launch.refusals")
+    rows = {}
+    try:
+        for l in open(sp).read().split("\n"):
+            p = l.split("\t", 2)
+            if len(p) == 3 and p[1].isdigit():
+                rows[p[0]] = (int(p[1]), p[2])
+    except OSError:
+        pass
+    if why is None:
+        if card not in rows:
+            return
+        del rows[card]
+        cnt = 0
+    else:
+        cnt = rows.get(card, (0, ""))[0] + 1
+        rows[card] = (cnt, why.replace("\t", " ").replace("\n", " "))
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(sp), prefix=".refusals.")
+    with os.fdopen(fd, "w") as f:
+        f.write("".join("%s\t%d\t%s\n" % (k, c, w) for k, (c, w) in sorted(rows.items())))
+    os.replace(tmp, sp)
+    if cnt == 2:
+        line = (
+            "%s\thelper\tDEP-LAUNCH\tALARM\t-\tWHY:DEP-REFUSED %s %s\tstate/out/dep-launch.log"
+            % (
+                local_now("%F %H:%M:%S"),
+                card,
+                rows[card][1][:200],
+            )
+        )
+        p = os.path.join(ROOT, "state/inbox/inbox.tsv")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(os.path.join(ROOT, "state/inbox/.bg.lock"), "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            with open(p, "a") as f:
+                f.write(line + "\n")
+        log("ALARM %s WHY:DEP-REFUSED %s" % (card, rows[card][1]))
+
+
+WAITS = "state/out/dep-launch.waits"
+
+
+def read_waits():
+    rows = {}
+    try:
+        for l in open(os.path.join(ROOT, WAITS)).read().split("\n"):
+            p = l.split("\t", 2)
+            if len(p) == 3 and p[1].isdigit():
+                rows[p[0]] = (int(p[1]), p[2])
+    except OSError:
+        pass
+    return rows
+
+
+def write_waits(rows):
+    sp = os.path.join(ROOT, WAITS)
+    if DRY or rows == read_waits():
+        return
+    os.makedirs(os.path.dirname(sp), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(sp), prefix=".waits.")
+    with os.fdopen(fd, "w") as f:
+        f.write("".join("%s\t%d\t%s\n" % (k, t, w) for k, (t, w) in sorted(rows.items())))
+    os.replace(tmp, sp)
+
+
+def wait_place(old, new, card, why):
+    since = old.get(card, (int(time.time()), ""))[0]
+    new[card] = (since, why.replace("\t", " ")[:200])
+    if time.time() - since >= WAIT_MAX:
+        alarm_once(
+            card,
+            "DEP-PLACE\t%d" % since,
+            "WHY:DEP-PLACE %s ready but %s for >%dh: %s"
+            % (
+                card,
+                "not started" if "NO-REASON" in why else "without a place",
+                WAIT_MAX // 3600,
+                why[:160],
+            ),
+        )
+
+
+def launch(card, path, lines, reuse=False):
+    model, lane = lane_of(lines)
+    repo = ""
+    for l in lines[:40]:
+        if l.startswith("REPO:"):
+            toks = re.sub(r"^REPO:\s*", "", l).split()
+            repo = toks[0].rstrip(",;") if toks else ""
+            break
+    if not repo:
+        return 1, "no REPO line in brief"
+    wt = os.environ.get("CARD_WORKTREE_BASE", "/opt/mdaai/work/worktrees") + "/" + card
+    cw = os.environ.get("DEP_CARD_WORKTREE", os.path.join(TOOLS, "card-worktree"))
+    if not os.path.isdir(wt):
+        rc, last, _ = run([cw, repo, card])
+        if rc != 0:
+            return rc, "card-worktree: " + last
+    if lane == "extlane":
+        cmd = [
+            os.environ.get("DEP_EXTLANE_WORKER", os.path.join(TOOLS, "extlane-worker.sh")),
+            card,
+            "gemini-c-high",
+            path,
+            wt,
+        ]
+    else:
+        cmd = [
+            os.environ.get("DEP_CLAUDE_WORKER", os.path.join(TOOLS, "claude-worker.sh")),
+            card,
+            model,
+            path,
+            wt,
+        ]
+    renv = {"ID_REUSE": "1"} if reuse else {}
+    rc, last, out = run(cmd, renv)
+    if rc != 0 and "WHY:DUP" in out:
+        order = next((l for l in lines[:40] if l.startswith("ORDER:")), "")
+        m = re.search(r"cut by (\S+)", order)
+        if "PLAN.md" in order and m:
+            rc, last, out = run(cmd, dict(renv, DUP_OK="%s per-platform split" % m[1].rstrip(",;")))
+    return rc, last
+
+
+def main():
+    os.makedirs(os.path.join(ROOT, "state/workers"), exist_ok=True)
+    lockf = open(os.path.join(ROOT, "state/workers/.dep-launch.lock"), "a")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("dep-launch: another tick holds the lock")
+        return 0
+    led = read_ledger()
+    cap, lane_caps = limits()
+    total, counts = running_lanes()
+    n = 0
+    wdir = os.path.join(ROOT, "state/workers")
+    old, waits, full = read_waits(), {}, False
+    age = lambda fn: old.get(fn[: -len(".brief.md")], (float("inf"), ""))[0]
+    for fn in sorted(sorted(os.listdir(wdir)), key=age):
+        if not fn.endswith(".brief.md"):
+            continue
+        card, path = fn[: -len(".brief.md")], os.path.join(wdir, fn)
+        try:
+            lines = open(path).read().split("\n")
+        except OSError:
+            continue
+        if len(lines) < 2:
+            continue
+        st, txt = parse_hold(lines[1])
+        if st is None:
+            continue
+        if st == "bad":
+            log("SKIP %s unparsable dependency line: %s" % (card, txt))
+            alarm_dep_parse(card, lines[1], txt)
+            continue
+        deps = card_ids(txt)
+        if not deps:
+            log("SKIP %s no card IDs in dependency line" % card)
+            alarm_dep_parse(card, lines[1], "no card IDs in dependency line")
+            continue
+        bad = non_card_tokens(txt)
+        if bad:
+            log("SKIP %s non-card blocker(s): %s (owner hold)" % (card, " ".join(bad)))
+            continue
+        res = {d: resolve(d, led) for d in deps}
+        for d in deps:
+            if not res[d][0] and is_dead(d, led):
+                st_d = led[d][0]
+                log("DEAD %s dep=%s state=%s" % (card, d, st_d))
+                alarm_once(
+                    card, "DEP-DEAD\t" + d, "WHY:DEP-DEAD %s dep=%s state=%s" % (card, d, st_d)
+                )
+        if not all(r[0] for r in res.values()):
+            continue
+        dtxt = ", ".join(
+            d + (" (via %s)" % " -> ".join(res[d][1]) if res[d][1] else "") for d in deps
+        )
+        model, lane = lane_of(lines)
+        ab = abandoned_line(card)
+        um = UNAB_RE.search("\n".join(lines)) if ab else None
+        if ab and not um:
+            log("SKIP %s WHY:ABANDONED %s" % (card, ab[:120]))
+            alarm_once(card, "DEP-ABANDONED", "WHY:DEP-ABANDONED %s %s" % (card, ab[:120]))
+            continue
+        wp = wall_problem(lines)
+        if wp:
+            log("SKIP %s WHY:WALL %s (add LONGRUN or cut smaller)" % (card, wp))
+            alarm_once(card, "DEP-WALL\t%s" % wp, "WHY:DEP-WALL %s %s" % (card, wp))
+            continue
+        if model.lower().startswith("fable"):
+            log("SKIP %s fable: MAIN launches with FABLE-GRANT" % card)
+            continue
+        lst = ledger_state(card)
+        reuse = lst in (None, "CUT", "HOLD")
+        rtag = " ID_REUSE=1 (ledger %s)" % (lst or "none") if reuse else ""
+        if (
+            total >= cap
+            or (full and lane != "extlane")
+            or counts.get(lane, 0) >= lane_caps.get(lane, 99)
+        ):
+            log(
+                "%s ready (deps landed: %s) but lane %s full (%d/%d total, %d/%s lane): retry next tick"
+                % (
+                    card,
+                    dtxt,
+                    lane,
+                    total,
+                    cap,
+                    counts.get(lane, 0),
+                    lane_caps.get(lane, "-"),
+                )
+            )
+            wait_place(old, waits, card, "lane %s full" % lane)
+            continue
+        if DRY:
+            if ab:
+                log("DRY %s would unabandon (UNABANDON: %s)" % (card, um[1]))
+            log("DRY %s would launch on %s (deps landed: %s)" % (card, lane, dtxt))
+            n += 1
+            continue
+        orig = lines[1]
+        extra = [i for i in satisfied_wait_indices(lines, led) if i != 1]
+        write_line2(
+            path,
+            lines,
+            "UNHELD: dep-launch %s (deps landed: %s)" % (local_now("%F"), dtxt),
+            {
+                i: "UNHELD: dep-launch %s (dependency wait satisfied: %s)" % (local_now("%F"), dtxt)
+                for i in extra
+            },
+        )
+        try:
+            if ab:
+                rc, last, _ = run(
+                    [
+                        os.environ.get("DEP_ABANDON", os.path.join(TOOLS, "abandon")),
+                        "--unabandon",
+                        card,
+                        um[1],
+                    ]
+                )
+                if rc != 0:
+                    last = "WHY:ABANDONED unabandon failed: " + last
+                else:
+                    log("UNABANDONED %s" % card)
+                    rc, last = launch(card, path, lines, reuse)
+            else:
+                rc, last = launch(card, path, lines, reuse)
+        except Exception as e:
+            rc, last = 1, "exception: %s" % e
+        if rc == 0:
+            log("LAUNCHED %s on %s (deps landed: %s)%s" % (card, lane, dtxt, rtag))
+            inbox(card, True, 0, "LAUNCHED %s lane %s" % (card, lane))
+            refusal_track(card, None)
+            total += 1
+            counts[lane] = counts.get(lane, 0) + 1
+            n += 1
+        else:
+            write_line2(path, lines, orig)
+            if PLACE_RE.match(last) and not last.startswith(
+                "WAIT overlap"
+            ):
+                log("WAITS %s: %s (HOLD restored, retry next tick)%s" % (card, last, rtag))
+                wait_place(old, waits, card, last)
+                if ": claude total " in last:
+                    full = True
+                elif " running " in last and last.startswith("REFUSED"):
+                    counts[lane] = max(counts.get(lane, 0), lane_caps.get(lane, 99))
+                continue
+            log(
+                "REFUSED %s rc=%s WHY: %s (HOLD restored, retry next tick)%s"
+                % (card, rc, last, rtag)
+            )
+            refusal_track(card, last)
+    write_waits(waits)
+    print("dep-launch: %d %s" % (n, "would launch" if DRY else "launched"))
+    return 0
+
+
+if __name__ == "__main__":
+    if "--lint" in sys.argv[1:]:
+        sys.exit(lint([a for a in sys.argv[1:] if a != "--lint"]))
+    sys.exit(main())

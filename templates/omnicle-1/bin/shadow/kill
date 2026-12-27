@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# kill: sends kill through bin/gate/safe-kill.
+# Used by the shells of the main session.
+# Without it, a wrong number can stop a program that is still working.
+d=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+exec "$d/bin/gate/safe-kill" "$@"

@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+# board: shows the workers: what each one does, what it has used and which ones need attention.
+# Run by hand by the main session; hooks and other programs call it too.
+# With --enforce it stops workers that went over their limit, so none runs on unnoticed.
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import worker_telemetry as wt
+
+CAP = 3000
+
+
+def k(n):
+    n = n or 0
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(int(n))
+
+
+def m(x):
+    return "-" if x is None else f"{x:.0f}"
+
+
+AUTOMATION_LANES = ("auto", "helper", "watch", "bell", "inbox", "cron", "timer")
+
+
+def wakes_today(root):
+    try:
+        day = wt.local_time()[:10]
+        return int((Path(root) / f"state/main/wakes-{day}").read_text().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def automation_line(root, tot):
+    a = sum(d["weighted"] for ln, d in tot.items() if any(w in ln for w in AUTOMATION_LANES))
+    s = sum(d["weighted"] for d in tot.values())
+    pct = 100 * a / s if s else 0
+    flag = " OVER-10%" if pct > 10 else ""
+    return (
+        f"automation tokens w{k(a)} of w{k(s)} ({pct:.0f}%){flag} | wakes today={wakes_today(root)}"
+    )
+
+
+def route_of(r):
+    if r.get("lane") != "extlane":
+        return "cli"
+    return "extlane" if (wt.ROOT / "state/workers" / f"{r['id']}.slot").exists() else "queued"
+
+
+def extlaneq_info(root=None):
+    out = {"queued": 0, "running": 0, "orphan": 0, "head": "-"}
+    try:
+        lines = (Path(root or wt.ROOT) / "state/extlane/claude-queue.tsv").read_text().splitlines()
+    except OSError:
+        return out
+    q = []
+    for ln in lines:
+        f = ln.split("\t")
+        if len(f) < 3 or ln.startswith("#"):
+            continue
+        if f[2] in out:
+            out[f[2]] += 1
+        if f[2] == "queued":
+            q.append((float(f[1] or 0), f[0]))
+    out["head"] = min(q)[1] if q else "-"
+    return out
+
+
+def extlaneq_line(info=None):
+    i = info or extlaneq_info()
+    only = (wt.ROOT / "state/rules/EXTLANE-ONLY").exists()
+    if not (i["queued"] or i["orphan"] or only):
+        return ""
+    return (
+        f"EXTLANEQ queued{i['queued']} running{i['running']} orphan{i['orphan']} head {i['head']}"
+        + (" | EXTLANE-ONLY flag" if only else "")
+    )
+
+
+def line(r):
+    tok = (
+        f"calls{r['calls']}"
+        if r["lane"] == "extlane"
+        else (
+            f"in{k(r['tok_in'])} out{k(r['tok_out'])} c{k(r['tok_cache'])} ~${r['usd']:.2f} t{r['calls']}"
+            if r["telemetry"]
+            else "no-telemetry"
+        )
+    )
+    s = (
+        f"{r['status']:<4} {r['id']} {r['lane']}{'-claude' if r['lane'] == 'extlane' and str(r.get('model', '')).startswith('claude') else ''} route={r.get('route') or route_of(r)} {r['run_min']:.0f}/{r['wall']:.0f}m {tok} idle{m(r['idle_min'])} "
+        f"prog{m(r['progress_min'])} {r['loop']}"
+    )
+    return s
+
+
+def totals_line(tot):
+    parts = []
+    for lane in sorted(tot):
+        d = tot[lane]
+        if lane == "extlane":
+            parts.append(f"extlane run{d['running']} today{d['runs']} calls{d['calls']}")
+        else:
+            parts.append(
+                f"{lane} run{d['running']} today{d['runs']} w{k(d['weighted'])} ~${d['usd']:.0f}"
+            )
+    return "LANES " + " | ".join(parts) if parts else "LANES none"
+
+
+def mac_queue_data():
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "mac-queue"), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            stdin=subprocess.DEVNULL,
+        ).stdout
+        return json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def mac_offline_info(q):
+    if not isinstance(q, dict):
+        return None
+    r = q.get("reach") or {}
+    age = r.get("age_s")
+    if r.get("state") == "down":
+        return int((age or 0) // 60), (r.get("label") or "?") + (
+            ": " + r["detail"] if r.get("detail") else ""
+        )
+    return None
+
+
+def mac_line(q=None):
+    if q is None:
+        q = mac_queue_data()
+    if q is None:
+        return "MAC unknown"
+    g = q.get("mac2") or {}
+    if mac_offline_info(q) is not None:
+        holder = "offline"
+    else:
+        holder = (
+            q.get("holder") or (q.get("holders") or [None])[0]
+        )
+        holder = (
+            holder.get("card", holder.get("id", "?"))
+            if isinstance(holder, dict)
+            else holder or "free"
+        )
+    gs = (
+        "off"
+        if not g.get("enabled")
+        else "held"
+        if g.get("held")
+        else f"free {int((g.get('idle_s') or 0) // 60)}m"
+    )
+    return f"MAC {holder} waiters{len(q.get('waiters') or [])} | mac2 {gs}"
+
+
+def idle5_lines(rows):
+    out = []
+    for r in rows:
+        if r.get("idle5"):
+            out.append(f"IDLE5 {r['id']} {r['idle_min']:.0f}")
+        elif any(str(w).startswith("postgate:") for w in r.get("waiting") or []):
+            out.append(f"POSTGATE {r['id']} {r['idle_min']:.0f}")
+    return out
+
+
+def capidle_lines(rows, root, t):
+    waiting = 0
+    try:
+        o = subprocess.run(
+            [
+                os.environ.get("IDLE_DEMAND_CMD")
+                or str(Path(__file__).resolve().parent / "idle-demand"),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        ).stdout
+        waiting = int(json.loads(o).get("total", 0))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        waiting += len(
+            [
+                x
+                for x in (Path(root) / "state/main/QUEUE").read_text().splitlines()
+                if x.strip() and not x.startswith("#")
+            ]
+        )
+    except OSError:
+        pass
+    if not waiting:
+        return []
+    lim = wt.limits(root)
+    run = {}
+    for r in rows:
+        run[r["lane"]] = run.get(r["lane"], 0) + 1
+    out = [
+        f"CAPIDLE {lane} {run.get(lane, 0)}/{int(d['CAP'])} waiting{waiting}"
+        for lane, d in sorted(lim["lane"].items())
+        if d.get("CAP")
+        and run.get(lane, 0) < d["CAP"]
+        and lane in ("sonnet", "extlane", "opus")
+        and not (lane == "extlane" and os.path.exists("/opt/mdaai/hq/state/rules/EXTLANE-HOLD"))
+    ]
+    q = mac_queue_data()
+    off = mac_offline_info(q)
+    if off is not None:
+        age_m, label = off
+        out.append(
+            f"MACOFFLINE mac unreachable {age_m}m (last probe {label}): do NOT feed"
+        )
+    else:
+        mac = mac_line(q)
+        if mac.startswith(
+            "MAC free "
+        ):
+            out.append(
+                "HOSTIDLE mac free: feed it now (bin/main-ops/mac-queue)"
+            )
+    return out
+
+
+def shared_salvage(root):
+    import importlib.machinery
+    import importlib.util
+
+    sys.dont_write_bytecode = True
+    os.environ.setdefault("SHARED_WT_ROOT", str(root))
+    p = str(Path(__file__).resolve().parent / "shared-commit")
+    ld = importlib.machinery.SourceFileLoader("shared_commit", p)
+    sc = importlib.util.module_from_spec(importlib.util.spec_from_loader("shared_commit", ld))
+    ld.exec_module(sc)
+    wip0, dirs0 = wt.wip_commit, wt._wip_dirs
+
+    def is_shared(top):
+        tree, _ = sc.tree_of(top)
+        return tree and sc.is_open(sc.load(tree))
+
+    def wip(root, row, why):
+        tops = [t for t in dirs0(root, row) if is_shared(t)]
+        if not tops:
+            return wip0(root, row, why)
+        out = []
+        for t in tops:
+            reg = sc.load(sc.tree_of(t)[0])
+            with sc.locked(reg["tree"]):
+                out.append(sc.salvage(sc.load(reg["tree"]), row["id"], why))
+        wt._wip_dirs = lambda r, ref: [d for d in dirs0(r, ref) if not is_shared(d)]
+        try:
+            rest = wip0(root, row, why)
+        finally:
+            wt._wip_dirs = dirs0
+        return "; ".join(out + ([] if rest == "no-worktree" else [rest]))
+
+    wt.wip_commit = wip
+    return sc
+
+
+def main(argv):
+    root = wt.ROOT
+    if "--enforce" in argv:
+        if not os.environ.get("BOARD_UNITS"):
+            os.environ.setdefault("TZ", "UTC")
+        t0, opens = time.monotonic(), [0]
+        sys.addaudithook(lambda ev, _: ev == "open" and opens.__setitem__(0, opens[0] + 1))
+        sc = shared_salvage(root)
+        done = wt.enforce(root, dry="--dry-run" in argv, inbox="--no-inbox" not in argv)
+        if "--dry-run" not in argv:
+            for wid in done:
+                wid = wid.get("id") if isinstance(wid, dict) else wid
+                if not sc.unit_alive(wid):
+                    sc.cmd_finish(wid, "DIDNT", "stopped at its limit")
+            sc.main(["--reap"])
+            stamp = root / "state/out/enforce-pass.last"
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            stamp.write_text(f"{wt.local_time()} pass_s={time.monotonic() - t0:.1f} opens={opens[0]}\n")
+        if not done and "--dry-run" in argv:
+            print("WOULD-STOP none")
+        return 0
+    t = time.time()
+    rows = wt.evaluate(root, t)
+    for r in rows:
+        r["route"] = route_of(r)
+    aq = extlaneq_info(root)
+    if "--idle5" in argv:
+        out = idle5_lines(rows) + (capidle_lines(rows, root, t) if "--cap" in argv else [])
+        out += wt.hang_lines(rows, root, t) if "--hang" in argv else []
+        print("\n".join(out)) if out else None
+        return 0
+    if "--json" in argv:
+        print(
+            json.dumps(
+                {"t": t, "workers": rows, "lanes": wt.lane_totals(root, t, rows), "extlane_queue": aq},
+                default=str,
+            )
+        )
+        return 0
+    if "--exceptions" in argv:
+        out = []
+        for r in rows:
+            if r["status"] != "OK":
+                out.append(f"WORKER {line(r)} :: {r['evidence']}"[:300])
+        if "--totals" in argv:
+            n = {s: sum(1 for r in rows if r["status"] == s) for s in ("OK", "WARN", "STOP")}
+            out.append(
+                f"BOARD running{len(rows)} ok{n['OK']} warn{n['WARN']} stop{n['STOP']} :: "
+                + totals_line(wt.lane_totals(root, t, rows))[6:]
+            )
+        if aq["orphan"]:
+            out.append(
+                f"EXTLANEQ orphan{aq['orphan']}: queued extlane-Claude card(s) whose unit is gone (state/extlane/claude-queue.tsv) -> relaunch"
+            )
+        out += idle5_lines(rows) + capidle_lines(rows, root, t)
+        text = "\n".join(out)
+        print(text[:CAP]) if text else None
+        return 0
+    n = {s: sum(1 for r in rows if r["status"] == s) for s in ("OK", "WARN", "STOP")}
+    out = [
+        f"BOARD {wt.local_time(t)[11:16]} running{len(rows)} ok{n['OK']} warn{n['WARN']} stop{n['STOP']}"
+    ]
+    out += [line(r) for r in rows]
+    lt = wt.lane_totals(root, t, rows)
+    out.append(totals_line(lt))
+    out.append(automation_line(root, lt))
+    if extlaneq_line(aq):
+        out.append(extlaneq_line(aq))
+    out.append(mac_line())
+    exc = [f"! {r['id']}: {r['evidence']}" for r in rows if r["status"] != "OK"]
+    exc += idle5_lines(rows) + capidle_lines(rows, root, t)
+    body = "\n".join(out)
+    tail = "\n".join(exc)
+    if len(body) + len(tail) + 1 > CAP:
+        body = body[: max(0, CAP - len(tail) - 30)].rsplit("\n", 1)[0] + "\n...(truncated)"
+    print(body + ("\n" + tail if tail else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

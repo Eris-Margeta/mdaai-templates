@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# issue-file: files an issue in the tracker that belongs to the named project.
+# Run by hand or by a session when a fault or report needs to be recorded.
+# Without it, issues end up in the wrong repository and are never picked up.
+set -u
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+MAP="${ISSUE_REPOS_TSV:-$ROOT/state/ISSUE-REPOS.tsv}"
+GH="${GH_BIN:-gh}"
+proj="${1:-}"
+[ -n "$proj" ] || {
+  echo "usage: issue-file <project> --title T --body B [--label L]"
+  cut -f1 "$MAP" | tail -n +2 | tr '\n' ' '
+  echo; exit 2
+}
+shift
+row="$(awk -F'\t' -v p="$proj" 'NR>1 && $1==p' "$MAP")"
+[ -n "$row" ] || {
+  echo "unknown project '$proj'; known: $(cut -f1 "$MAP" | tail -n +2 | tr '\n' ' ')" >&2; exit 2
+}
+repo="$(cut -f2 <<<"$row")"
+tracker="$(cut -f4 <<<"$row")"
+title=""
+body=""
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --title | -t)
+    title+=" $2"
+    args+=(--title "$2"); shift 2
+    ;;
+  --body | -b)
+    body+=" $2"
+    args+=(--body "$2"); shift 2
+    ;;
+  --body-file | -F)
+    [ -r "$2" ] && body+=" $(head -c 20000 "$2")"
+    args+=(--body-file "$2"); shift 2
+    ;;
+  --label | -l)
+    args+=(--label "$2"); shift 2
+    ;;
+  *)
+    echo "unknown arg $1" >&2; exit 2
+    ;;
+  esac
+done
+if [ "$proj" = mdaai ]; then
+  if ! res="$(ISSUE_REPOS_TSV="$MAP" ISSUE_TITLE="$title" ISSUE_BODY="$body" python3 -I "$ROOT/bin/gate/issue-repo-guard.py" --verdict)"; then
+    echo "WARN issue-file: issue-repo-guard --verdict failed, filing anyway" >&2
+    res="allow"
+  fi
+  IFS=$'\t' read -r v vp vr vw <<<"$res"
+  case "$v" in
+  block)
+    echo "REFUSED WHY:ISSUE-REPO $vp -> file it in $vr: bin/main-ops/issue-file $vp --title ... --body ... ($vw)" >&2
+    exit 3
+    ;;
+  note | warn)
+    lvl=NOTE
+    [ "$v" = warn ] && lvl=WARN
+    echo "$lvl issue-file: allowed into MDAAI-HQ ($vw); if this is $vp's own product problem, file it in $vr: bin/main-ops/issue-file $vp ..." >&2
+    ;;
+  esac
+fi
+case "$tracker" in
+gh) ;;
+*)
+  echo "GAP $proj: tracker=$tracker (no GitHub tracker); ask MAIN/owner" >&2; exit 4
+  ;;
+esac
+exec "$GH" issue create -R "$repo" "${args[@]}"

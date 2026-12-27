@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+# idle-demand: counts the cards that are ready to start, per kind of worker.
+# Called by the board program; the result is cached for a short time.
+# Without it, workers can sit free while ready work waits in the queue.
+import importlib.machinery, importlib.util, json, os, re, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LAUNCHABLE = ("CUT", "LOST", "DIDNT-STALE")
+MAC_RE = re.compile(r"^(RUNNER:.*mac-queue|.*\bMAC_HOST=)", re.M)
+
+
+CLAUDE = ("opus", "sonnet", "haiku")
+
+
+def lane_of(s):
+    s = (s or "").lower()
+    for k in CLAUDE:
+        if k in s:
+            return k
+    if "extlane" in s or "gemini" in s:
+        return "extlane"
+    return "other" if re.search(r"\b(jobs|sol|astra)\b", s) else None
+
+
+def card_lanes(ident, ledger_lane, brief):
+    hm = re.search(r"^#\s*" + re.escape(ident) + r"\s*\(([^,)]+)", brief, re.M)
+    tm = re.search(r"^TIER\s+(\S+)", brief, re.M)
+    for hint in (ledger_lane, hm and hm.group(1), tm and tm.group(1)):
+        ln = lane_of(hint)
+        if ln:
+            return [ln]
+    return list(CLAUDE)
+
+
+def compute():
+    ldr = importlib.machinery.SourceFileLoader(
+        "card_ledger", os.environ.get("IDLE_DEMAND_LEDGER") or os.path.join(HERE, "card-ledger")
+    )
+    spec = importlib.util.spec_from_loader("card_ledger", ldr)
+    cl = importlib.util.module_from_spec(spec)
+    ldr.exec_module(cl)
+    lanes, ids, mac = {}, [], 0
+    for r in cl.ledger():
+        if r["state"] not in LAUNCHABLE or cl.HELPER.search(r["id"]):
+            continue
+        ids.append(r["id"])
+        try:
+            brief = (cl.WORKERS / f"{r['id']}.brief.md").read_text(errors="replace")
+        except OSError:
+            brief = ""
+        if MAC_RE.search(brief):
+            mac += 1
+        for ln in card_lanes(r["id"], r["lane"], brief):
+            lanes[ln] = lanes.get(ln, 0) + 1
+    return {"total": len(ids), "lanes": lanes, "mac": mac, "ids": ids[:30]}
+
+
+def main():
+    cache = os.environ.get("IDLE_DEMAND_CACHE") or os.path.join(
+        tempfile.gettempdir(), f"idle-demand-{os.getuid()}.json"
+    )
+    d = None
+    try:
+        if cache != "0" and time.time() - os.path.getmtime(cache) < 60:
+            d = json.load(open(cache))
+    except (OSError, ValueError):
+        pass
+    if d is None:
+        d = compute()
+        try:
+            cache != "0" and json.dump(d, open(cache + ".tmp", "w"))
+            cache != "0" and os.replace(cache + ".tmp", cache)
+        except OSError:
+            pass
+    if "--json" in sys.argv:
+        print(json.dumps(d))
+    else:
+        print(
+            f"launchable {d['total']} mac {d['mac']} "
+            + " ".join(f"{k}={v}" for k, v in sorted(d["lanes"].items()))
+        )
+
+
+if __name__ == "__main__":
+    main()

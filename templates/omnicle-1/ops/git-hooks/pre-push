@@ -1,0 +1,51 @@
+#!/bin/sh
+# pre-push: refuses a push that fails the format check, rewrites the main branch or may leak data.
+# Runs as a git hook before every push and logs what is pushed.
+# Without it, one push can drop others' commits or publish private content.
+set -u
+R2_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+LOG=${PUSH_LOG:-$R2_ROOT/state/audit/push.log}
+mkdir -p "$(dirname -- "$LOG")" 2>/dev/null || true
+Z=0000000000000000000000000000000000000000
+repo=$(git rev-parse --show-toplevel 2>/dev/null)
+fail() {
+  echo "pre-push REFUSED: $*" >&2
+  echo "$(date -u +%FT%TZ) REFUSED $repo -> $2 :: $1" >>"$LOG"; exit 1
+}
+if [ -x "$repo/scripts/format.sh" ] && [ "${FMT_SKIP:-}" != 1 ]; then
+  (cd "$repo" && scripts/format.sh --check) >&2 || fail "formatter check failed (run scripts/format.sh --all)" "$2"
+fi
+refs=$(mktemp "${TMPDIR:-/tmp}/prepush.XXXXXX") || {
+  echo "pre-push REFUSED: no temp file" >&2; exit 1
+}
+trap 'rm -f "$refs"' EXIT
+cat >"$refs"
+while read -r lref lsha rref rsha; do
+  case $rref in refs/heads/main | refs/heads/master)
+    [ "$lsha" = $Z ] && fail "delete default branch $rref" "$2"
+    if [ "$rsha" != $Z ] && ! git merge-base --is-ancestor "$rsha" "$lsha" 2>/dev/null; then
+      fail "forced push to $rref (the remote has commits this push would drop)" "$2"
+    fi
+    ;;
+  esac
+  echo "$(date -u +%FT%TZ) PUSH $repo -> $2 $rref ${rsha%${rsha#????????}}..${lsha%${lsha#????????}}" >>$LOG
+done <"$refs"
+pname=${2%/}
+pname=${pname##*/}
+pname=${pname##*:}
+pname=${pname%.git}
+PUBTSV="$R2_ROOT/state/rules/PUBLIC-REPOS.tsv"
+if [ -r "$PUBTSV" ]; then
+  ispub=$(awk -F'\t' -v n="$pname" '!/^#/ && $1==n {f=1} END {print f+0}' "$PUBTSV")
+else
+  ispub=1
+fi
+if [ "$ispub" != 0 ]; then
+  G="$R2_ROOT/bin/main-ops/public-push-guard"
+  [ -x "$G" ] || fail "public-push-guard missing for public repo $pname" "$2"
+  gout=$("$G" --pre-push "$@" <"$refs" 2>&1) || {
+    printf '%s\n' "$gout" >&2
+    fail "public-push-guard refused push to public repo $pname (masked hits above)" "$2"
+  }
+fi
+exit 0

@@ -1,0 +1,37 @@
+#!/bin/bash
+# judge-brief: writes the brief for a reviewer worker that judges one or more finished cards.
+# Run by hand by the main session before it starts that reviewer.
+# Without it, hand-written briefs can forget checks such as a clean merge or security gaps.
+main() {
+  set -euo pipefail
+  W=$1
+  R=$2; shift 2
+  ids=()
+  note=""
+  while [ $# -gt 0 ]; do
+    [ "$1" = -- ] && {
+      shift
+      note="$*"; break
+    }
+    ids+=("$1"); shift
+  done
+  [ ${#ids[@]} -gt 0 ] || {
+    echo "FAIL no card ids"; exit 1
+  }
+  for i in "${ids[@]}"; do [ -s state/jobs/prompts/src/$i.md ] || {
+    echo "FAIL no src for $i"; exit 1
+  }; done
+  base=$(git -C "$R" branch --show-current)
+  f=state/workers/$W.brief.md
+  {
+    echo "$W (Opus judge). Judge Jobs cards: ${ids[*]}."
+    echo "For each <ID>: src state/jobs/prompts/src/<ID>.md, result state/jobs/<ID>.result (or /opt/mdaai/work/outbox/<ID>/result, or for Claude-lane cards state/workers/<ID>.result), worktree /opt/mdaai/work/worktrees/<ID> (repo $R, land target branch \`$base\`). Read the repo AGENTS.md + docs/adr first."
+    echo "Rerun its CHECK lines; look for mutant-proof tests, scope creep, secrets, security gaps (no benefit of doubt); confirm a clean merge onto local \`$base\` (git merge-tree)${ids[1]:+, and that these cards also merge cleanly with each other in the listed order}."
+    [ -n "$note" ] && echo "NOTE: $note"
+    echo "Write state/jobs/<ID>.review.md for each (GOOD|BAD on the first line, evidence <=30 lines). No edits, no landing."
+    echo "Uncommitted or staged-only work in the card worktree is NOT a defect by itself (MAIN commits it before landing): judge the code; if that is the only issue say GOOD + \"uncommitted\"."
+    echo "Return ONE line: \`DID $W $(printf '%s GOOD|BAD <8 words>, ' "${ids[@]}" | sed 's/, $//')\`."
+  } >"$f"
+  grep -c -- "${ids[0]}" "$f" >/dev/null && echo "OK $f ${#ids[@]} cards"
+}
+main "$@"; exit $?

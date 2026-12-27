@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Slurm on the machines of [queue] in setup.toml. Run on host-main, the controller. First: setup/mdaai-setup apply queue
+#   slurm-setup install [machine]...   packages, key, config, start (repeatable); no name = all
+#   slurm-setup config  [machine]...   config only, then restart the daemon (jobs keep running)
+#   slurm-setup remove  <machine>...   the way back: packages and every file away
+#   slurm-setup status
+#   slurm-setup render                                 print the slurm.conf that install and config would send
+# The key /etc/munge/munge.key is made once on the controller and goes by ssh stdin only: never printed, never in git.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+C=host-main
+made=${SLURM_MADE_DIR:-$here/../../state/slurm/conf}
+ALL=$(cat "$made/machines" 2>/dev/null) || {
+  echo "slurm-setup: no machines yet. Fill in [queue] in setup.toml, then: python3 setup/mdaai-setup apply queue" >&2; exit 1
+}
+
+as_root() {
+  local h=$1 s
+  s=$(printf %q "$2")
+  case " $ALL " in
+  *" $h "*) ;;
+  *)
+    echo "unknown host $h (setup.toml has: $ALL)" >&2; return 64
+    ;;
+  esac
+  if [ "$h" = "$C" ]; then
+    sudo bash -c "$2"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$h" "sudo bash -c $s"
+  fi
+}
+daemon() {
+  if [ "$1" != "$C" ]; then
+    echo slurmd
+  elif grep -q "^NodeName=$C " "$made/slurm.conf"; then
+    echo slurmctld slurmd
+  else
+    echo slurmctld
+  fi
+}
+
+render() { python3 -I "$here/../../bin/main-ops/machines-ready" --slurm-conf "$made/slurm.conf"; }
+stage=''
+make_stage() {
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/slurm-setup.XXXXXX")
+  trap 'rm -rf "$stage"' EXIT
+  cp "$here"/{cgroup.conf,job-prolog,job-epilog,lan.conf,slurmctld-small.conf} "$made/hosts" "$stage/"
+  render >"$stage/slurm.conf"
+}
+put_config() {
+  tar -C "$stage" -cf - slurm.conf cgroup.conf job-prolog job-epilog hosts lan.conf slurmctld-small.conf | as_root "$1" '
+    set -e; mkdir -p /etc/slurm /var/log/slurm /var/lib/slurm
+    tar -C /etc/slurm --no-same-owner -xf -; chown root:root /etc/slurm/*; chmod 644 /etc/slurm/*.conf /etc/slurm/hosts; chmod 755 /etc/slurm/job-prolog /etc/slurm/job-epilog
+    cd /etc/systemd/system; for d in '"$(daemon "$1")"'; do mkdir -p $d.service.d; ln -sf /etc/slurm/lan.conf $d.service.d/lan.conf; done
+    [ '"$1"' != '"$C"' ] || ln -sf /etc/slurm/slurmctld-small.conf slurmctld.service.d/small.conf
+    systemctl daemon-reload'
+}
+install_one() {
+  local h=$1 d
+  d=$(daemon "$h")
+  put_config "$h"
+  as_root "$h" "[ -s /etc/slurm/packages-added ] || apt-get -s install --no-install-recommends munge slurm-client $d | awk '/^Inst/{print \$2}' > /etc/slurm/packages-added" </dev/null
+  as_root "$h" "export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends munge slurm-client $d" </dev/null >/dev/null
+  if [ "$h" != "$C" ]; then
+    sudo cat /etc/munge/munge.key | as_root "$h" '
+      umask 077; cat > /etc/munge/munge.key.new; [ -s /etc/munge/munge.key.new ]
+      chown munge:munge /etc/munge/munge.key.new; chmod 400 /etc/munge/munge.key.new; mv /etc/munge/munge.key.new /etc/munge/munge.key'
+  fi
+  if [ "$h" = "$C" ]; then
+    sudo install -d -o slurm -g slurm /var/log/slurm
+  fi
+  as_root "$h" "systemctl daemon-reload; systemctl enable -q munge $d; systemctl restart munge $d; systemctl is-active munge $d" </dev/null
+}
+remove_one() {
+  local h=$1 d
+  d=$(daemon "$h")
+  if [ "$h" != "$C" ] && command -v squeue >/dev/null && [ -n "$(squeue -h -w "$h" 2>/dev/null)" ]; then
+    echo "$h still has jobs in the queue: refused (scancel or wait)" >&2; return 1
+  fi
+  as_root "$h" "
+    export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+    list=\$(tr '\n' ' ' < /etc/slurm/packages-added); [ -n \"\$list\" ] || { echo 'no list of added packages' >&2; exit 1; }
+    extra=\$(apt-get -s purge \$list | awk '/^(Purg|Remv)/{print \$2}' | sort -u | grep -vxFf /etc/slurm/packages-added)
+    [ -z \"\$extra\" ] || { echo \"refused: would also remove \$extra\" >&2; exit 1; }
+    systemctl disable -q --now $d munge 2>/dev/null || true
+    systemctl stop ${h}_slurmstepd.scope 2>/dev/null || true
+    apt-get -o DPkg::Lock::Timeout=300 purge -y -q \$list >/dev/null || exit 1
+    rm -rf /etc/slurm /etc/munge /var/lib/slurm /var/log/slurm /var/lib/munge /var/log/munge /run/slurmctld /etc/systemd/system/slurmctld.service.d /etc/systemd/system/slurmd.service.d
+    systemctl daemon-reload; echo removed" </dev/null
+}
+config_one() {
+  put_config "$1"
+  as_root "$1" "systemctl restart $(daemon "$1"); systemctl is-active $(daemon "$1")" </dev/null
+}
+each() {
+  local h pids=() rc=0
+  for h in $2; do
+    { "$1" "$h" 2>&1 | sed "s/^/$h: /"; } &
+    pids+=($!)
+  done
+  for h in "${pids[@]}"; do wait "$h" || rc=1; done
+  return $rc
+}
+cmd=${1:-status}
+shift || true
+case $cmd in
+install)
+  hosts=${*:-$ALL}
+  make_stage
+  case " $hosts " in *" $C "*) install_one "$C" ;; esac
+  each install_one "$(tr ' ' '\n' <<<"$hosts" | grep -vx "$C" | xargs)"
+  ;;
+config)
+  make_stage
+  each config_one "${*:-$ALL}"
+  ;;
+render) render ;;
+remove)
+  [ $# -gt 0 ] || {
+    echo "name the host" >&2; exit 64
+  }
+  for h; do
+    echo "== $h"
+    remove_one "$h"
+  done
+  ;;
+status)
+  scontrol ping
+  sinfo -N -o '%N %t %C %e/%m MB %E'
+  squeue
+  ;;
+*)
+  sed -n 2,8p "$0"; exit 64
+  ;;
+esac

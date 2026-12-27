@@ -1,0 +1,22 @@
+#!/bin/bash
+# done-add: adds one finished item to the done register, only with a commit id as proof.
+# Run by hand or called by the program tool; it refuses a key that is already listed.
+# Without it, work gets marked done although it was never committed.
+set -eu
+[ $# = 3 ] && [ -n "$1" ] && [ -n "$2" ] || {
+  echo "usage: done-add \"<KEY>\" \"<keywords>\" \"<evidence incl. commit sha>\"" >&2; exit 2
+}
+F=${DONE_FILE:-/opt/mdaai/hq/state/main/DONE.md}
+printf %s "$3" | grep -qE '(^|[^0-9a-fA-F])[0-9a-f]{7,40}([^0-9a-fA-F]|$)' || {
+  echo "REFUSED: evidence has no commit sha (done = committed + pushed)" >&2; exit 1
+}
+case "$1$2$3" in *"|"*)
+  echo "REFUSED: '|' not allowed" >&2; exit 1
+  ;;
+esac
+python3 -I -c 'import sys;sys.exit(0 if sys.argv[1] in [l.split("|")[1].strip() for l in open(sys.argv[2]) if l.startswith("- ") and l.count("|")>=3] else 1)' "$1" "$F" 2>/dev/null && {
+  echo "REFUSED: $1 already in register" >&2; exit 1
+}
+TS=$(TZ=${TZ:-UTC} date '+%d.%m %H:%M')
+echo "- $TS | $1 | $2 | $3" >>"$F"
+echo "DONE-ADD $1"

@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+# machines-ready: checks that every machine has the tools of state/rules/MACHINE-TOOLS.tsv in the right version.
+# Run by a timer once an hour, and by hand before a new machine takes work.
+# Without it, a test fails on one machine because a tool is missing, and it looks like a red test.
+"""machines-ready: has every machine every tool, in the version the projects ask for?
+
+  machines-ready [--no-inbox] [--kind K]... [machine]...     default: all machines, all kinds
+  machines-ready --features ...     also write what each machine proved; the timer's call, once an hour
+  machines-ready --slurm-conf FILE  print FILE (ops/slurm/slurm.conf) with the proved features (slurm-setup asks this)
+Exit 0 = ready; 1 = something is missing (each: one red line and the command that brings it); 2 = a machine or a version
+file could not be read, nothing is claimed. Run it for a machine BEFORE that machine is taken as ready:
+  machines-ready host-b && ...
+Kinds, tools and the file each version is read from: state/rules/MACHINE-TOOLS.tsv.
+A missing tool gives one inbox line, again after 24 h while it is still missing. State: state/idle-wait/not-ready.tsv.
+Every tool is asked for its own version, one ssh per machine, each question ended after 1 s, asked twice. A tool that is there
+and does not answer in time (a loaded machine) counts by its folder's name; without a version there it is "not checked".
+Features of the queue (node26, bun, pg18, rust, zig, browser): proof in state/idle-wait/features.tsv. A green
+check gives the feature, a missing tool takes it away, anything not checked leaves it as it was. Only with `features 1` in
+state/rules/QUEUE-SWITCH (one run: QUEUE_FEATURES=1) do they go to the controller and into /etc/slurm/slurm.conf.
+Test hooks: READY_ROOT, READY_TOOLS, READY_RULES, READY_SLURM_CONF; ssh, sh, sudo from PATH."""
+
+import os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)) + "/lib")
+import argguard
+
+argguard.check("0+ --no-inbox --kind= --features --slurm-conf=")
+
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+ENV = os.environ
+ROOT = ENV.get("READY_ROOT") or "/opt/mdaai/hq"
+TOOLS = ENV.get("READY_TOOLS") or os.path.join(ROOT, "state/rules/MACHINE-TOOLS.tsv")
+KNOWN = ("node", "bun", "postgres", "rust", "zig", "zsh", "chromium")
+RULES = ENV.get("READY_RULES") or os.path.join(ROOT, "state/rules/MACHINES.md")
+OUT = os.path.join(ROOT, "state/idle-wait")
+ARCH = "x86_64-unknown-linux-gnu"
+V = r"(\d+\.\d+(?:\.\d+)?)"
+CONF = ENV.get("READY_SLURM_CONF") or "/etc/slurm/slurm.conf"
+PROOF = os.path.join(OUT, "features.tsv")
+FIXED = (
+    "ssd",
+    "ramdisk",
+    "hdd",
+)
+NOBODY = "no-tool"
+GROUPS = ("node", "bun", "postgres", "rust", "zig", "chromium")
+
+
+def cache(host):
+    return "/opt/mdaai/data/ci-local/_cache" if host == "host-main" else "/opt/mdaai/work/ci-local/_cache"
+
+
+def wanted():
+    out = []
+    try:
+        with open(TOOLS) as f:
+            rows = [x.split("\t") for x in f.read().splitlines() if x.strip() and x[0] != "#"]
+    except OSError:
+        rows = []
+    for r in rows:
+        if len(r) != 4 or r[1] not in KNOWN:
+            sys.exit("machines-ready: wrong row in %s: %s" % (TOOLS, " | ".join(r)))
+        path = os.path.join(ROOT, os.path.expanduser(r[2]))
+        out.append((r[0], r[1], path, r[3].replace("<version>", V)))
+    return tuple(out)
+
+
+KINDS = tuple(dict.fromkeys(w[0] for w in wanted()))
+
+
+def needs():
+    out, bad = [], []
+    if not KINDS:
+        bad.append("no tool is listed in %s" % TOOLS)
+    for kind, tool, path, pat in wanted():
+        try:
+            with open(path) as f:
+                m = re.search(pat, f.read())
+        except OSError:
+            m = None
+        if m:
+            out.append((kind, tool, m.group(1), os.path.basename(path)))
+        else:
+            bad.append("%s: no version of %s in %s" % (kind, tool, path))
+    return out, bad
+
+
+def places(host, tool, v):
+    c = cache(host)
+    if tool in ("node", "bun"):
+        return ["%s/%s/%s/bin/%s" % (c, tool, v, tool)]
+    if tool == "rust":
+        t = "toolchains/%s-%s/bin/rustc" % (v, ARCH)
+        return [
+            "$HOME/.rustup/" + t,
+            "/opt/mdaai/work/eph/_rust/bin/rustc",
+        ]
+    if tool == "postgres":
+        return (
+            [c + "/pg18/wrap/postgres"]
+            if host == "host-main"
+            else ["/opt/mdaai/work/eph/_pg18/wrap/postgres"]
+        )
+    if tool == "zig":
+        return ["$HOME/opt/zig-%s/zig" % v, "/opt/zig-%s/zig" % v]
+    if tool == "zsh":
+        return ["$HOME/opt/zsh-5.9/usr/bin/zsh", "/usr/bin/zsh"]
+    d = "/ms-playwright-%s/chromium-*/INSTALLATION_COMPLETE" % v
+    return [c + "/tc" + d, c + "/toolcache/k" + d, c + "/toolcache" + d]
+
+
+def question(host, need):
+    sh = [
+        'one() { a=$(timeout 1 "$@" 2>&1); r=$?; a=$(echo "$a" | head -n 1); [ $r != 124 ] || a=SLOW; }',
+        'try() { one "$@"; [ "$a" != SLOW ] || one "$@"; echo "$a"; }',
+    ]
+    for n, (_, tool, v, _) in enumerate(need):
+        for p in places(host, tool, v):
+            if tool == "chromium":
+                sh.append('for f in %s; do [ -e "$f" ] && echo "%d $f %s"; done' % (p, n, v))
+            else:
+                flag = "version" if tool == "zig" else "--version"
+                sh.append('[ -x "%s" ] && echo "%d %s $(try "%s" %s)"' % (p, n, p, p, flag))
+    return "\n".join(sh).replace("", "") + "\necho end\n"
+
+
+def ask(host, need):
+    cmd = ["sh", "-s"]
+    if host != "host-main":
+        opts = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=no"]
+        cmd = ["ssh", *opts, host, "sh -s"]
+    try:
+        o = subprocess.run(
+            cmd, input=question(host, need), capture_output=True, text=True, timeout=30
+        ).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
+    lines = o.splitlines()
+    if not lines or lines[-1] != "end":
+        return None
+    have = {}
+    for x in lines[:-1]:
+        p = x.split(" ", 2)
+        if len(p) >= 2 and p[0].isdigit():
+            have.setdefault(int(p[0]), []).append((p[1], p[2] if len(p) > 2 else ""))
+    return have
+
+
+def right(tool, v, answer, place):
+    if answer == "SLOW":
+        return bool(v) and v in place
+    return bool(answer) if tool == "zsh" else v in re.findall(r"\d+(?:\.\d+)+", answer)
+
+
+def folder(tool, place):
+    up = {"node": 2, "bun": 2, "rust": 2, "postgres": 2, "zig": 1, "zsh": 3, "chromium": 2}[tool]
+    for _ in range(up):
+        place = os.path.dirname(place)
+    return place
+
+
+def cure(host, tool, v, found):
+    to = folder(tool, places(host, tool, v)[0])
+    top, name = os.path.split(to)
+
+    def on(h, cmd):
+        return "bash -c '%s'" % cmd if h == "host-main" else "ssh %s '%s'" % (h, cmd)
+
+    if (
+        tool == "postgres"
+    ):
+        found = [f for f in found if (f[0] == "host-main") == (host == "host-main")]
+    if tool == "rust":
+        found = [f for f in found if name in f[1]] or found
+    if found:
+        src = folder(tool, found[0][1])
+        a = "tar -C %s -chf - ." % src
+        return "%s | %s" % (
+            on(found[0][0], a),
+            on(host, 'mkdir -p "%s" && tar -C "%s" -xf -' % (to, to)),
+        )
+    if tool == "node":
+        get = (
+            "curl -fsSL https://nodejs.org/dist/v%s/node-v%s-linux-x64.tar.gz | tar -xz --strip-components=1"
+            % (v, v)
+        )
+        return on(host, 'mkdir -p "%s" && %s -C "%s"' % (to, get, to))
+    if tool == "bun":
+        return on(
+            host, "curl -fsSL https://bun.sh/install | BUN_INSTALL=%s bash -s bun-v%s" % (to, v)
+        )
+    if tool == "rust":
+        return on(
+            host,
+            "PATH=$HOME/.cargo/bin:$PATH rustup toolchain install %s --component clippy,rustfmt"
+            % v,
+        )
+    if tool == "zig":
+        get = (
+            "curl -fsSL https://ziglang.org/download/%s/zig-x86_64-linux-%s.tar.xz | tar -xJ --strip-components=1"
+            % (v, v)
+        )
+        return on(host, 'mkdir -p "%s" && %s -C "%s"' % (to, get, to))
+    if tool == "chromium":
+        return on(
+            host, "PLAYWRIGHT_BROWSERS_PATH=%s npx -y playwright@%s install chromium" % (to, v)
+        )
+    if tool == "zsh":
+        return on(host, "sudo apt-get install -y zsh")
+    return (
+        "bring Postgres %s to %s:%s by hand; %s must answer --version"
+        % (v, host, to, places(host, tool, v)[0])
+    )
+
+
+def inbox(key, text):
+    d = os.path.join(ROOT, "state/inbox")
+    with open(d + "/.bg.lock", "a") as k:
+        fcntl.flock(k, fcntl.LOCK_EX)
+        with open(d + "/inbox.tsv", "a") as f:
+            row = [time.strftime("%Y-%m-%d %H:%M:%S"), "bg", key, "ALARM", "-"]
+            f.write(
+                "\t".join(row + [re.sub(r"\s+", " ", text), "state/idle-wait/not-ready.tsv"]) + "\n"
+            )
+
+
+def remember(asked, red, tell):
+    os.makedirs(OUT, exist_ok=True)
+    p = os.path.join(OUT, "not-ready.tsv")
+    now = time.time()
+    with open(os.path.join(OUT, "ready.lock"), "w") as k:
+        fcntl.flock(k, fcntl.LOCK_EX)
+        try:
+            with open(p) as f:
+                rows = [x.split("\t") for x in f.read().splitlines()]
+        except OSError:
+            rows = []
+        rows = [r for r in rows if len(r) == 5]
+        told = {tuple(r[1:4]): float(r[0]) for r in rows}
+        keep = [r for r in rows if (r[1], r[2]) not in asked]
+        for host, kind, what, cmd in red:
+            t = told.get((host, kind, what), 0)
+            if tell and now - t >= 86400:
+                inbox(
+                    "NOT-READY",
+                    "WHY:NOT-READY %s cannot do %s: %s is missing. Cure: %s"
+                    % (host, kind, what, cmd),
+                )
+                t = now
+            keep.append(["%d" % t, host, kind, what, cmd])
+        with open(p + ".new", "w") as f:
+            f.write("".join("\t".join(r) + "\n" for r in keep))
+        os.replace(p + ".new", p)
+
+
+def group(tool):
+    return "zig" if tool == "zsh" else tool
+
+
+def name(tool, v):
+    major = v.split(".")[0]
+    return {"node": "node" + major, "postgres": "pg" + major, "chromium": "browser"}.get(tool, tool)
+
+
+def group_of(feature):
+    base = feature.rstrip("0123456789")
+    return {"pg": "postgres", "browser": "chromium"}.get(base, base)
+
+
+def switched_on():
+    v = ENV.get("QUEUE_FEATURES")
+    if v is None:
+        try:
+            with open(os.path.join(ROOT, "state/rules/QUEUE-SWITCH")) as f:
+                m = re.search(r"(?m)^features\s+(\S+)", f.read())
+        except OSError:
+            m = None
+        v = m.group(1) if m else "0"
+    return v == "1"
+
+
+def proof():
+    try:
+        with open(PROOF) as f:
+            rows = [x.split("\t") for x in f.read().splitlines()]
+    except OSError:
+        return {}
+    return {r[0]: [x for x in r[1].split(",") if x] for r in rows if len(r) == 3}
+
+
+def prove(hosts, need, good, state, sources):
+    have = proof()
+    for h in hosts:
+        if h == "host-main" or state[h] is None:
+            continue
+        now = set(have.get(h, []))
+        for g in GROUPS:
+            mine = [n for n, x in enumerate(need) if group(x[1]) == g]
+            there = [n for n in mine if any(x == h for x, _ in good.get(n, []))]
+            missing = [
+                n
+                for n in mine
+                if n not in there and "SLOW" not in [a.strip() for _, a in state[h].get(n, [])]
+            ]
+            green = sources.get(g) and len(there) == sources[g]
+            if missing or green:
+                now = {f for f in now if group_of(f) != g}
+            if green:
+                now |= {name(need[n][1], need[n][2]) for n in mine if need[n][1] != "zsh"}
+        have[h] = sorted(now)
+    with open(PROOF + ".new", "w") as f:
+        now = int(time.time())
+        f.write("".join("%s\t%s\t%d\n" % (h, ",".join(x), now) for h, x in sorted(have.items())))
+    os.replace(PROOF + ".new", PROOF)
+    return have
+
+
+NODE = re.compile(r"(?m)^NodeName=(\S+)(.*? )Feature=(\S+)")
+
+
+def merged(text, have, on):
+
+    def line(m):
+        host, mid, feats = m.group(1), m.group(2), m.group(3).split(",")
+        if host == NOBODY:
+            new = feats + sorted({f for x in have.values() for f in x} - set(feats))
+        else:
+            new = [f for f in feats if f in FIXED] + (have.get(host, []) if on else [])
+        return "NodeName=%s%sFeature=%s" % (host, mid, ",".join(new))
+
+    return NODE.sub(line, text)
+
+
+def slurm_conf(path):
+    with open(path) as f:
+        text = f.read()
+    have, rc = proof(), 0
+    for host, _, feats in NODE.findall(text):
+        extra = set(feats.split(",")) - set(FIXED) - set(have.get(host, []))
+        if host != NOBODY and extra:
+            print(
+                "WHY:UNPROVEN %s: %s: no green check has proved it (machines-ready --features)"
+                % (host, ",".join(sorted(extra))),
+                file=sys.stderr,
+            )
+            rc = 1
+    if not rc:
+        sys.stdout.write(merged(text, have, switched_on()))
+    return rc
+
+
+def done(cmd):
+    try:
+        o = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (subprocess.SubprocessError, OSError) as e:
+        return str(e)
+    return "" if o.returncode == 0 else (o.stderr.strip() or "rc %d" % o.returncode)
+
+
+def push(have):
+    try:
+        with open(CONF) as f:
+            text = f.read()
+    except OSError as e:
+        return ["features: %s" % e]
+    new = merged(text, have, True)
+    new = "\n".join(
+        o if (m := NODE.match(o)) and m.group(1) not in have and m.group(1) != NOBODY else n
+        for o, n in zip(text.split("\n"), new.split("\n"))
+    )
+    bad = []
+    if new != text:
+        tmp = os.path.join(OUT, "slurm.conf.new")
+        with open(tmp, "w") as f:
+            f.write(new)
+        os.chmod(tmp, 0o644)
+        why = done(["sudo", "-n", "cp", tmp, CONF + ".new"]) or done(
+            ["sudo", "-n", "mv", CONF + ".new", CONF]
+        )
+        if why:
+            bad.append("features not written to %s: %s" % (CONF, why))
+    for host, _, feats in NODE.findall(new):
+        if host not in have:
+            continue
+        try:
+            o = subprocess.run(
+                ["sinfo", "-h", "-N", "-n", host, "-o", "%f"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (subprocess.SubprocessError, OSError) as e:
+            bad.append("features of %s: the controller cannot be asked: %s" % (host, e))
+            continue
+        if o.returncode == 0 and o.stdout.split()[:1] == [feats]:
+            continue
+        why = done(
+            ["sudo", "-n", "-u", "slurm", "scontrol", "update", "NodeName=" + host]
+            + ["AvailableFeatures=" + feats, "ActiveFeatures=" + feats]
+        )
+        if why:
+            bad.append("features of %s not given to the controller: %s" % (host, why))
+    return bad
+
+
+def main():
+    a, kinds, only, tell, features = sys.argv[1:], [], [], True, False
+    try:
+        with open(RULES) as f:
+            hosts = ["host-main"] + re.findall(r"(?m)^HOST (\S+) \S+", f.read())
+    except OSError:
+        hosts = ["host-main"]
+    while a:
+        x = a.pop(0)
+        if x == "--no-inbox":
+            tell = False
+        elif x == "--features":
+            features = True
+        elif x == "--slurm-conf" and a:
+            return slurm_conf(a.pop(0))
+        elif x.startswith("--slurm-conf="):
+            return slurm_conf(x.split("=", 1)[1])
+        elif x == "--kind" and a and a[0] in KINDS:
+            kinds.append(a.pop(0))
+        elif x in hosts:
+            only.append(x)
+        else:
+            print(
+                "machines-ready: unknown: %s (machines: %s)\n%s" % (x, " ".join(hosts), __doc__),
+                file=sys.stderr,
+            )
+            return 64
+    need, bad = needs()
+    kinds = kinds or list(KINDS)
+    need = [n for n in need if n[0] in kinds]
+    bad = [b for b in bad if not KINDS or b.split(":")[0] in kinds]
+    with ThreadPoolExecutor(len(hosts)) as pool:
+        state = dict(zip(hosts, pool.map(lambda h: ask(h, need), hosts)))
+    good = {}
+    for h, s in state.items():
+        for n, found in (s or {}).items():
+            good.setdefault(n, []).extend(
+                (h, p) for p, ans in found if right(need[n][1], need[n][2], ans, p)
+            )
+    red, asked = [], set()
+    for h in only or hosts:
+        if state[h] is None:
+            bad.append("%s gave no answer" % h)
+            continue
+        asked |= {(h, k) for k in kinds}
+        for n, (kind, tool, v, src) in enumerate(need):
+            if any(x == h for x, _ in good.get(n, [])):
+                print("ok   %s %s: %s %s" % (h, kind, tool, v))
+                continue
+            what = ("%s %s" % (tool, v)).strip()
+            other = [ans.strip() for _, ans in state[h].get(n, [])]
+            if "SLOW" in other:
+                bad.append(
+                    "%s %s: %s is there but gave no answer within 1 s, asked twice"
+                    % (h, kind, what)
+                )
+                asked.discard((h, kind))
+                continue
+            cmd = cure(h, tool, v, good.get(n, []))
+            red.append((h, kind, what, cmd))
+            print(
+                "RED  %s %s: no %s (%s)%s\n     %s"
+                % (h, kind, what, src, "; there: " + other[0] if other else "", cmd)
+            )
+    remember(asked, red, tell)
+    if features:
+        with open(os.path.join(OUT, "ready.lock"), "w") as k:
+            fcntl.flock(k, fcntl.LOCK_EX)
+            asks = [group(t) for _, t, _, _ in wanted()]
+            have = prove(only or hosts, need, good, state, {g: asks.count(g) for g in GROUPS})
+            if switched_on():
+                bad += push(have)
+    for b in bad:
+        print("?    " + b)
+    if tell and bad:
+        p = os.path.join(OUT, "ready.bad")
+        try:
+            old = time.time() - os.stat(p).st_mtime >= 86400 or open(p).read() != "\n".join(bad)
+        except OSError:
+            old = True
+        if old:
+            with open(p, "w") as f:
+                f.write("\n".join(bad))
+            inbox("NOT-READY", "WHY:NOT-READY not checked: " + "; ".join(bad))
+    return 1 if red else 2 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

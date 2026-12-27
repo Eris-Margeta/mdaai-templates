@@ -1,0 +1,48 @@
+#!/bin/bash
+# android-test: runs Gradle for a work folder on the build machine through the card tools service and
+# brings the results back.
+# Run by a worker or by hand in the work folder; --ui starts an emulator.
+# Without it, a worker needs its own access to the build machine.
+main() {
+  local self dir=apps/phone/android wt_hint=. a prev= rc wt shots src out item tee_f res
+  self=$(dirname "$(readlink -f "$0")")
+  for a in "$@"; do
+    case "$prev" in
+    --dir) dir=$a ;;
+    --timeout | --with | --tests | --module | --avd | --logcat) ;;
+    *) case "$a" in /*) [ -d "$a" ] && wt_hint=$a ;; esac ;;
+    esac
+    prev=$a
+  done
+  tee_f=$(mktemp)
+  PYTHONUNBUFFERED=1 python3 -I "$self/cardtools-client.py" android "$@" | tee "$tee_f"
+  rc=${PIPESTATUS[0]}
+  wt=$(git -C "$wt_hint" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$wt_hint")
+  shots="$wt/$dir/build/ui-shots"
+  src="$shots/androidtest"
+  out="${ANDTEST_OUT_DIR:-}"
+  if [ -z "$out" ] && [ -n "${BG_ID:-}" ]; then out="${MDAAI_GATE_ROOT:-$(cd "$self/../.." && pwd)}/state/out/bg-$BG_ID-androidtest"; fi
+  if [ -n "$out" ] && [ -d "$src" ]; then
+    mkdir -p "$out" && cp -a "$src/." "$out/"
+    for item in "$shots"/*; do
+      [ -e "$item" ] || continue
+      [ "$(basename "$item")" = androidtest ] && continue
+      mkdir -p "$out/shots" && cp -a "$item" "$out/shots/"
+    done
+    echo "ANDEMU-ARTIFACTS copied to $out ($(find "$out" -type f | wc -l) files: androidTest XML, logcat.txt)"
+  fi
+  res=$(grep '^ANDEMU-RESULT ' "$tee_f" | tail -n 1)
+  rm -f "$tee_f"
+  if [ -n "$res" ]; then
+    printf '%s\n' "$res" | python3 -I -c '
+import re, sys
+l = sys.stdin.read().strip()
+m = re.match(r"(ANDEMU-RESULT \S+)(.*?) first_fail=([^\s:]+)", l)
+if m:
+    name = ".".join(m.group(3).split(".")[-2:])
+    l = "%s first_fail=%s%s" % (m.group(1), name, m.group(2))
+print(l)'
+  fi
+  return $rc
+}
+main "$@"; exit $?

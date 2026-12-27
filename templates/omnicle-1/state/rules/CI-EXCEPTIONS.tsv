@@ -1,0 +1,3 @@
+card	gates	order	added
+# One row lets one card land although a check is red: the order file must exist in private/orders/, every failed check must be
+# named in gates, and the same check must be red without the card too. Only the owner allows a row.

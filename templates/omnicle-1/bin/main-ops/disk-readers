@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+# disk-readers: Shows which unit reads how much from the disks.
+"""disk-readers [--minutes N] [--every S] [--top N] [--json]: which unit reads how much from the disks.
+
+MANUAL: measurement by hand
+
+Every S seconds (default 5) it reads /proc/<pid>/io and /proc/<pid>/cgroup of the processes of this
+user and adds up per unit: read_bytes (read from the disk), syscr (read calls), write_bytes.
+Table on stdout (or JSON) and state/out/disk-readers/<time>.tsv. Ctrl-C/SIGTERM writes what it has.
+Tests: DISK_READERS_FRAMES=<dir of planted /proc folders, one per look>, DISK_READERS_OUT=<dir>.
+"""
+
+import argparse, functools, json, os, re, signal, sys, time
+
+FIELDS = ("read_bytes", "syscr", "write_bytes")
+ZERO = (0, 0, 0)
+ID = r"\b[WJ]\d{4}-[A-Z0-9]+(?:-(?:R|AJ|AF)\d+)*(?![A-Za-z0-9])"
+TRANSIENT = (
+    (r"run-cilocal-.+\.scope$", "run-cilocal-*.scope"),
+    (
+        r"(run|session|sccache-server|ci-local-clean|app-org\.chromium\.Chromium)-[a-z]?\d[\w-]*(\.\w+)$",
+        r"\1-*\2",
+    ),
+    (r"run-[0-9a-fr]{6,}(\.\w+)$", r"run-*\1"),
+    (r"mdaai-trash-.+(\.\w+)$", r"mdaai-trash-*\1"),
+    (r"(tmux-spawn|docker)-[0-9a-f-]{32,}(\.\w+)$", r"\1-*\2"),
+)
+HOW = """How children are counted once: when a process has ended and was waited for, the kernel adds its whole
+numbers to the parent's. For a child seen in an earlier look, what was already counted for it is taken off the
+parent's next increase (or off the nearest ancestor still alive), so it is not counted twice. A parent that ignores
+SIGCHLD gets nothing added, so nothing is taken off. A child never seen arrives whole in its parent's numbers.
+What ends unseen with no live parent of this user to receive it, other users and the kernel's own reads are
+`not assigned` (against /proc/diskstats)."""
+
+
+def text(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        data = os.read(fd, 65536)
+        if len(data) >= 4000:
+            while more := os.read(fd, 65536):
+                data += more
+    finally:
+        os.close(fd)
+    return data.decode(errors="replace")
+
+
+def step_of(name):
+    if name.startswith("land-"):
+        return "land"
+    name = re.sub(r"^AB-.+-\d{4}-\d{6}-", "", name)
+    words = [
+        w
+        for w in re.sub(ID, "", name).split("-")
+        if w and not re.match(r"(\d+|[vV]\d+|(?=.*\d)[0-9a-f]{8,})$", w)
+    ]
+    words = [w for w in words if w == w.lower()] or words
+    return "-".join(re.sub(r"(?<=[A-Za-z])(?<!runner)\d+$", "", w) for w in words) or "(no step)"
+
+
+@functools.lru_cache(maxsize=4096)
+def unit_of(cgroup):
+    parts = cgroup.strip().splitlines()[-1].split(":", 2)[-1].split("/") if cgroup.strip() else []
+    name = next((p for p in reversed(parts) if p.endswith((".service", ".scope"))), "(no unit)")
+    m = re.match(r"mdaai-w-(.+)\.service$", name)
+    if m:
+        return "mdaai-w-* " + ("judge" if re.match(r"J\d|.*-AJ\d", m.group(1)) else "worker")
+    m = re.match(r"mdaai-bg-(.+)\.service$", name)
+    if m:
+        return "mdaai-bg-* " + step_of(m.group(1))
+    for pattern, short in TRANSIENT:
+        if re.match(pattern, name):
+            return re.sub(pattern, short, name)
+    return name
+
+
+def command(argv):
+    if not argv or not argv[0]:
+        return ""
+    words = argv[0].split()
+    prog = os.path.basename(words[0].rstrip(":")) if words else ""
+    rest = argv[1:]
+    if re.match(r"(ba|da|z)?sh$|python[\d.]*$|node$|bun$|perl$", prog):
+        for i, a in enumerate(rest):
+            if a == "-c" or a == "-e":
+                return f"{prog} {a}"
+            if a == "-m" and i + 1 < len(rest):
+                return f"{prog} -m {rest[i + 1]}" if re.match(r"[\w.]+$", rest[i + 1]) else prog
+            if not a.startswith("-"):
+                base = os.path.basename(a)
+                return f"{prog} {base}" if re.match(r"[\w.-]{1,60}$", base) else prog
+    if prog == "git":
+        i = 0
+        while i < len(rest):
+            if rest[i] in ("-C", "-c", "--git-dir", "--work-tree"):
+                i += 2
+            elif rest[i].startswith("-"):
+                i += 1
+            else:
+                return f"git {rest[i]}" if re.match(r"[a-z-]{2,30}$", rest[i]) else prog
+    return prog
+
+
+def look(root, uid, known):
+    seen, users = {}, {}
+    for name in os.listdir(root):
+        if not name.isdigit():
+            continue
+        d = f"{root}/{name}"
+        try:
+            stat = text(f"{d}/stat").rsplit(")", 1)[1].split()
+            key = (int(name), int(stat[19]))
+            user = known.get(key)
+            if user is None:
+                user = int(re.search(r"^Uid:\s+(\d+)", text(f"{d}/status"), re.M).group(1))
+            users[key] = user
+            if user != uid:
+                continue
+            p = {
+                "pid": key[0],
+                "ppid": int(stat[1]),
+                "zombie": stat[0] in "ZX",
+                "io": None,
+                "dir": d,
+                "unit": unit_of(text(f"{d}/cgroup")),
+            }
+        except (OSError, AttributeError, IndexError, ValueError):
+            continue
+        if not p["zombie"]:
+            try:
+                io = dict(l.split(": ", 1) for l in text(f"{d}/io").splitlines())
+                p["io"] = tuple(int(io[f]) for f in FIELDS)
+            except (ProcessLookupError, FileNotFoundError):
+                continue
+            except (OSError, KeyError, ValueError):
+                pass
+        seen[key] = p
+    known.clear()
+    known.update(users)
+    return seen
+
+
+def ignores_children(p):
+    try:
+        m = re.search(r"^SigIgn:\s+([0-9a-f]+)", text(f"{p['dir']}/status"), re.M)
+    except OSError:
+        return False
+    return bool(m and int(m.group(1), 16) >> 16 & 1)
+
+
+def diskstats(path):
+    out = {}
+    for line in text(path).splitlines():
+        f = line.split()
+        if len(f) > 5 and re.match(r"(s|v|xv)d[a-z]+$|nvme\d+n\d+$", f[2]):
+            out[f[2]] = int(f[5]) * 512
+    return out
+
+
+class Count:
+    def __init__(self):
+        self.units, self.prev, self.debt, self.unreadable = {}, None, {}, {}
+        self.back = 0
+        self.disk, self.last_disk = {}, None
+
+    def cmd_of(self, p):
+        try:
+            return (
+                command(text(f"{p['dir']}/cmdline").split("\0")) or text(f"{p['dir']}/comm").strip()
+            )
+        except OSError:
+            return ""
+
+    def add(self, unit, key, delta, p):
+        u = self.units.setdefault(unit, {"v": [0, 0, 0], "procs": {}})
+        u["v"] = [a + b for a, b in zip(u["v"], delta)]
+        if any(delta):
+            entry = u["procs"].setdefault(key, [0, None])
+            entry[0] += delta[0]
+            if not entry[1]:
+                entry[1] = self.cmd_of(p)
+
+    def step(self, now, disk, me=None):
+        if self.last_disk is not None:
+            for dev, v in disk.items():
+                self.disk[dev] = self.disk.get(dev, 0) + max(0, v - self.last_disk.get(dev, v))
+        self.last_disk = disk
+        for key, p in now.items():
+            if p["pid"] == me:
+                p["unit"] = "disk-readers (itself)"
+            if p["io"] is None and not p["zombie"]:
+                k = (p["unit"], self.cmd_of(p))
+                self.unreadable.setdefault(k, set()).add(key)
+        prev = self.prev
+        if prev is None:
+            self.prev = now
+            return
+        by_pid = {k[0]: k for k in prev}
+        for key, p in prev.items():
+            if key in now:
+                continue
+            owed = [a + b for a, b in zip(p["io"] or ZERO, self.debt.pop(key, (ZERO, 0))[0])]
+            child, parent = p, by_pid.get(p["ppid"])
+            while parent and parent not in now:
+                child, parent = prev[parent], by_pid.get(prev[parent]["ppid"])
+            if parent and any(owed) and not ignores_children(now[parent]):
+                old = self.debt.get(parent, (ZERO, 0))[0]
+                self.debt[parent] = ([a + b for a, b in zip(old, owed)], 0)
+        for key, p in now.items():
+            old = prev.get(key)
+            if p["io"] is None:
+                if old and old["io"] is not None:
+                    p["io"] = old["io"]
+                continue
+            if old is None:
+                delta = list(p["io"])
+            elif old["io"] is None:
+                continue
+            else:
+                delta = [c - o for c, o in zip(p["io"], old["io"])]
+                if min(delta) < 0:
+                    self.back += 1
+                    delta = [max(0, d) for d in delta]
+            if key in self.debt:
+                owed, age = self.debt.pop(key)
+                off = [min(d, o) for d, o in zip(delta, owed)]
+                delta = [d - o for d, o in zip(delta, off)]
+                owed = [o - f for o, f in zip(owed, off)]
+                if any(owed) and age < 1:
+                    self.debt[key] = (owed, age + 1)
+            self.add(p["unit"], key, delta, p)
+        self.prev = now
+
+    def result(self):
+        disk = sum(self.disk.values())
+        got = sum(u["v"][0] for u in self.units.values())
+        rows = []
+        for name, u in self.units.items():
+            if not any(u["v"]):
+                continue
+            by_cmd = {}
+            for n, c in u["procs"].values():
+                by_cmd[c] = by_cmd.get(c, 0) + n
+            row = {"unit": name, **dict(zip(FIELDS, u["v"]))}
+            row["share_pct"] = round(100 * u["v"][0] / disk, 1) if disk else 0.0
+            row["command"] = max(by_cmd, key=by_cmd.get) if by_cmd else ""
+            rows.append(row)
+        rows.sort(key=lambda r: (-r["read_bytes"], -r["syscr"], r["unit"]))
+        return {
+            "disk_read_bytes": disk,
+            "disks": self.disk,
+            "assigned_bytes": got,
+            "not_assigned_pct": round(100 * max(0, disk - got) / disk, 1) if disk else 0.0,
+            "counter_back": self.back,
+            "unreadable": [
+                {"unit": u, "program": c, "processes": len(s)}
+                for (u, c), s in sorted(self.unreadable.items())
+            ],
+            "units": rows,
+        }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--minutes", type=float, default=1)
+    ap.add_argument("--every", type=float, default=5)
+    ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    if a.every <= 0 or a.minutes <= 0:
+        ap.error("--every and --minutes must be above 0")
+    stop = []
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, lambda *_: stop.append(1))
+    uid, count = os.getuid(), Count()
+    frames = os.environ.get("DISK_READERS_FRAMES")
+    start_wall, start, cpu = time.time(), time.monotonic(), time.process_time()
+    looks, gaps, known = 0, 0, {}
+    if frames:
+        for f in sorted(os.listdir(frames)):
+            count.step(look(f"{frames}/{f}", uid, known), diskstats(f"{frames}/{f}/diskstats"))
+            looks += 1
+    else:
+        end, last = start + a.minutes * 60, None
+        while True:
+            t = time.monotonic()
+            gaps += last is not None and t - last > 3 * a.every
+            last = t
+            count.step(look("/proc", uid, known), diskstats("/proc/diskstats"), os.getpid())
+            looks += 1
+            if stop or t >= end:
+                break
+            while not stop and time.monotonic() < min(t + a.every, end):
+                time.sleep(min(0.5, max(0.01, min(t + a.every, end) - time.monotonic())))
+    wall = time.monotonic() - start
+    res = count.result()
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(start_wall))
+    res.update(
+        start=stamp,
+        seconds=round(wall, 1),
+        every=a.every,
+        looks=looks,
+        late_looks=gaps,
+        stopped_early=bool(stop),
+        own_cpu_pct=round(100 * (time.process_time() - cpu) / max(wall, 0.001), 2),
+    )
+    head = [
+        "MANUAL: measurement by hand",
+        f"disk-readers start {stamp}, {res['seconds']} s, {looks} looks every {a.every:g} s, {gaps} late looks"
+        + (", STOPPED EARLY" if stop else ""),
+        *HOW.splitlines(),
+        f"disk read {res['disk_read_bytes'] / 1e6:.1f} MB ("
+        + ", ".join(f"{d} {v / 1e6:.1f}" for d, v in sorted(res["disks"].items()))
+        + f"), assigned {res['assigned_bytes'] / 1e6:.1f} MB, not assigned {res['not_assigned_pct']} %",
+        f"own processor use {res['own_cpu_pct']} %; counters that jumped back: {count.back}; unreadable processes: "
+        + (
+            ", ".join(f"{x['processes']}x {x['program']} in {x['unit']}" for x in res["unreadable"])
+            or "none"
+        ),
+    ]
+    cols = ("read_bytes", "share_pct", "syscr", "write_bytes", "unit", "command")
+    out = os.environ.get("DISK_READERS_OUT") or os.path.join(
+        os.environ.get("MDAAI_GATE_ROOT", "/opt/mdaai/hq"), "state/out/disk-readers"
+    )
+    os.makedirs(out, exist_ok=True)
+    path = f"{out}/{stamp}.tsv"
+    with open(path, "w") as f:
+        f.writelines(f"# {h}\n" for h in head)
+        f.write("\t".join(cols) + "\n")
+        f.writelines("\t".join(str(r[c]) for c in cols) + "\n" for r in res["units"])
+    if a.json:
+        print(json.dumps(res, indent=1))
+        return
+    print("\n".join(head))
+    print(f"{'read MB':>10} {'share %':>7} {'read calls':>11} {'written MB':>10}  unit | command")
+    for r in res["units"][: a.top]:
+        print(
+            f"{r['read_bytes'] / 1e6:10.1f} {r['share_pct']:7.1f} {r['syscr']:11d} {r['write_bytes'] / 1e6:10.1f}  {r['unit']} | {r['command']}"
+        )
+    print(f"file {path}")
+
+
+if __name__ == "__main__":
+    main()

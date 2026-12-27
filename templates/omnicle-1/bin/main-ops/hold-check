@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+# hold-check: lists every hold on a card and opens those whose end has come.
+# Run by a timer every ten minutes; hold-check set <ID> --until=<condition> <reason> makes a hold.
+# Without it, a hold outlives its reason and the card is never finished.
+import os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)) + "/lib")
+import argguard
+
+argguard.check("0+ --dry --until=")
+
+import calendar
+import fcntl
+from pathlib import Path
+import re
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import holdlines
+
+ROOT = Path(os.environ.get("HOLD_CHECK_ROOT") or Path(os.path.realpath(__file__)).parents[2])
+NOW = float(os.environ.get("HOLD_CHECK_NOW") or time.time())
+START = float(os.environ.get("HOLD_CHECK_START") or time.mktime((2026, 12, 28, 0, 0, 0, 0, 0, -1)))
+AUTO = ROOT / "state/autoland"
+CARDS = ROOT / "state/main/AUTOLAND-HOLD-CARDS"
+STAMP = ROOT / "state/out/hold-check/last-run"
+UNTIL = re.compile(r"\bHOLD-UNTIL:\s*(.+)")
+DATE_RE = re.compile(r"(\d{4}-\d\d-\d\d)(?:[ T](\d\d:\d\d)(?::(\d\d))?( ?Z)?)?")
+CARD_RE = re.compile(r"[A-Z]\d{4}-[A-Z0-9][A-Za-z0-9-]*")
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+PATH_RE = re.compile(r"(file|nofile):(\S+)$")
+STALE_RUN = 2 * 3600
+
+
+def read(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def date_of(text):
+    m = DATE_RE.fullmatch(text.strip())
+    if not m:
+        return None
+    try:
+        at = time.strptime(
+            "%s %s:%s" % (m.group(1), m.group(2) or "00:00", m.group(3) or "00"),
+            "%Y-%m-%d %H:%M:%S",
+        )
+        return calendar.timegm(at) if m.group(4) else time.mktime(at)
+    except (ValueError, OverflowError):
+        return False
+
+
+def safe_path(rel):
+    p = Path(rel)
+    return not p.is_absolute() and ".." not in p.parts and rel.strip() != ""
+
+
+def judge(text, ledger):
+    if text is None:
+        return "DOUBT", "", "the hold can not be read"
+    m = UNTIL.search(text)
+    if not m:
+        first = text.strip().split("\n", 1)[0]
+        if first.startswith("shared-wt") or re.search(r"\brepair\b", text):
+            return "OWN", "", "its own program releases it"
+        return "NONE", "", "no HOLD-UNTIL"
+    cond = m.group(1).strip()
+    if len(UNTIL.findall(text)) > 1:
+        return "DOUBT", cond, "more than one HOLD-UNTIL"
+    at = date_of(cond)
+    if at is False:
+        return "DOUBT", cond, "this date does not exist"
+    if at is not None:
+        if NOW >= at:
+            return "OPEN", cond, "its date %s is over" % cond[:16]
+        return "WAIT", cond, "until %s" % cond[:16]
+    pm = PATH_RE.match(cond)
+    if pm:
+        if not safe_path(pm.group(2)):
+            return "DOUBT", cond, "the path leaves the root"
+        there = (ROOT / pm.group(2)).exists()
+        if there == (pm.group(1) == "file"):
+            return "OPEN", cond, "%s is %s" % (pm.group(2), "there" if there else "gone")
+        return "WAIT", cond, "waits for %s" % cond
+    parts = [p for p in re.split(r"[,\s]+", cond) if p and p != "and"]
+    if parts and all(CARD_RE.fullmatch(p) for p in parts):
+        waiting = []
+        for card in parts:
+            if card not in ledger:
+                return "DOUBT", cond, "card %s is not in the ledger" % card
+            if holdlines.resolve(card, ledger)[0]:
+                continue
+            if holdlines.is_dead(card, ledger):
+                return (
+                    "DOUBT",
+                    cond,
+                    "card %s is dead (%s), it will never land" % (card, ledger[card][0]),
+                )
+            waiting.append(card)
+        if waiting:
+            return "WAIT", cond, "waits for %s" % ", ".join(waiting)
+        return "OPEN", cond, "%s landed" % ", ".join(parts)
+    return "DOUBT", cond, "no program can check this condition"
+
+
+def holds():
+    holdlines.set_root(ROOT)
+    ledger = holdlines.read_ledger()
+    out = []
+    try:
+        names = sorted(n for n in os.listdir(AUTO) if n.endswith(".hold"))
+    except OSError:
+        names = []
+    for n in names:
+        p = AUTO / n
+        if not p.is_file():
+            continue
+        text = read(p)
+        state, cond, why = judge(text, ledger)
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0
+        out.append(
+            {
+                "id": n[:-5],
+                "where": "file",
+                "path": p,
+                "text": text or "",
+                "state": state,
+                "cond": cond,
+                "why": why,
+                "mtime": mtime,
+            }
+        )
+    for line in (read(CARDS) or "").splitlines():
+        first = line.split(None, 1)[:1]
+        if not first or line.lstrip().startswith("#") or not ID_RE.fullmatch(first[0]):
+            continue
+        state, cond, why = judge(line, ledger)
+        out.append(
+            {
+                "id": first[0],
+                "where": "list",
+                "path": CARDS,
+                "text": line,
+                "state": state,
+                "cond": cond,
+                "why": why,
+                "mtime": 0,
+            }
+        )
+    return out
+
+
+def tell_main(card, text, path):
+    line = [
+        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW)),
+        "hold-check",
+        card,
+        "NOTE",
+        "-",
+    ]
+    line += [" ".join(text.split())[:300], str(path)]
+    inbox = ROOT / "state/inbox/inbox.tsv"
+    inbox.parent.mkdir(parents=True, exist_ok=True)
+    with open(inbox, "a") as f:
+        f.write("\t".join(line) + "\n")
+
+
+def open_file(h, stamp):
+    arch = AUTO / "archive"
+    arch.mkdir(parents=True, exist_ok=True)
+    target = arch / ("%s.%s.hold" % (h["id"], stamp))
+    if target.exists() or read(h["path"]) != h["text"]:
+        return None
+    os.replace(h["path"], target)
+    return target
+
+
+def open_lines(todo, stamp):
+    if not todo:
+        return []
+    arch = AUTO / "archive"
+    arch.mkdir(parents=True, exist_ok=True)
+    gone = []
+    with open(CARDS, "r+", encoding="utf-8", errors="replace") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        lines = f.read().splitlines()
+        want = {h["text"]: h for h in todo}
+        keep = []
+        for ln in lines:
+            if ln in want and want[ln] not in gone:
+                gone.append(want[ln])
+            else:
+                keep.append(ln)
+        if gone:
+            with open(arch / "HOLD-CARDS.opened", "a") as log:
+                for h in gone:
+                    log.write("%s\t%s\t%s\n" % (stamp, h["why"], h["text"]))
+            tmp = CARDS.with_name(CARDS.name + ".tmp%d" % os.getpid())
+            tmp.write_text("".join(k + "\n" for k in keep))
+            os.replace(tmp, CARDS)
+    return gone
+
+
+def last_run():
+    try:
+        return STAMP.stat().st_mtime
+    except OSError:
+        return 0
+
+
+def show(h):
+    return "%-5s %s (%s) %s%s" % (
+        h["state"],
+        h["id"],
+        h["where"],
+        h["why"],
+        " [HOLD-UNTIL: %s]" % h["cond"] if h["cond"] and h["state"] != "OPEN" else "",
+    )
+
+
+def run(dry):
+    hs = holds()
+    count = {}
+    for h in hs:
+        count[h["state"]] = count.get(h["state"], 0) + 1
+    red = []
+    opened = []
+    can_open = [h for h in hs if h["state"] == "OPEN"]
+    if dry:
+        for h in can_open:
+            print("WOULD-OPEN %s (%s): %s" % (h["id"], h["where"], h["why"]))
+        if can_open and NOW - last_run() > STALE_RUN:
+            red.append(
+                "%d hold(s) could open and hold-check did not run for 2 hours: the opener is not switched on"
+                % len(can_open)
+            )
+    else:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(NOW))
+        for h in can_open:
+            if h["where"] == "file" and open_file(h, stamp):
+                opened.append(h)
+        try:
+            opened += open_lines([h for h in can_open if h["where"] == "list"], stamp)
+        except OSError as e:
+            print("hold-check: the list stays as it is: %s" % e, file=sys.stderr)
+        for h in opened:
+            text = "HOLD-ENDED %s: %s, the hold opened by itself and the card goes on" % (
+                h["id"],
+                h["why"],
+            )
+            print(text)
+            tell_main(h["id"], text, "state/autoland/archive")
+        STAMP.parent.mkdir(parents=True, exist_ok=True)
+        STAMP.write_text("%d opened %d\n" % (NOW, len(opened)))
+        os.utime(STAMP, (NOW, NOW))
+    for h in hs:
+        if h["state"] == "DOUBT":
+            print(show(h))
+    new_none = [
+        h for h in hs if h["state"] == "NONE" and h["where"] == "file" and h["mtime"] >= START
+    ]
+    for h in new_none:
+        red.append(
+            "hold %s has no condition: hold-check set %s --until=<date|card|file:path> <reason>"
+            % (h["id"], h["id"])
+        )
+    for r in red:
+        print("RED " + r)
+    old_none = count.get("NONE", 0) - len(new_none)
+    print(
+        "hold-check: %s %d holds: %d opened, %d wait, %d own, %d in doubt (stay), %d old without a condition, %d new without"
+        % (
+            "RED" if red else "GREEN",
+            len(hs),
+            len(opened) if not dry else 0,
+            count.get("WAIT", 0),
+            count.get("OWN", 0),
+            count.get("DOUBT", 0),
+            old_none,
+            len(new_none),
+        )
+        + (" (dry: %d would open)" % len(can_open) if dry else "")
+    )
+    return 1 if red else 0
+
+
+def set_hold(card, cond, reason):
+    if not CARD_RE.fullmatch(card):
+        print("hold-check: %s is no card id" % card, file=sys.stderr)
+        return 2
+    if not cond or not reason.strip():
+        print(
+            "hold-check: set <ID> --until=<date | card[, card] | file:<path> | nofile:<path>> <reason>",
+            file=sys.stderr,
+        )
+        return 2
+    at = date_of(cond)
+    parts = [p for p in re.split(r"[,\s]+", cond) if p and p != "and"]
+    pm = PATH_RE.match(cond)
+    if at is False or (at is not None and at <= NOW):
+        print("hold-check: REFUSED the date %s does not exist or is over" % cond, file=sys.stderr)
+        return 2
+    if (
+        at is None
+        and not (pm and safe_path(pm.group(2)))
+        and not (parts and all(CARD_RE.fullmatch(p) for p in parts))
+    ):
+        print(
+            "hold-check: REFUSED no program can check `%s` (a date, card ids, file:<path> or nofile:<path>)"
+            % cond,
+            file=sys.stderr,
+        )
+        return 2
+    path = AUTO / (card + ".hold")
+    AUTO.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(path, "x") as f:
+            f.write("%s\nHOLD-UNTIL: %s\n" % (" ".join(reason.split()), cond))
+    except FileExistsError:
+        print("hold-check: REFUSED %s is there already, it stays as it is" % path, file=sys.stderr)
+        return 1
+    print("hold-check: %s holds until %s" % (card, cond))
+    return 0
+
+
+def main(argv):
+    dry, cond, words = False, None, []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--dry":
+            dry = True
+        elif a.startswith("--until="):
+            cond = a.split("=", 1)[1].strip()
+        elif a == "--until" and i + 1 < len(argv):
+            i += 1
+            cond = argv[i].strip()
+        else:
+            words.append(a)
+        i += 1
+    if words[:1] == ["set"]:
+        if len(words) < 3:
+            return set_hold(words[1] if len(words) > 1 else "", cond, "")
+        return set_hold(words[1], cond, " ".join(words[2:]))
+    if words == ["list"]:
+        for h in holds():
+            print(
+                "%s\t%s\t%s\t%s\t%s" % (h["id"], h["where"], h["state"], h["cond"] or "-", h["why"])
+            )
+        return 0
+    if words:
+        print("hold-check: unknown word %s (nothing, --dry, list, set)" % words[0], file=sys.stderr)
+        return 2
+    return run(dry)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

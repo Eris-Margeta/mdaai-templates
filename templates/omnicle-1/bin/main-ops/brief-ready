@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+# brief-ready: Checks an order when it is written, so a card does not fail at launch for a mistake in its text.
+"""brief-ready [--list F]... [--recheck] [--watch [SECONDS]]   an order is checked when it is written, not when a place is free.
+
+One pass over every waiting row of the feeder list(s). No rule is kept here:
+  card-worktree <repo> <ID> --check               only while the card's folder is missing, as the feeder does
+  claude-worker.sh / extlane-worker.sh <ID> <model> <brief> <folder>  with CLAUDE_DRY=1 EXTLANE_DRY=1: the real start, starting nothing
+  (checks that read the folder's repository run only once the folder is there; its arrival re-checks the order)
+(the launcher runs cutgate launchcheck itself). Without the load rule (LOAD_OK, no lane caps) and without the per-card
+launch lock, so a check never refuses a real start. A card is refused only with the text the start ends with.
+ID_REUSE=1, as the start would get it: the list's feeder script (<list>.py) names the ID on an ID_REUSE line, or the
+card has a brief and a folder but no result, events or log (made ahead by the cutter or feeder).
+Lists: --list, else the LIST= lines of state/rules/CRUNCH. A row noted LAUNCHED in <list>.done is not waiting.
+Result: state/cards/BRIEF-READY.tsv (id, status, refusal, key, time). status = ready | refused | alarm | unchecked.
+One inbox line per card and cause (BRIEF-READY.told), once the next pass finds the cause still there.
+A ready or unchecked order whose row + brief + checkers are unchanged is not checked again (--recheck does).
+--watch repeats the pass (default every 20 s). Exit: 0 all ready, 1 a card is refused, 2 alarm.
+Env: BRIEF_READY_ROOT (default /opt/mdaai/hq), BRIEF_READY_CUTGATE, BRIEF_READY_CARDTREE, BRIEF_READY_LAUNCHER,
+BRIEF_READY_EXTLANE, BRIEF_READY_WORKTREES, BRIEF_READY_TMP, BRIEF_READY_AGAIN (seconds, told refusals; default 300).
+"""
+
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("BRIEF_READY_ROOT", "/opt/mdaai/hq"))
+CUTGATE = Path(os.environ.get("BRIEF_READY_CUTGATE", HERE / "cutgate.py"))
+CARDTREE = Path(os.environ.get("BRIEF_READY_CARDTREE", HERE / "card-worktree"))
+LAUNCHER = Path(os.environ.get("BRIEF_READY_LAUNCHER", HERE / "claude-worker.sh"))
+EXTLANE = Path(os.environ.get("BRIEF_READY_EXTLANE", HERE / "extlane-worker.sh"))
+WORKTREES = Path(os.environ.get("BRIEF_READY_WORKTREES", "/opt/mdaai/work/worktrees"))
+SCRATCH = Path(os.environ.get("BRIEF_READY_TMP", "/opt/mdaai/work/tmp"))
+OUT = ROOT / "state/cards/BRIEF-READY.tsv"
+TOLD = OUT.with_suffix(".told")
+AGAIN = int(os.environ.get("BRIEF_READY_AGAIN", "300"))
+TIMEOUT = 300
+NO_PLACE = re.compile(
+    r"WHY:LOAD|claude total \d+ >= |running \d+ >= cap |one worker per lane cache"
+)
+
+
+class Alarm(Exception):
+    pass
+
+
+def read(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError as e:
+        raise Alarm("cannot read %s: %s" % (path, e.strerror)) from e
+
+
+def run(args, env=None):
+    try:
+        p = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=TIMEOUT,
+            cwd=ROOT,
+            env={**os.environ, **(env or {})},
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Alarm("cannot run %s: %s" % (Path(args[0]).name, e)) from e
+    return p.returncode, p.stdout, p.stderr
+
+
+def lists(given):
+    if given:
+        return [Path(g) for g in given]
+    conf = ROOT / "state/rules/CRUNCH"
+    found = re.findall(r"(?m)^LIST=[ \t]*(\S+)", read(conf))
+    if not found:
+        raise Alarm("no LIST= line in %s" % conf)
+    return [ROOT / f for f in found]
+
+
+def waiting(path):
+    text = read(path)
+    done = path.with_suffix(".done")
+    started = set()
+    if done.exists():
+        for line in read(done).splitlines():
+            c = line.split("\t")
+            if len(c) > 2 and c[2].startswith("LAUNCHED"):
+                started.add(c[0])
+    rows = []
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        c = line.split("\t")
+        c += ["-"] * (5 - len(c))
+        if c[0] not in started:
+            rows.append(c[:5])
+    return rows
+
+
+def made_ahead(cid, brief):
+    w = ROOT / "state/workers"
+    return (
+        brief.exists()
+        and ((WORKTREES / cid).is_dir() or (SCRATCH / cid).is_dir())
+        and not any((w / (cid + s)).exists() for s in (".result", ".events.jsonl", ".log"))
+    )
+
+
+def feeder_reuses(source, cid):
+    script = source.with_suffix(".py")
+    if not script.exists():
+        return False
+    return any(
+        "ID_REUSE" in line and re.search("[\"']%s[\"']" % re.escape(cid), line)
+        for line in read(script).splitlines()
+    )
+
+
+def check(source, cid, model, repo, smpl, brief):
+    if smpl != "-":
+        return "unchecked", ["started by the Samplert card script, which has no dry run"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", cid):
+        repo = repo if repo != "-" else str(ROOT)
+    folder = (WORKTREES if repo != "-" else SCRATCH) / cid
+    refusals = []
+    missing = not folder.is_dir()
+    if repo != "-" and missing:
+        rc, out, err = run(
+            [sys.executable, str(CARDTREE), repo, cid, "--check"],
+            {
+                "HTIM_STEP": "1",
+                "LOAD_OK": "brief-ready",
+                "CARD_WORKTREE_BASE": "/nonexistent/brief-ready",
+            },
+        )
+        said = (err.strip() or out.strip()).splitlines()
+        last = said[-1] if said else ""
+        passed = re.search(
+            r"no worktree/branch card/|/nonexistent/brief-ready/\S+ does not exist", last
+        )
+        if not passed:
+            if not last.startswith("REFUSED"):
+                raise Alarm("card-worktree rc=%s: %s" % (rc, last))
+            return "refused", [last]
+    if not brief.exists():
+        return "refused", ["REFUSED %s WHY:NO-BRIEF missing %s" % (cid, brief)]
+
+    env = {
+        "CLAUDE_DRY": "1",
+        "EXTLANE_DRY": "1",
+        "LOAD_OK": "brief-ready",
+        "LANE_RUNNING": "",
+        "ABANDONED_REAL": "",
+        "MDAAI_STATE_DIR": str(ROOT / "state"),
+        "CUTGATE_PY": str(CUTGATE),
+        "BASH_FUNC_flock%%": "() { return 0; }",
+    }
+    if feeder_reuses(source, cid) or made_ahead(cid, brief):
+        env["ID_REUSE"] = "1"
+    extlane = model.startswith("extlane:")
+    if missing:
+        env["NO_WORKTREE_OK"] = "brief-ready"
+    launcher = EXTLANE if extlane else LAUNCHER
+    model = model.split(":", 1)[1] if extlane else model
+    rc, out, err = run(["bash", str(launcher), cid, model, str(brief), str(folder)], env)
+    lines = (out + "\n" + err).splitlines()
+    said = [l for l in lines if re.match(r"(DRY \S+ )?REFUSED\b|FAIL |NO JOBS", l)]
+    refusals = [l for l in said if not NO_PLACE.search(l)]
+    if refusals:
+        return "refused", refusals
+    if rc == 0 and any(l.startswith("DRY ") for l in lines):
+        return "ready", []
+    if said:
+        return "unchecked", ["no place for it now, the start stopped there: " + said[0]]
+    tail = [l for l in lines if l.strip()]
+    raise Alarm(
+        "%s dry run rc=%s: %s" % (launcher.name, rc, tail[-1][-200:] if tail else "no output")
+    )
+
+
+def key_of(row, brief):
+    there = str((WORKTREES if row[3] != "-" else SCRATCH).joinpath(row[0]).is_dir())
+    h = hashlib.sha256("\t".join(row + [there]).encode())
+    for p in (brief, CUTGATE, CARDTREE, LAUNCHER, EXTLANE):
+        try:
+            h.update(b"\0" + p.read_bytes())
+        except FileNotFoundError:
+            h.update(b"\0missing")
+        except OSError as e:
+            raise Alarm("cannot read %s: %s" % (p, e.strerror)) from e
+    return h.hexdigest()[:16]
+
+
+def flat(s):
+    return " ".join(str(s).split())
+
+
+def inbox(tag, text):
+    d = ROOT / "state/inbox"
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ".bg.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(d / "inbox.tsv", "a") as f:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            f.write("\t".join([stamp, "bg", tag, "DIDNT", "-", text[:600], str(OUT)]) + "\n")
+
+
+def load():
+    if not OUT.exists():
+        return {}
+    rows = (line.split("\t") for line in read(OUT).splitlines() if not line.startswith("#"))
+    return {c[0]: c for c in rows if len(c) == 5}
+
+
+def save(table):
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    tmp = OUT.with_name(".%s.%d" % (OUT.name, os.getpid()))
+    tmp.write_text(
+        "# id\tstatus\trefusal\tkey\tchecked\n"
+        + "".join("\t".join(r) + "\n" for r in table.values())
+    )
+    os.replace(tmp, OUT)
+
+
+def record(table, old, cid, status, why, key):
+    before = old.get(cid)
+    if status in ("refused", "alarm") and before and before[1] == status:
+        told = set(read(TOLD).splitlines()) if TOLD.exists() else set()
+        what = "order refused" if status == "refused" else "ALARM, not checked"
+        for cause in why.split(" | "):
+            line = "%s\t%s" % (cid, hashlib.sha256(cause.encode()).hexdigest()[:16])
+            if cause in before[2].split(" | ") and line not in told:
+                inbox("BRIEF-READY-%s" % cid, "%s %s: %s" % (cid, what, cause))
+                with open(TOLD, "a") as f:
+                    f.write(line + "\n")
+                told.add(line)
+    table[cid] = [cid, status, why, key, time.strftime("%Y-%m-%d %H:%M:%S")]
+    save(table)
+
+
+def fresh(before, key):
+    if not before or before[3] != key or before[1] == "alarm":
+        return False
+    if before[1] != "refused":
+        return True
+    told = read(TOLD).splitlines() if TOLD.exists() else []
+    if not any(line.startswith(before[0] + "\t") for line in told):
+        return False
+    try:
+        then = time.mktime(time.strptime(before[4], "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        return False
+    return time.time() - then < AGAIN
+
+
+def one_pass(given, recheck):
+    old = load()
+    table = dict(old)
+    seen, broken = set(), False
+    try:
+        sources = lists(given)
+    except Alarm as e:
+        record(table, old, "-source", "alarm", flat(e), "-")
+        print("ALARM %s" % e)
+        return 2
+    for source in sources:
+        tag = "-source:%s" % source
+        try:
+            rows = waiting(source)
+        except Alarm as e:
+            broken = True
+            seen.add(tag)
+            record(table, old, tag, "alarm", flat(e), "-")
+            print("ALARM %s" % e)
+            continue
+        for row in rows:
+            cid, model, repo, smpl = row[0], row[1], row[3], row[4]
+            if cid in seen:
+                continue
+            seen.add(cid)
+            brief = ROOT / "state/workers" / ("%s.brief.md" % cid)
+            key = "-"
+            try:
+                key = key_of(row, brief)
+                if not recheck and fresh(old.get(cid), key):
+                    continue
+                status, refusals = check(source, cid, model, repo, smpl, brief)
+                why = flat(" | ".join(refusals)) or "-"
+            except Alarm as e:
+                status, why = "alarm", flat(e)
+            record(table, old, cid, status, why, key)
+            print("%s %s %s" % (status.upper(), cid, "" if why == "-" else why), flush=True)
+    if not broken:
+        table = {k: v for k, v in table.items() if k in seen}
+    save(table)
+    states = {v[1] for v in table.values()}
+    return 2 if "alarm" in states else 1 if "refused" in states else 0
+
+
+def main(argv):
+    given, recheck, watch = [], False, None
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a == "--list" and args:
+            given.append(args.pop(0))
+        elif a == "--recheck":
+            recheck = True
+        elif a == "--watch":
+            watch = int(args.pop(0)) if args and args[0].isdigit() else 20
+        else:
+            print(__doc__, file=sys.stderr)
+            return 0 if a in ("-h", "--help") else 2
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        with open(OUT.parent / ".brief-ready.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            rc = one_pass(given, recheck)
+        if watch is None:
+            return rc
+        recheck = False
+        time.sleep(watch)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

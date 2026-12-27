@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# killall: refuses killall.
+# Used by the shells of the main session.
+# Without it, one name can stop programs of other cards.
+d=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+"$d/bin/gate/gate-event" shadow-killall refuse 0 "killall $*" >/dev/null 2>&1
+echo "refused: pattern kill banned; use bin/gate/safe-kill PID or --unit NAME" >&2
+exit 3

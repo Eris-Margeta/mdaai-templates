@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# issue-close-landed: comments on and closes the issues that a merged card has fixed.
+# Called by autoland after a card lands, or by hand to sweep older ones.
+# Without it, fixed issues stay open and may be worked on a second time.
+"""issue-close-landed <CARD> <landed-sha> [--repo <basename>] [--dry-run] | --sweep [--since <days>] [--dry-run]
+After autoland LANDED a card: comment + close the GitHub issue(s) it fixed.
+Issue numbers: `fixed=#a,#b` in the DID line of state/workers/<CARD>.result, else N of an ID ISS<N>[A-Z]* (W....-ISS<N>..).
+`attempted=#N` never closes alone. Multi-card cut: cards=<ids> in the DID line of state/workers/ISS<N>-CUT.result;
+close only when every card there has a LANDED row in state/out/autoland.tsv, else `WAIT #N landed=<k>/<n>`.
+Repo: GH repo of the card's landed repo (state/ISSUE-REPOS.tsv, local dir basename == GH repo name).
+shopapp is skipped (closed after develop deploy by issue-sync-after-deploy).
+Idempotent: skips closed issues and issues already carrying the hidden marker comment. Never reopens/edits/deletes.
+Env (tests): ICL_GH (gh binary), ICL_STATE (state dir root)."""
+
+import os, re, subprocess, sys, json, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GH = os.environ.get("ICL_GH", "gh")
+STATE = os.environ.get("ICL_STATE", os.path.normpath(os.path.join(HERE, "..", "..", "state")))
+SHOPAPP = "shopapp"
+
+
+def rd(path):
+    try:
+        return open(path, errors="replace").read()
+    except OSError:
+        return ""
+
+
+def rows():
+    out = []
+    for l in rd(os.path.join(STATE, "out", "autoland.tsv")).splitlines():
+        c = l.split("\t")
+        if l.startswith("#") or len(c) < 6:
+            continue
+        out.append({"id": c[0], "repo": c[1], "ended": c[3], "end": c[5]})
+    return out
+
+
+def did_line(card):
+    for l in rd(os.path.join(STATE, "workers", card + ".result")).splitlines():
+        if l.startswith("DID"):
+            return l
+    return ""
+
+
+def nums(s):
+    return [int(n) for n in re.findall(r"#(\d+)", s)]
+
+
+def card_issues(card):
+    d = did_line(card)
+    m = re.search(r"\bfixed=((?:#\d+,?)+)", d)
+    fixed = set(nums(m.group(1))) if m else set()
+    if not fixed:
+        m2 = re.match(r"(?:[A-Z]\d{4}-)?ISS(\d+)[A-Z]*(?:-.*)?$", card)
+        if m2:
+            fixed = {int(m2.group(1))}
+    m = re.search(r"\battempted=((?:#\d+,?)+)", d)
+    return fixed, (set(nums(m.group(1))) if m else set())
+
+
+def gh_repo(base):
+    for l in rd(os.path.join(STATE, "ISSUE-REPOS.tsv")).splitlines():
+        c = l.split("\t")
+        if len(c) > 1 and c[1].rsplit("/", 1)[-1] == base:
+            return c[1]
+    return None
+
+
+def landed_ids():
+    return {r["id"] for r in rows() if r["end"] == "LANDED"}
+
+
+def cut_cards(n):
+    m = re.search(r"\bcards=(\S+)", did_line("ISS%d-CUT" % n))
+    return [c for c in re.split(r"[,\s]+", m.group(1)) if c] if m else []
+
+
+def gh(*a):
+    return subprocess.run([GH, *a], capture_output=True, text=True, timeout=60)
+
+
+def sha_of(card, repo_base, given=None):
+    if given:
+        return given[:8]
+    for d in (os.path.join(STATE, ".."), "/opt/mdaai/work/" + repo_base):
+        if os.path.isdir(os.path.join(d, ".git")) or os.path.isfile(os.path.join(d, ".git")):
+            p = subprocess.run(
+                ["git", "-C", d, "log", "-1", "--format=%h", "--grep", "card/" + card],
+                capture_output=True,
+                text=True,
+            )
+            if p.stdout.strip():
+                return p.stdout.strip()[:8]
+    return "-"
+
+
+def process(card, sha, repo_base, dry):
+    fixed, attempted = card_issues(card)
+    rp = repo_base or next(
+        (r["repo"] for r in reversed(rows()) if r["id"] == card and r["end"] == "LANDED"), None
+    )
+    if not rp:
+        print("SKIP %s no-landed-row" % card)
+        return
+    for n in sorted(fixed):
+        if rp == SHOPAPP:
+            print("SKIP %s #%d deploy-closed" % (card, n))
+            continue
+        repo = gh_repo(rp)
+        if not repo:
+            print("SKIP %s #%d no-issue-repo(%s)" % (card, n, rp))
+            continue
+        cards = cut_cards(n) or [card]
+        if card not in cards:
+            cards.append(card)
+        landed = landed_ids() | {card}
+        k = sum(1 for c in cards if c in landed)
+        if k < len(cards):
+            print("WAIT #%d landed=%d/%d" % (n, k, len(cards)))
+            continue
+        marker = "<!-- issue-close-landed #%d -->" % n
+        v = gh("issue", "view", str(n), "-R", repo, "--json", "state,comments")
+        if v.returncode:
+            print("SKIP %s #%d view-failed rc=%d" % (card, n, v.returncode))
+            continue
+        try:
+            j = json.loads(v.stdout or "{}")
+        except ValueError:
+            j = {}
+        if j.get("state") == "CLOSED" or marker in json.dumps(j.get("comments", [])):
+            print("SKIP %s #%d already-closed" % (card, n))
+            continue
+        shas = ", ".join("%s %s" % (c, sha_of(c, rp, sha if c == card else None)) for c in cards)
+        body = "Fixed by %s (autoland, landed on main)\n\n%s" % (shas, marker)
+        if dry:
+            print("DRY would close %s#%d by %s" % (repo, n, ",".join(cards)))
+            continue
+        c = gh("issue", "comment", str(n), "-R", repo, "--body", body)
+        x = gh("issue", "close", str(n), "-R", repo) if c.returncode == 0 else c
+        print(
+            ("CLOSED %s#%d by %s" if x.returncode == 0 else "FAILED %s#%d by %s")
+            % (repo, n, ",".join(cards))
+        )
+
+
+def main(argv):
+    dry = "--dry-run" in argv
+    a = [x for x in argv if x != "--dry-run"]
+    repo = None
+    if "--repo" in a:
+        i = a.index("--repo")
+        repo = a[i + 1]
+        del a[i : i + 2]
+    if a and a[0] == "--sweep":
+        since = 0
+        if "--since" in a:
+            since = float(a[a.index("--since") + 1])
+        cutoff = (
+            time.strftime("%F %T", time.localtime(time.time() - since * 86400)) if since else ""
+        )
+        seen = set()
+        for r in rows():
+            if r["end"] == "LANDED" and r["id"] not in seen and r["ended"] >= cutoff:
+                seen.add(r["id"])
+                process(r["id"], None, r["repo"], dry)
+        return 0
+    if len(a) < 2:
+        print(__doc__)
+        return 2
+    process(a[0], a[1], repo, dry)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

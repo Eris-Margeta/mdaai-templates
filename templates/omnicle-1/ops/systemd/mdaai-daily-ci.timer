@@ -1,0 +1,10 @@
+[Unit]
+Description=mdaai daily full check in the evening
+
+[Timer]
+OnCalendar=*-*-* 18:00
+Persistent=false
+Unit=mdaai-daily-ci.service
+
+[Install]
+WantedBy=timers.target

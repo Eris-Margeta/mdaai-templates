@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+# folder-wait: Keeps a card waiting when its work folder cannot be made yet, and starts it later.
+"""folder-wait add <ID> <repo> <model>   (stdin = the output of the card-worktree call that refused)
+folder-wait pass                          (one pass; for a timer or a feeder loop)
+folder-wait list
+
+A card that card-worktree refused for the repo's folder limit waits in state/cards/FOLDER-WAIT.tsv
+(id, repo, model, since, told) and starts by itself. `add` keeps a card only for that exact refusal; any other text
+leaves the list unchanged. `pass`: run wt-reap, then per repo with a free folder start the oldest waiting card
+(card-worktree, then claude-worker.sh with state/workers/<ID>.brief.md), one start per pass and repo. A card with an
+active mdaai-w-<ID> unit or a run.sh was already started and only leaves the list. Over 60 min waiting: one inbox line.
+A source that cannot be read = FOLDER-WAIT-ALARM inbox line and rc 1. This tool deletes no folder itself.
+Env (tests): MDAAI_STATE_DIR CARD_WORKTREE_BASE FOLDER_WAIT_CARD_WORKTREE FOLDER_WAIT_REAP FOLDER_WAIT_WORKER
+FOLDER_WAIT_SYSTEMCTL, and wtcap_lib's WORKTREE_CAP_FILE CARD_LEDGER.
+"""
+
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import wtcap_lib as L
+
+STATE = Path(os.environ.get("MDAAI_STATE_DIR", "/opt/mdaai/hq/state"))
+LIST = STATE / "cards/FOLDER-WAIT.tsv"
+INBOX = STATE / "inbox/inbox.tsv"
+BASE = Path(os.environ.get("CARD_WORKTREE_BASE", "/opt/mdaai/work/worktrees"))
+CARD_WORKTREE = os.environ.get("FOLDER_WAIT_CARD_WORKTREE", str(HERE / "card-worktree"))
+REAP = os.environ.get("FOLDER_WAIT_REAP", str(HERE / "wt-reap"))
+WORKER = os.environ.get("FOLDER_WAIT_WORKER", str(HERE / "claude-worker.sh"))
+SYSTEMCTL = os.environ.get("FOLDER_WAIT_SYSTEMCTL", "systemctl")
+STAMP = "%Y-%m-%d %H:%M:%S"
+LATE_S = 3600
+ID_RE = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}"
+MODEL_RE = r"(haiku|sonnet|opus)(-(low|medium|high|xhigh|max))?"
+
+
+class Unreadable(Exception):
+    pass
+
+
+def limit_refusal(text, repo):
+    pat = (
+        r"(?m)^REFUSED card-worktree: %s has (\d+) worktrees \(cap (\d+)\)\. "
+        r"Reap first: bin/main-ops/wt-reap  \| 5 oldest terminal: " % re.escape(str(repo))
+    )
+    return re.search(pat, text) is not None
+
+
+def inbox(key, text, once=False):
+    INBOX.parent.mkdir(parents=True, exist_ok=True)
+    text = " ".join(text.split())[:300]
+    with open(INBOX.parent / ".bg.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (
+            once
+            and INBOX.exists()
+            and f"\t{key}\tDID\t-\t{text}\t" in INBOX.read_text(errors="replace")
+        ):
+            return
+        with open(INBOX, "a") as f:
+            row = [time.strftime(STAMP), "bg", key, "DID", "-", text, str(LIST)]
+            f.write("\t".join(row) + "\n")
+
+
+def alarm(why):
+    print("FOLDER-WAIT-ALARM " + why, file=sys.stderr)
+    inbox("FOLDER-WAIT-ALARM", "FOLDER-WAIT-ALARM " + why, once=True)
+
+
+def load():
+    try:
+        lines = LIST.read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError) as e:
+        raise Unreadable(f"cannot read {LIST}: {e}")
+    rows = []
+    for n, line in enumerate(lines, 1):
+        row = line.split("\t")
+        try:
+            if len(row) != 5 or not re.fullmatch(ID_RE, row[0]):
+                raise ValueError
+            time.strptime(row[3], STAMP)
+        except ValueError:
+            raise Unreadable(f"{LIST} line {n} is not id/repo/model/since/told")
+        rows.append(row)
+    return rows
+
+
+def save(rows):
+    LIST.parent.mkdir(parents=True, exist_ok=True)
+    new = LIST.with_name(LIST.name + ".new")
+    new.write_text("".join("\t".join(r) + "\n" for r in rows))
+    os.replace(new, LIST)
+
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as e:
+        return 127, str(e)
+    return r.returncode, r.stdout + r.stderr
+
+
+def running():
+    rc, out = run(
+        [SYSTEMCTL, "--user", "list-units", "mdaai-w-*", "--no-legend", "--plain"]
+        + ["--state=active,activating"]
+    )
+    if rc:
+        raise Unreadable(f"cannot list worker units (rc {rc}): {out[-150:]}")
+    return set(re.findall(r"mdaai-w-(\S+?)\.service", out))
+
+
+def free(repo):
+    rc, out = run(["git", "-C", repo, "worktree", "list", "--porcelain"])
+    if rc:
+        raise Unreadable(f"cannot list the folders of {repo}: {out[-150:]}")
+    return len(L.worktrees(repo)) < L.cap_for(repo)
+
+
+def last_line(out):
+    hits = [x for x in out.splitlines() if re.search("REFUSED|DIDNT|STOP", x)]
+    return (hits or out.strip().splitlines() or ["no output"])[0]
+
+
+def readable_brief(cid):
+    brief = STATE / "workers" / f"{cid}.brief.md"
+    try:
+        if not brief.is_file():
+            raise OSError("missing")
+        with open(brief, "rb"):
+            pass
+    except OSError:
+        raise Unreadable(f"{cid}: brief {brief} cannot be read")
+    return brief
+
+
+def started(cid, rc, out):
+    if rc != 0:
+        return False
+    e = re.escape(cid)
+    if re.search(rf"(?m)^REFUSED {e}(?:[:\s]|$)", out):
+        return False
+    return (
+        re.search(rf"(?m)^LAUNCHED {e}(?:\s|$)", out) is not None
+        or re.search(rf"(?m)^QUEUED {e} pos=\d+ go=[01](?:\s|$)", out) is not None
+    )
+
+
+def start(row, brief=None):
+    cid, repo, model = row[:3]
+    wt = BASE / cid
+    brief = brief if brief is not None else readable_brief(cid)
+    if not wt.is_dir():
+        rc, out = run([CARD_WORKTREE, repo, cid])
+        if rc or not wt.is_dir():
+            if limit_refusal(out, repo) or "WHY:LOAD" in out:
+                return True
+            inbox(
+                "FOLDER-WAIT-" + cid, f"{cid} left the folder list, not started: {last_line(out)}"
+            )
+            return False
+    rc, out = run([WORKER, cid, model, str(brief), str(wt)])
+    if started(cid, rc, out):
+        print(f"STARTED {cid} {model} {wt}")
+        return False
+    if "WHY:LOAD" in out:
+        return True
+    inbox("FOLDER-WAIT-" + cid, f"{cid} has folder {wt} but did not start: {last_line(out)}")
+    return False
+
+
+def late(row):
+    cid, repo, _, since, told = row
+    wait = time.time() - time.mktime(time.strptime(since, STAMP))
+    if told != "-" or wait <= LATE_S:
+        return
+    led = Path(os.environ.get("CARD_LEDGER", L.ROOT / "state/cards/LEDGER.tsv"))
+    try:
+        if not led.is_file():
+            raise OSError("missing")
+        with open(led, "rb"):
+            pass
+    except OSError:
+        raise Unreadable(f"cannot read the card ledger {led}")
+    old = "; ".join(f"{c} ({age:.0f}h) {p}" for age, c, p in L.oldest_terminal(repo))
+    inbox(
+        "FOLDER-WAIT-" + cid,
+        f"{cid} waits {wait / 60:.0f} min for a folder of {repo}; oldest finished: {old or 'none'}",
+    )
+    row[4] = time.strftime(STAMP)
+
+
+def one_pass():
+    rows = load()
+    if not rows:
+        return 0
+    rc, out = run([REAP])
+    if rc:
+        raise Unreadable(f"wt-reap failed (rc {rc}), no folder counted as free: {out[-150:]}")
+    live = running()
+    tried, bad = set(), 0
+    for row in sorted(rows, key=lambda r: r[3]):
+        cid, repo = row[:2]
+        try:
+            if cid in live or (STATE / "workers" / f"{cid}.run.sh").exists():
+                rows.remove(row)
+            elif repo not in tried and ((BASE / cid).is_dir() or free(repo)):
+                brief = readable_brief(cid)
+                tried.add(repo)
+                if not start(row, brief):
+                    rows.remove(row)
+            if row in rows:
+                late(row)
+        except Unreadable as e:
+            alarm(str(e))
+            bad = 1
+        save(rows)
+    return bad
+
+
+def add(cid, repo, model):
+    repo = str(Path(repo).resolve())
+    if not re.fullmatch(ID_RE, cid) or not re.fullmatch(MODEL_RE, model):
+        print(f"folder-wait: bad id or model: {cid!r} {model!r}", file=sys.stderr)
+        return 2
+    if not limit_refusal(sys.stdin.read(), repo):
+        print(f"folder-wait: {cid} not listed: not the folder-limit refusal of {repo}")
+        return 3
+    rows = load()
+    if all(r[0] != cid for r in rows):
+        save(rows + [[cid, repo, model, time.strftime(STAMP), "-"]])
+    print(f"folder-wait: {cid} waits for a folder of {repo}")
+    return 0
+
+
+def main(argv):
+    if not (argv in (["pass"], ["list"]) or (len(argv) == 4 and argv[0] == "add")):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        LIST.parent.mkdir(parents=True, exist_ok=True)
+        with open(LIST.with_name(".folder-wait.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if argv[0] == "add":
+                return add(*argv[1:])
+            if argv[0] == "list":
+                for row in load():
+                    print("\t".join(row))
+                return 0
+            return one_pass()
+    except (Unreadable, OSError) as e:
+        alarm(str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

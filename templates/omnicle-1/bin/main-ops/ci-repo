@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+# ci-repo: runs locally the checks that the remote CI of a repository would run.
+# Called after cards land as a group, or by hand; it also compares the two lists of steps.
+# Without it, a step that only the remote CI has goes red after the work is already merged.
+"""ci-repo <exampledb|examplelib> <parity|small|group> [--tree <worktree>] [--no-cache] [--skip-parity]  
+
+parity: parse the workflow files of the tree; red (rc 1, both lists printed) when a remote job or one of its `run:`
+        steps has no profile counterpart, or the profile has a job/step the remote lacks. PR-only jobs need a
+        profile `pr_only` entry (how they are covered locally).
+small : exampledb = test-fast + gates; examplelib = fmt + clippy + tests of the crates changed since the last green tree.
+group : every job of the profile (examplelib under umask 002 and 022). Green is cached by tree: an unchanged tree runs nothing.
+Long runs: launch through `bin/main-ops/bg <ID>-ci-repo -- ci-repo ...`; this tool has no timeout of its own.
+--skip-parity (small|group, operator-only): parity red is printed as "PARITY SKIPPED (operator)" and the run goes on.
+Parity red without it is a STOP (rc 1). No env var skips parity.
+no env skip; --skip-parity is explicit and prints PARITY SKIPPED (operator).
+Env (tests): CI_REPO_PROFILES=<json file> replaces the built-in profiles; CI_REPO_STATE=<dir> (default <MDAAI>/state).
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+MDAAI = os.environ.get("MDAAI_ROOT", os.path.dirname(os.path.dirname(HERE)))
+STATE = os.environ.get("CI_REPO_STATE", os.path.join(MDAAI, "state"))
+
+import ci_infra
+
+
+def load_profiles():
+    f = os.environ.get("CI_REPO_PROFILES")
+    if f:
+        with open(f) as fh:
+            return json.load(fh)
+    import ci_repo_profiles
+
+    return ci_repo_profiles.PROFILES
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def h10(s):
+    return hashlib.sha1(norm(s).encode()).hexdigest()[:10]
+
+
+def remote_jobs(tree, prof):
+    import yaml
+
+    out = {}
+    for wf in prof["workflows"]:
+        path = os.path.join(tree, wf)
+        if not os.path.isfile(path):
+            out["%s:<missing workflow file>" % os.path.basename(wf)] = {
+                "runs": [],
+                "pr_only": False,
+            }
+            continue
+        with open(path) as fh:
+            doc = yaml.safe_load(fh)
+        for jn, jv in (doc.get("jobs") or {}).items():
+            runs = [(h10(s["run"]), norm(s["run"])) for s in (jv.get("steps") or []) if "run" in s]
+            cond = str(jv.get("if", ""))
+            out["%s:%s" % (os.path.basename(wf), jn)] = {
+                "runs": runs,
+                "pr_only": "pull_request" in cond,
+            }
+    return out
+
+
+def parity(repo, tree, prof):
+    remote = remote_jobs(tree, prof)
+    local = prof["jobs"]
+    bad = []
+    for j in sorted(set(remote) - set(local)):
+        bad.append("REMOTE job %s has no profile entry" % j)
+    for j in sorted(set(local) - set(remote)):
+        bad.append("PROFILE job %s is not in the remote workflow" % j)
+    for j in sorted(set(remote) & set(local)):
+        rr = [h for h, _ in remote[j]["runs"]]
+        lr = [s["h"] for s in local[j]]
+        txt = dict(remote[j]["runs"])
+        for h in rr:
+            if h not in lr:
+                bad.append("REMOTE run %s [%s] has no profile step: %s" % (j, h, txt[h][:100]))
+        for s in local[j]:
+            if s["h"] not in rr:
+                bad.append(
+                    "PROFILE step %s [%s] %s is not in the remote job" % (j, s["h"], s["label"])
+                )
+        if rr == lr or set(rr) != set(lr):
+            pass
+        else:
+            bad.append("ORDER of steps differs in %s" % j)
+        for s in local[j]:
+            if not s.get("cmd") and not s.get("why"):
+                bad.append("PROFILE step %s [%s] has neither cmd nor why" % (j, s["h"]))
+        if remote[j]["pr_only"] and not prof.get("pr_only", {}).get(j):
+            bad.append(
+                "PR-ONLY job %s has no profile pr_only entry (how it is covered locally)" % j
+            )
+        if not remote[j]["pr_only"] and prof.get("pr_only", {}).get(j):
+            bad.append("PROFILE says %s is pr_only but the remote runs it on push too" % j)
+    print("remote jobs : %s" % ", ".join(sorted(remote)))
+    print("profile jobs: %s" % ", ".join(sorted(local)))
+    if bad:
+        print("PARITY RED (%d differences):" % len(bad))
+        for b in bad:
+            print("  - " + b)
+        return 1
+    print(
+        "PARITY GREEN %s: %d jobs, %d run steps, %d pr-only covered"
+        % (repo, len(local), sum(len(v) for v in local.values()), len(prof.get("pr_only", {})))
+    )
+    return 0
+
+
+def tree_id(tree):
+
+    def git(*a):
+        r = subprocess.run(["git", "-C", tree] + list(a), capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    t = git("rev-parse", "HEAD^{tree}")
+    if t:
+        dirty = (git("status", "--porcelain") or "") + (git("diff", "HEAD") or "")
+        if dirty:
+            t += "+" + hashlib.sha1(dirty.encode()).hexdigest()[:10]
+        return t
+    h = hashlib.sha1()
+    for root, dirs, files in os.walk(tree):
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if d not in (".git", "target", ".zig-cache", "zig-out", "node_modules", "__pycache__")
+        )
+        for f in sorted(files):
+            if f.endswith((".pyc", ".pyo")):
+                continue
+            p = os.path.join(root, f)
+            try:
+                with open(p, "rb") as fh:
+                    h.update(
+                        os.path.relpath(p, tree).encode() + b"\0" + hashlib.sha1(fh.read()).digest()
+                    )
+            except OSError:
+                pass
+    return "dir-" + h.hexdigest()
+
+
+GUARD_TRIP = (
+    125
+)
+INFRA_TRIP = False
+
+
+def run_once(cmd, tree, umask=None):
+    pre = "umask %s; " % umask if umask else ""
+    errf = tempfile.NamedTemporaryFile(prefix="ci-repo-err-", delete=False)
+    errf.close()
+    try:
+        rc = subprocess.run(
+            ["bash", "-c", pre + "{ " + cmd + "\n} 2> >(tee " + errf.name + " >&2)"],
+            cwd=tree,
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        ).returncode
+        time.sleep(0.2)
+        with open(errf.name, errors="replace") as fh:
+            tripped = rc == GUARD_TRIP and "build guard:" in fh.read()
+    finally:
+        os.unlink(errf.name)
+    return rc, tripped
+
+
+def run(cmd, tree, label, umask=None):
+    global INFRA_TRIP
+    t0 = time.time()
+    print("RUN  [%s]%s %s" % (label, " umask " + umask if umask else "", cmd[:120]), flush=True)
+    rc, tripped = run_once(cmd, tree, umask)
+    if tripped:
+        print("INFRA [%s] build guard tripped (host load): retrying once" % label, flush=True)
+        rc, tripped = run_once(cmd, tree, umask)
+        if tripped:
+            INFRA_TRIP = True
+            print("INFRA [%s] build guard tripped twice: not a test result" % label, flush=True)
+    print(
+        "%s [%s] rc=%d %.0fs" % ("OK  " if rc == 0 else "FAIL", label, rc, time.time() - t0),
+        flush=True,
+    )
+    return rc
+
+
+def job_cmds(prof, job):
+    return [s["cmd"] for s in prof["jobs"][job] if s.get("cmd")]
+
+
+def crate_hashes(tree):
+    out = {}
+    cd = os.path.join(tree, "crates")
+    for c in sorted(os.listdir(cd)) if os.path.isdir(cd) else []:
+        h = hashlib.sha1()
+        for root, dirs, files in os.walk(os.path.join(cd, c)):
+            dirs.sort()
+            for f in sorted(files):
+                p = os.path.join(root, f)
+                with open(p, "rb") as fh:
+                    h.update(os.path.relpath(p, cd).encode() + hashlib.sha1(fh.read()).digest())
+        pkg = c
+        try:
+            m = re.search(
+                r'^name\s*=\s*"([^"]+)"', open(os.path.join(cd, c, "Cargo.toml")).read(), re.M
+            )
+            pkg = m.group(1) if m else c
+        except OSError:
+            pass
+        out[pkg] = h.hexdigest()
+    return out
+
+
+def last_green_path(repo):
+    return os.path.join(STATE, "ci-repo", "%s.last-green.json" % repo)
+
+
+def small(repo, tree, prof):
+    t0 = time.time()
+    rc = 0
+    if repo == "examplelib" and prof.get("small") is None:
+        fmt = job_cmds(prof, "ci.yml:fmt")[-1]
+        cl = job_cmds(prof, "ci.yml:clippy")[0]
+        now = crate_hashes(tree)
+        try:
+            with open(last_green_path(repo)) as fh:
+                prev = json.load(fh)
+        except (OSError, ValueError):
+            prev = {}
+        changed = sorted(p for p, h in now.items() if prev.get(p) != h)
+        print(
+            "small examplelib: crates changed since last green tree: %s" % (", ".join(changed) or "none")
+        )
+        cmds = [fmt, cl]
+        if changed:
+            cmds.append("cargo test --locked " + " ".join("-p " + c for c in changed))
+        for c in cmds:
+            rc = run(c, tree, "small") or rc
+        if rc == 0:
+            os.makedirs(os.path.dirname(last_green_path(repo)), exist_ok=True)
+            with open(last_green_path(repo), "w") as fh:
+                json.dump(now, fh)
+    else:
+        for c in prof["small"]:
+            rc = run(c, tree, "small")
+            if rc:
+                break
+    print(
+        "SMALL %s %s %.0fs"
+        % (repo, "GREEN" if rc == 0 else ("INFRA" if INFRA_TRIP else "RED"), time.time() - t0)
+    )
+    return rc
+
+
+def group(repo, tree, prof, use_cache=True):
+    t0 = time.time()
+    tid = tree_id(tree)
+    key = "repo-%s-group-%s" % (repo, hashlib.sha1(tid.encode()).hexdigest()[:20])
+    jobs = sorted(prof["jobs"])
+    if use_cache:
+        cached = ci_infra.read_tree_ok(STATE, key)
+        if ci_infra.tree_covers(cached, "full", jobs):
+            print("GROUP %s CACHE HIT (tree %s, green earlier): no command run" % (repo, tid[:16]))
+            return 0
+    umasks = prof.get("umasks") or [None]
+    for um in umasks:
+        for j in jobs:
+            for c in job_cmds(prof, j):
+                if run(c, tree, j, um):
+                    print("GROUP %s RED in %s" % (repo, j))
+                    return 1
+        for c in prof.get("group_extra", []):
+            if run(c, tree, "extra", um):
+                print("GROUP %s RED in extra" % repo)
+                return 1
+    os.makedirs(os.path.dirname(ci_infra.tree_path(STATE, key)), exist_ok=True)
+    with open(ci_infra.tree_path(STATE, key), "w") as fh:
+        fh.write(
+            "result=green\ntree=%s\nmode=full\njobs=%s\nwhen=%d\n"
+            % (key, ",".join(jobs), time.time())
+        )
+    print("GROUP %s GREEN %.0fs (cached for tree %s)" % (repo, time.time() - t0, tid[:16]))
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 2
+    repo, mode, rest = argv[0], argv[1], argv[2:]
+    profiles = load_profiles()
+    if repo not in profiles or mode not in ("parity", "small", "group"):
+        print(
+            "usage: ci-repo <%s> <parity|small|group> [--tree DIR] [--no-cache] [--skip-parity]"
+            % "|".join(profiles)
+        )
+        return 2
+    prof = profiles[repo]
+    tree = prof["tree"]
+    if "--tree" in rest:
+        tree = rest[rest.index("--tree") + 1]
+    tree = os.path.abspath(tree)
+    if mode == "parity":
+        return parity(repo, tree, prof)
+    if parity(repo, tree, prof) != 0:
+        if "--skip-parity" in rest:
+            print("PARITY SKIPPED (operator): parity red, running %s anyway (--skip-parity)" % mode)
+        else:
+            print("STOP: parity red, local CI is not the remote CI; no %s run" % mode)
+            return 1
+    if mode == "small":
+        return small(repo, tree, prof)
+    return group(repo, tree, prof, "--no-cache" not in rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,19 @@
+# Self-hosted GitHub Actions runners that bin/main-ops/ci-scaler starts and stops by the memory that is free.
+# Read on every pass. An example with one machine and one repository; replace the names, then set SWITCH live 1.
+# live 0 = count only, no runner is touched. giveway 1 = a proof or card test stops when a job waits without memory.
+SWITCH live 0
+SWITCH giveway 0
+
+# REPO <owner/name>: its waiting jobs are counted.
+REPO example/my-app
+# CLASS <name> <GB> <machines, first choice first> <job names...>. An unknown job counts as the largest class.
+CLASS light 4 host-main lint
+CLASS build 8 host-main build test
+# MACHINE <name> <user|sys> <ssh alias|local> <home>: user = systemctl --user, sys = sudo systemctl
+MACHINE host-main user local /opt/mdaai/work
+# FLOOR = GB that always stay free. RESERVE = GB for the one runner that is always there. MAX = runners at once.
+FLOOR host-main 4
+RESERVE host-main 8
+MAX host-main 2
+# RUNNER <machine> <folder> <reserved|extra> <once|keep> <repo> <unit> <name> <labels>: exactly one reserved per machine.
+RUNNER host-main runner-1 reserved keep example/my-app actions-runner-1.service runner-1 build

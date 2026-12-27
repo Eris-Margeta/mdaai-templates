@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# scratch-reap: removes old temporary folders left behind by finished cards.
+# Run by hand or by the cleanup tools; folders still in use or holding git work are kept.
+# Without it, leftovers fill the disk, or a rough cleanup deletes work that was never saved.
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import wtcap_lib as L
+
+REAL_ROOT = "/opt/mdaai/work/tmp"
+MIN_H = 24.0
+NOROW_H = 72.0
+ART_ROOT = (
+    "/opt/mdaai/work/artifacts"
+)
+ART_MIN_H = 7 * 24.0
+ART_NOROW_H = 30 * 24.0
+
+
+def under(p, base):
+    p, base = os.path.realpath(p), os.path.realpath(base)
+    return p == base or p.startswith(base + os.sep)
+
+
+def newest_mtime(d, cutoff):
+    best = os.lstat(d).st_mtime
+    if best > cutoff:
+        return best
+    for dp, dns, fns in os.walk(d, followlinks=False):
+        for n in dns + fns:
+            try:
+                m = os.lstat(os.path.join(dp, n)).st_mtime
+            except OSError:
+                continue
+            if m > best:
+                best = m
+                if best > cutoff:
+                    return best
+    return best
+
+
+def has_git(d, depth=4):
+    base = str(d).rstrip(os.sep).count(os.sep)
+    for dp, dns, fns in os.walk(d, followlinks=False):
+        if ".git" in dns or ".git" in fns:
+            return True
+        if dp.count(os.sep) - base >= depth - 1:
+            dns[:] = []
+    return False
+
+
+def du_mb(d):
+    r = subprocess.run(["du", "-xsm", "--", str(d)], capture_output=True, text=True)
+    try:
+        return int(r.stdout.split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
+def card_ids(name, led):
+    ids = {name.split(".")[0]}
+    best = ""
+    for cid in led:
+        if name.startswith(cid) and len(cid) > len(best):
+            if len(name) == len(cid) or name[len(cid)] in ".-_":
+                best = cid
+    if best:
+        ids.add(best)
+    return ids
+
+
+def unit_blob():
+    fake = os.environ.get("SCRATCH_REAP_UNITS")
+    if fake is not None:
+        return fake
+    r = subprocess.run(
+        [
+            "systemctl",
+            "--user",
+            "list-units",
+            "--state=active,activating",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+            "mdaai-*",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode:
+        raise RuntimeError(
+            "systemctl list-units failed rc=%d: %s" % (r.returncode, r.stderr.strip()[:100])
+        )
+    units = [ln.split()[0] for ln in r.stdout.splitlines() if ln.split()]
+    return L.active_blob(units) if units else ""
+
+
+def main(argv):
+    dry = "--dry-run" in argv
+    verbose = dry or "-v" in argv
+    root = os.environ.get("SCRATCH_REAP_ROOT", REAL_ROOT)
+    tmpd = os.environ.get("TMPDIR")
+    if (
+        not (under(root, REAL_ROOT) or (tmpd and under(root, tmpd)))
+        or os.path.realpath(root) == "/"
+    ):
+        sys.stderr.write(
+            f"scratch-reap: root {root} refused (must be under {REAL_ROOT} or $TMPDIR)\n"
+        )
+        return 2
+    rootp = Path(root)
+    if not rootp.is_dir():
+        sys.stderr.write(f"scratch-reap: root {root} is not a dir\n")
+        return 2
+    out = L.ROOT / "state/out"
+    log = Path(os.environ.get("SCRATCH_REAP_LOG", out / "scratch-reap.log"))
+    keepgit = Path(os.environ.get("SCRATCH_REAP_KEEPGIT", out / "scratch-reap-keepgit.txt"))
+    lock = Path(os.environ.get("SCRATCH_REAP_LOCK", str(log) + ".lock"))
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lf = open(lock, "w")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.stderr.write("scratch-reap: another run holds the lock\n")
+        return 0
+
+    try:
+        blob = unit_blob()
+    except RuntimeError as e:
+        sys.stderr.write(f"scratch-reap: {e}; refusing to delete blind\n")
+        return 3
+    led = L.ledger()
+    now = time.time()
+    ts = lambda: time.strftime("%Y-%m-%dT%H:%M:%S")
+
+    def say(msg, always=False):
+        line = f"{ts()} {msg}"
+        if always or verbose:
+            print(line)
+        if not dry and (always or verbose):
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a") as f:
+                f.write(line + "\n")
+
+    deleted = freed = kept_git = 0
+    git_rows = []
+    art_env = os.environ.get("SCRATCH_REAP_ART_ROOT")
+    roots = [(rootp, MIN_H, NOROW_H)]
+    if art_env is None and "SCRATCH_REAP_ROOT" not in os.environ:
+        art_env = ART_ROOT
+    if art_env is not None:
+        if (
+            not (under(art_env, ART_ROOT) or (tmpd and under(art_env, tmpd)))
+            or os.path.realpath(art_env) == "/"
+        ):
+            sys.stderr.write(f"scratch-reap: artifacts root {art_env} refused\n")
+            return 2
+        if os.path.isdir(art_env):
+            roots.append((Path(art_env), ART_MIN_H, ART_NOROW_H))
+    for rp, R_MIN, R_NOROW in roots:
+        cutoff = now - R_MIN * 3600
+        for ch in sorted(rp.iterdir()):
+            name = ch.name
+            if ch.is_symlink():
+                say(f"KEEP-SYMLINK {name}")
+                continue
+            if not ch.is_dir():
+                continue
+            if "cache" in name.lower():
+                say(f"KEEP-CACHE {name}")
+                continue
+            try:
+                newest = newest_mtime(ch, cutoff)
+            except OSError:
+                continue
+            if newest > cutoff:
+                say(f"KEEP-RECENT {name}")
+                continue
+            age_h = (now - os.lstat(ch).st_mtime) / 3600
+            ids = card_ids(name, led)
+            rows = [led[i] for i in ids if i in led]
+            if rows:
+                if not all(st in L.TERMINAL and a > R_MIN for st, a in rows):
+                    say(f"KEEP-CARD {name}")
+                    continue
+            elif age_h <= R_NOROW:
+                say(f"KEEP-CARD {name} no ledger row, age {age_h:.0f}h")
+                continue
+            if blob and (name in blob or any(i in blob for i in ids)):
+                say(f"KEEP-UNIT {name}")
+                continue
+            if L.cwd_inside(ch):
+                say(f"KEEP-CWD {name}")
+                continue
+            mb = du_mb(ch)
+            if has_git(ch):
+                kept_git += 1
+                git_rows.append(f"{ch}\t{mb}M\t{age_h:.0f}h")
+                say(f"KEEP-GIT {mb}M {name}", always=True)
+                continue
+            if dry:
+                say(f"WOULD {mb}M {name}")
+                deleted += 1
+                freed += mb
+                continue
+            subprocess.run(["rm", "-rf", "--one-file-system", "--", str(ch)], capture_output=True)
+            if os.path.lexists(ch):
+                say(f"DELETE-FAIL {name}", always=True)
+            else:
+                say(f"DELETED {mb}M {name}", always=True)
+                deleted += 1
+                freed += mb
+    du = shutil.disk_usage(rootp)
+    use = f"{round(100 * du.used / du.total)}%"
+    say(
+        f"RUN {'dry ' if dry else ''}deleted={deleted} freed={freed}M kept_git={kept_git} df={use}",
+        always=True,
+    )
+    if not dry:
+        keepgit.parent.mkdir(parents=True, exist_ok=True)
+        keepgit.write_text("\n".join(git_rows) + ("\n" if git_rows else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

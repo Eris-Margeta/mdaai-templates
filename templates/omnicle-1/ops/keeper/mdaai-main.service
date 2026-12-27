@@ -1,0 +1,8 @@
+[Unit]
+Description=mdaai main session: start it in tmux when it is missing
+
+[Service]
+Type=oneshot
+# the main session lives on in tmux after this call
+KillMode=process
+ExecStart=/opt/mdaai/hq/setup/mdaai-setup apply main

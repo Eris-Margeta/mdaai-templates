@@ -1,0 +1,30 @@
+# Hard limits of workers, for one machine and one subscription. bin/main-ops/watchdog holds them every two minutes:
+# over a limit the work is committed, the worker stops with WHY:LIMIT or WHY:LOOP, and the inbox gets a line.
+# `LONGRUN: <reason> <minutes>` in a brief gives one card more time and tokens.
+#
+# TOTAL: workers at once, helpers included, the main session not. RESERVE of them only for helpers (judges, checks),
+# so that finished work never waits for a place. CAP minus RESERVE = workers_max in setup.toml.
+TOTAL CAP=4 RESERVE=1
+# LANE <model class>, then WALL = minutes, CAP = workers at once, TOKENS = ceiling of one worker, counted as
+# input + cache write + output + a tenth of cache read.
+# Minutes a worker waits in a queue do not count for WALL.
+LANE opus   WALL=120 TOKENS=2000000 CAP=2
+LANE fable  WALL=120 TOKENS=2000000 CAP=1
+LANE sonnet WALL=90  TOKENS=3000000 CAP=3
+LANE haiku  WALL=60  TOKENS=2000000 CAP=3
+# LOOP: the same command with the same result REPEAT times, or NOPROGRESS tool calls after the first edit without a commit
+# or a green test.
+LOOP REPEAT=3 NOPROGRESS=40 NOPROGRESS_OPUS=70
+# WARN: warn at this part of WALL or TOKENS; IDLE = minutes without any event.
+WARN FRACTION=0.8 IDLE=5
+# HANG: minutes without progress until the first line in the inbox (WARN) and until the main session must decide (DECIDE).
+# A worker that still progresses at its WALL gets STEP more minutes each time, up to WALL * (1 + EXTMAX).
+HANG WARN=10 DECIDE=20 STEP=15 EXTMAX=0.5
+# QWAIT: after CAP minutes in a queue a line in the inbox, again every REPEAT minutes. The worker is not stopped.
+QWAIT CAP=60 REPEAT=20
+# PRICE <model class> <in> <out> <cache read> <cache write>: dollars per million tokens, for the estimate on the board only.
+# Compare with the price list of your provider.
+PRICE opus   5 25 0.5 6.25
+PRICE fable  5 25 0.5 6.25
+PRICE sonnet 3 15 0.3 3.75
+PRICE haiku  1 5 0.1 1.25

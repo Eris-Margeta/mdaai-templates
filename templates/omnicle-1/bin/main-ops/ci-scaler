@@ -1,0 +1,806 @@
+#!/usr/bin/env python3
+# ci-scaler: Keeps one runner reserved on every CI machine, more while jobs wait, fewer when quiet.
+"""ci-scaler: one runner reserved on every CI machine, more while jobs wait, fewer when quiet.
+Table: state/rules/CI-RUNNERS.
+
+  ci-scaler --loop               the service mdaai-ci-scaler (one pass every 30 s)
+  ci-scaler --once [--dry-run]   one pass; --dry-run reads GitHub and the machines, prints the decision, writes nothing
+  ci-scaler --red                prints the open alarms (job waits beside an idle runner, scaler silent); rc 1 when there is one
+
+Rules:
+  * online = GitHub says online. No complete answer from GitHub = no action at all.
+  * a runner is stopped only when GitHub let go of it first (registration removed, or labels parked), it runs no job, and the
+    dead-man timer on that machine is set. The reserved runner is never stopped.
+  * dead-man: every pass sets a 3 min timer on each machine that starts ALL its runners. Scaler dead = the setup from before.
+  * no memory while a job waits, in this order: flag file + cleaner at once, proofs after 1 min, youngest card test after
+    5 min (a job of main or a tag: proofs at once, card test after 1 min). Never on host-main.
+Tests: bin/main-ops/test-ci-scaler.sh (CI_SCALER_ROOT, CI_SCALER_GH and CI_SCALER_SH replace the tree, gh and the machine shell)."""
+
+import concurrent.futures
+import datetime
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+ROOT = os.environ.get("CI_SCALER_ROOT", "/opt/mdaai/hq")
+TABLE = os.path.join(ROOT, "state/rules/CI-RUNNERS")
+STATE = os.path.join(ROOT, "state/main/ci-scaler.json")
+RED = os.path.join(ROOT, "state/main/ci-scaler.red")
+BEAT = os.path.join(ROOT, "state/main/ci-scaler.beat")
+INBOX = os.path.join(ROOT, "state/inbox/inbox.tsv")
+GH = os.environ.get("CI_SCALER_GH", "gh")
+SH = os.environ.get("CI_SCALER_SH", "")
+
+EVERY = 30
+YOUNG = 300
+BOOT = 180
+IDLE = 180
+STUCK = 300
+DEAD = 180
+GONE = 600
+STEPS = {
+    True: (0, 60),
+    False: (60, 300),
+}
+CARD_GAP = 60
+PARKED = "ci-scaler-parked"
+AUTO = ("self-hosted", "Linux", "X64")
+
+
+class Bad(Exception):
+    pass
+
+
+def load_table(path=TABLE):
+    c = {
+        "switch": {},
+        "repos": [],
+        "classes": {},
+        "machines": {},
+        "floor": {},
+        "reserve": {},
+        "max": {},
+        "giveway": [],
+        "clean": {},
+        "slots": [],
+    }
+    for n, ln in enumerate(open(path, encoding="utf-8"), 1):
+        p = ln.split("#", 1)[0].split()
+        if not p:
+            continue
+        try:
+            k = p[0]
+            if k == "SWITCH":
+                c["switch"][p[1]] = p[2] == "1"
+            elif k == "REPO":
+                c["repos"].append(p[1])
+            elif k == "CLASS":
+                c["classes"][p[1]] = {"gb": float(p[2]), "order": p[3].split(","), "jobs": p[4:]}
+            elif k == "MACHINE":
+                if p[2] not in ("user", "sys"):
+                    raise ValueError(p[2])
+                c["machines"][p[1]] = {"mode": p[2], "ssh": p[3], "home": p[4]}
+            elif k in ("FLOOR", "RESERVE", "MAX"):
+                c[k.lower()][p[1]] = float(p[2])
+            elif k == "GIVEWAY":
+                c["giveway"].append(p[1])
+            elif k == "CLEAN":
+                c["clean"][p[1]] = " ".join(p[2:])
+            elif k == "RUNNER":
+                if p[3] not in ("reserved", "extra") or p[4] not in ("once", "keep"):
+                    raise ValueError(p[3] + " " + p[4])
+                c["slots"].append(
+                    {
+                        "machine": p[1],
+                        "slot": p[2],
+                        "reserved": p[3] == "reserved",
+                        "keep": p[4] == "keep",
+                        "repo": p[5],
+                        "unit": p[6],
+                        "name": p[7],
+                        "labels": [*AUTO, *p[8].split(",")],
+                    }
+                )
+            else:
+                raise ValueError(k)
+        except (IndexError, ValueError) as e:
+            raise Bad("CI-RUNNERS line %d: %s" % (n, e)) from e
+    for s in c["slots"]:
+        if s["machine"] not in c["machines"] or s["repo"] not in c["repos"]:
+            raise Bad("CI-RUNNERS: %s names an unknown machine or repo" % s["unit"])
+    for m in c["machines"]:
+        for k in ("floor", "reserve", "max"):
+            if m not in c[k]:
+                raise Bad("CI-RUNNERS: %s has no %s line" % (m, k.upper()))
+        if sum(1 for s in c["slots"] if s["machine"] == m and s["reserved"]) != 1:
+            raise Bad("CI-RUNNERS: %s needs exactly one reserved runner" % m)
+    if not c["classes"] or not c["repos"]:
+        raise Bad("CI-RUNNERS: no CLASS or no REPO line")
+    return c
+
+
+def class_of(cfg, job):
+    base = job["name"].split(" (")[0].strip()
+    for n, c in cfg["classes"].items():
+        if base in c["jobs"]:
+            return n
+    for n in cfg["classes"]:
+        if "shopapp-" + n in low(job["labels"]):
+            return n
+    return max(cfg["classes"], key=lambda n: cfg["classes"][n]["gb"])
+
+
+def low(xs):
+    return {x.lower() for x in xs}
+
+
+def prio(job):
+    if job["branch"] == "main" or re.match(r"v?\d+\.\d+", job["branch"] or ""):
+        return 0
+    return 1 if job["branch"] == "develop" else 2
+
+
+def owns(slot, repo, name):
+    if repo != slot["repo"]:
+        return False
+    return name.startswith(slot["name"]) if slot["name"].endswith("-") else name == slot["name"]
+
+
+def key(slot):
+    return slot["machine"] + ":" + slot["unit"]
+
+
+def decide(cfg, seen, st, now):
+    acts, alarms, notes = [], {}, []
+    waiting = sorted(
+        (j for j in seen["jobs"] if j["status"] == "queued"),
+        key=lambda j: (prio(j), j["since"], j["id"]),
+    )
+    running = {j["runner"]: j for j in seen["jobs"] if j["status"] == "in_progress" and j["runner"]}
+    size = lambda j: cfg["classes"][class_of(cfg, j)]["gb"]
+    idle_since, up_since = st.setdefault("idle", {}), st.setdefault("up", {})
+    labels_seen, off_since = st.setdefault("labels", {}), st.setdefault("offline", {})
+    biggest = max(c["gb"] for c in cfg["classes"].values())
+
+    slots = []
+    for s in cfg["slots"]:
+        k = key(s)
+        mine = [
+            r for r in seen["runners"] if owns(s, s["repo"], r["name"]) and r["repo"] == s["repo"]
+        ]
+        on = [r for r in mine if r["online"]]
+        if on and PARKED not in on[0]["labels"]:
+            labels_seen[k] = on[0]["labels"]
+        m = seen["machines"].get(s["machine"])
+        active = bool(m and m["units"].get(s["unit"]))
+        if not active:
+            up_since.pop(k, None)
+        else:
+            up_since.setdefault(k, now)
+        r = on[0] if on else None
+        busy = any(x["busy"] for x in mine)
+        if r and not busy:
+            idle_since.setdefault(k, now)
+        else:
+            idle_since.pop(k, None)
+        slots.append(
+            {
+                "cfg": s,
+                "key": k,
+                "m": s["machine"],
+                "runner": r,
+                "busy": busy,
+                "active": active,
+                "labels": low(labels_seen.get(k, s["labels"])),
+                "job": next((running[x["name"]] for x in mine if x["name"] in running), None),
+                "boot": active and not on and now - up_since[k] < BOOT,
+            }
+        )
+    alive = {m for m, v in seen["machines"].items() if v}
+
+    free = [r for r in seen["runners"] if r["online"] and not r["busy"]]
+    pool = [(low(r["labels"]), r["name"]) for r in free]
+    pool += [(x["labels"], x["key"]) for x in slots if x["boot"]]
+    need, given = [], {}
+    for j in waiting:
+        want = low(j["labels"])
+        fit = [p for p in pool if want <= p[0]]
+        if fit:
+            p = min(fit, key=lambda p: len(p[0]))
+            pool.remove(p)
+            given[p[1]] = j
+        else:
+            need.append(j)
+
+    spare = {}
+    for m in alive:
+        left = seen["machines"][m]["avail"] - cfg["floor"][m]
+        for x in (x for x in slots if x["m"] == m):
+            j = x["job"]
+            got = given.get(x["runner"]["name"] if x["runner"] else x["key"])
+            if x["busy"]:
+                if j is None:
+                    left -= cfg["reserve"][
+                        m
+                    ]
+                elif now - j["started"] < YOUNG:
+                    left -= size(j)
+            elif got:
+                left -= size(got)
+            elif x["cfg"]["reserved"]:
+                left -= cfg["reserve"][m]
+        spare[m] = left
+
+    count = {
+        m: len({x["cfg"]["slot"] for x in slots if x["m"] == m and x["active"]}) for m in alive
+    }
+    taken = {(x["m"], x["cfg"]["slot"]) for x in slots if x["active"]}
+    short, why, started = {}, {}, set()
+    for j in need:
+        want, gb = low(j["labels"]), size(j)
+        order = cfg["classes"][class_of(cfg, j)]["order"]
+        cand = [
+            x
+            for x in slots
+            if want <= x["labels"] and x["cfg"]["repo"] == j["repo"] and not x["runner"]
+        ]
+        dead = sorted({x["m"] for x in cand if x["m"] not in alive})
+        rank = lambda x: (order.index(x["m"]) if x["m"] in order else len(order), x["cfg"]["slot"])
+        startable = [
+            x
+            for x in cand
+            if x["m"] in alive
+            and not x["active"]
+            and (x["m"], x["cfg"]["slot"]) not in taken
+            and count[x["m"]] < cfg["max"][x["m"]]
+        ]
+        fits = [x for x in startable if spare[x["m"]] >= gb]
+        if fits:
+            x = min(fits, key=rank)
+            acts.append(("start", x["key"], "%s waits (%s)" % (j["name"], class_of(cfg, j))))
+            started.add(x["key"])
+            spare[x["m"]] -= gb
+            count[x["m"]] += 1
+            taken.add((x["m"], x["cfg"]["slot"]))
+            continue
+        held = [
+            x for x in cand if x["m"] in alive and x["active"] and not x["boot"] and not x["busy"]
+        ]
+        room = lambda x: spare[x["m"]] + (cfg["reserve"][x["m"]] if x["cfg"]["reserved"] else 0)
+        poor = [x for x in startable + held if room(x) < gb]
+        if poor:
+            x = max(poor, key=lambda x: (x["m"] in cfg["giveway"], room(x)))
+            miss = gb - room(x)
+            why[j["id"]] = "no memory, %s lacks %.0f GB" % (x["m"], miss)
+            old = short.get(x["m"])
+            short[x["m"]] = (
+                min(miss, old[0]) if old else miss,
+                prio(j) == 0 or bool(old and old[1]),
+            )
+        elif held:
+            why[j["id"]] = "%s is on but GitHub does not see it" % held[0]["key"]
+        elif dead:
+            why[j["id"]] = "%s does not answer" % ",".join(dead)
+
+    since = st.setdefault("short", {})
+    for m in list(since):
+        if m not in short:
+            del since[m]
+            if m in alive:
+                acts.append(("flag-off", m, "nothing waits for memory"))
+    for m, (miss, release) in short.items():
+        if m not in cfg["giveway"]:
+            continue
+        age = now - since.setdefault(m, now)
+        proofs, card = STEPS[release]
+        text = "%.0f GB missing for %.0f s%s" % (miss, age, ", a release waits" if release else "")
+        acts.append(("flag", m, text))
+        acts.append(("clean", m, text))
+        if age >= proofs:
+            acts.append(("proofs", m, text))
+        last = st.setdefault("card", {}).get(m, 0)
+        if age >= card and now - last >= CARD_GAP:
+            st["card"][m] = now
+            acts.append(("card", m, text))
+
+    for x in slots:
+        if x["cfg"]["reserved"] or not x["active"] or x["busy"] or x["boot"] or x["key"] in started:
+            continue
+        if any(low(j["labels"]) <= x["labels"] for j in waiting):
+            continue
+        t = idle_since.get(x["key"], up_since.get(x["key"], now))
+        if now - t >= IDLE:
+            acts.append(("stop", x["key"], "no job for %.0f s" % (now - t)))
+    for x in slots:
+        if x["cfg"]["reserved"] and x["m"] in alive and not x["active"]:
+            acts.append(("start", x["key"], "the reserved runner is off"))
+
+    offline = {}
+    for r in seen["runners"]:
+        if (
+            not r["online"]
+            and not r["busy"]
+            and any(owns(s, r["repo"], r["name"]) and not s["keep"] for s in cfg["slots"])
+        ):
+            rid = "%s:%s" % (r["repo"], r["id"])
+            offline[rid] = off_since.get(rid, now)
+            if now - offline[rid] >= GONE:
+                acts.append(
+                    ("forget", r["repo"], r["id"], "%s offline for over 10 min" % r["name"])
+                )
+    st["offline"] = offline
+
+    groups = {}
+    for j in waiting:
+        groups.setdefault((j["repo"], ",".join(sorted(low(j["labels"])))), []).append(j)
+    for (repo, labels), js in groups.items():
+        want = set(labels.split(","))
+        old = [j for j in js if now - j["since"] >= STUCK]
+        os_want = want & {"linux", "macos", "windows"}
+        idle = [r for r in free if r["repo"] == repo and os_want <= low(r["labels"])]
+        reasons = [why[j["id"]] for j in old if j["id"] in why]
+        if old and (idle or reasons):
+            j = min(old, key=lambda j: j["since"])
+            parts = []
+            if idle:
+                r = min(idle, key=lambda r: len(want - low(r["labels"])))
+                gap = ",".join(sorted(want - low(r["labels"])))
+                parts.append(
+                    "missing label %s" % gap
+                    if gap
+                    else "%s carries the labels but takes nothing" % r["name"]
+                )
+            parts += reasons[:1]
+            alarms["stuck %s %s" % (repo, labels)] = (
+                "CI-STUCK run %s %s%s waits %.0f min, asks %s; %s; idle: %s"
+                % (
+                    j["run"],
+                    j["name"],
+                    " +%d more" % (len(js) - 1) if len(js) > 1 else "",
+                    (now - j["since"]) / 60,
+                    labels,
+                    "; ".join(parts),
+                    " ".join("%s[%s]" % (r["name"], ",".join(r["labels"])) for r in idle) or "none",
+                )
+            )
+            continue
+        where = {x["m"] for x in slots if want <= x["labels"]}
+        others = [r for r in seen["runners"] if want <= low(r["labels"])]
+        if len(where) == 1 or not (where or others):
+            alarms["trap %s %s" % (repo, labels)] = "CI-LABEL-TRAP %s asks %s, carried by %s" % (
+                js[0]["name"],
+                labels,
+                "only " + where.pop() if where else "no runner",
+            )
+    for m in cfg["machines"]:
+        if m not in alive:
+            notes.append("%s does not answer, the others take its jobs" % m)
+    notes.append(
+        "waiting %d, without a runner %d, idle runners %d; spare GB %s; biggest class %.0f"
+        % (
+            len(waiting),
+            len(need),
+            len(free),
+            " ".join("%s=%.0f" % (m, spare[m]) for m in cfg["machines"] if m in spare),
+            biggest,
+        )
+    )
+    return acts, alarms, notes
+
+
+def gh(*args, body=None):
+    r = subprocess.run([GH, "api", *args], capture_output=True, text=True, timeout=40, input=body)
+    if r.returncode:
+        raise OSError("gh api %s: %s" % (args[-1] if args else "", r.stderr.strip()[-160:]))
+    return json.loads(r.stdout) if r.stdout.strip() else {}
+
+
+def secs(s):
+    return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() if s else 0.0
+
+
+def ask_github(cfg):
+    jobs, runners = [], []
+    for repo in cfg["repos"]:
+        got = gh("repos/%s/actions/runners?per_page=100" % repo)
+        for r in got["runners"]:
+            runners.append(
+                {
+                    "repo": repo,
+                    "id": r["id"],
+                    "name": r["name"],
+                    "online": r["status"] == "online",
+                    "busy": bool(r["busy"]),
+                    "labels": [x["name"] for x in r["labels"]],
+                }
+            )
+        if got["total_count"] > len(got["runners"]):
+            raise OSError("more than 100 runners in %s" % repo)
+        runs = {}
+        for status in ("queued", "in_progress"):
+            for r in gh("repos/%s/actions/runs?status=%s&per_page=100" % (repo, status))[
+                "workflow_runs"
+            ]:
+                runs[r["id"]] = r
+        with concurrent.futures.ThreadPoolExecutor(6) as ex:
+            answers = list(
+                ex.map(lambda i: gh("repos/%s/actions/runs/%s/jobs?per_page=100" % (repo, i)), runs)
+            )
+        for run, a in zip(runs.values(), answers):
+            for j in a["jobs"]:
+                if j["status"] not in ("queued", "in_progress"):
+                    continue
+                jobs.append(
+                    {
+                        "repo": repo,
+                        "id": j["id"],
+                        "run": run["id"],
+                        "branch": run["head_branch"],
+                        "name": j["name"],
+                        "status": j["status"],
+                        "labels": j["labels"],
+                        "runner": j.get("runner_name") or "",
+                        "since": secs(j["created_at"]),
+                        "started": secs(j.get("started_at") or j["created_at"]),
+                    }
+                )
+    return jobs, runners
+
+
+def shell(cfg, m, script, timeout=25):
+    where = cfg["machines"][m]["ssh"]
+    if SH:
+        cmd = [SH, m]
+    elif where == "local":
+        cmd = ["bash", "-s"]
+    else:
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", where, "bash -s"]
+    try:
+        r = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def ctl(cfg, m):
+    return "systemctl --user" if cfg["machines"][m]["mode"] == "user" else "sudo -n systemctl"
+
+
+def units(cfg, m):
+    out = {}
+    for s in cfg["slots"]:
+        if s["machine"] == m:
+            out.setdefault(s["slot"], s["unit"])
+    return list(out.values())
+
+
+def probe(cfg, m):
+    us = [s["unit"] for s in cfg["slots"] if s["machine"] == m]
+    out = shell(
+        cfg,
+        m,
+        "# probe\necho mem $(awk '/^MemAvailable/{print $2}' /proc/meminfo)\n"
+        + "".join(
+            "echo unit %s $(%s is-active %s)\n" % (u, ctl(cfg, m), shlex.quote(u)) for u in us
+        )
+        + "true\n",
+    )
+    try:
+        rows = [x.split() for x in (out or "").splitlines()]
+        avail = next(int(r[1]) for r in rows if r[0] == "mem") / 1048576
+        state = {r[1]: r[2] for r in rows if r[0] == "unit"}
+        if set(state) != set(us):
+            return None
+        return {
+            "avail": avail,
+            "units": {u: v in ("active", "activating") for u, v in state.items()},
+        }
+    except (StopIteration, IndexError, ValueError):
+        return None
+
+
+def arm(cfg, m):
+    c = cfg["machines"][m]
+    run = "systemd-run --user" if c["mode"] == "user" else "sudo -n systemd-run"
+    sc = "systemctl%s" % (" --user" if c["mode"] == "user" else "")
+    todo = "rm -f %s/.ci-wants-memory; %s start %s" % (c["home"], sc, " ".join(units(cfg, m)))
+    s = "# arm\nset -e\nn=ci-scaler-dead-$(date +%s%N)\n"
+    s += (
+        "old=$(%s list-units --all --plain --no-legend 'ci-scaler-dead-*.timer' | awk '{print $1}')\n"
+        % ctl(cfg, m)
+    )
+    s += "%s --quiet --collect --unit=$n --on-active=%d /bin/sh -c %s\n" % (
+        run,
+        DEAD,
+        shlex.quote(todo),
+    )
+    s += '[ -z "$old" ] || %s stop $old\necho armed\n' % ctl(cfg, m)
+    return "armed" in (shell(cfg, m, s) or "")
+
+
+STOP = """# stop
+u=%(unit)s
+g=$(%(ctl)s show -p ControlGroup --value "$u")
+if [ -n "$g" ] && [ -d "/sys/fs/cgroup$g" ]; then
+  for p in $(find "/sys/fs/cgroup$g" -name cgroup.procs -exec cat {} + 2>/dev/null); do
+    case $(cat /proc/$p/comm 2>/dev/null) in Runner.Worker*) echo busy; exit 0 ;; esac
+  done
+fi
+%(ctl)s stop "$u" && echo stopped
+"""
+
+CARD = """# card
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+best=; when=0
+for u in $(systemctl --user list-units --plain --no-legend --type=scope,service --state=active | awk '{print $1}'); do
+  case $(systemctl --user show -p Slice --value "$u") in cards.slice) ;; *) continue ;; esac
+  t=$(systemctl --user show -p ActiveEnterTimestampMonotonic --value "$u")
+  [ "${t:-0}" -gt "$when" ] && { best=$u; when=$t; }
+done
+[ -z "$best" ] || systemctl --user stop "$best"
+echo "card ${best:-none}"
+"""
+
+
+def act(cfg, a, seen, st):
+    kind = a[0]
+    if kind in ("start", "stop"):
+        s = next(s for s in cfg["slots"] if key(s) == a[1])
+        m, unit = s["machine"], shlex.quote(s["unit"])
+        if kind == "start":
+            ok = shell(cfg, m, "# start\n%s start %s && echo started\n" % (ctl(cfg, m), unit), 40)
+            return "started" if "started" in (ok or "") else "FAILED"
+        mine = [r for r in seen["runners"] if owns(s, r["repo"], r["name"]) and r["online"]]
+        script = STOP % {"unit": unit, "ctl": ctl(cfg, m)}
+        if not s["keep"]:
+            for r in mine:
+                try:
+                    gh("-X", "DELETE", "repos/%s/actions/runners/%s" % (r["repo"], r["id"]))
+                except OSError as e:
+                    return "kept, GitHub did not let it go: %s" % e
+            return (shell(cfg, m, script, 60) or "FAILED").strip()
+        for r in mine:
+            st.setdefault("parked", {})["%s:%s" % (r["repo"], r["id"])] = r["labels"]
+        save(st)
+        try:
+            for r in mine:
+                park(r["repo"], r["id"], [PARKED])
+            time.sleep(float(os.environ.get("CI_SCALER_SETTLE", "5")))
+            for r in mine:
+                if gh("repos/%s/actions/runners/%s" % (r["repo"], r["id"]))["busy"]:
+                    return "kept, it just took a job"
+            return (shell(cfg, m, script, 60) or "FAILED").strip()
+        except (OSError, KeyError, subprocess.TimeoutExpired) as e:
+            return "kept: %s" % e
+        finally:
+            unpark(st)
+    if kind == "forget":
+        gh("-X", "DELETE", "repos/%s/actions/runners/%s" % (a[1], a[2]))
+        return "removed"
+    m = a[1]
+    flag = "%s/.ci-wants-memory" % cfg["machines"][m]["home"]
+    if kind == "flag":
+        out = shell(cfg, m, "# flag\necho %s >%s && echo set\n" % (shlex.quote(a[2]), flag))
+    elif kind == "flag-off":
+        out = shell(cfg, m, "# flag-off\nrm -f %s && echo off\n" % flag)
+    elif kind == "clean":
+        cmd = cfg["clean"].get(m)
+        if not cmd:
+            return "no cleaner in the table"
+        out = shell(cfg, m, "# clean\n%s >/dev/null 2>&1; echo cleaned\n" % cmd, 60)
+    elif kind == "proofs":
+        out = shell(
+            cfg,
+            m,
+            "# proofs\nexport XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\n"
+            "systemctl --user stop proofs.slice; echo proofs stopped\n",
+            60,
+        )
+    else:
+        out = shell(cfg, m, CARD, 60)
+    return (out or "FAILED").strip()
+
+
+def park(repo, rid, labels):
+    own = [
+        x
+        for x in labels
+        if x.lower() not in ("self-hosted", "linux", "x64", "arm64", "macos", "windows")
+    ]
+    gh(
+        "-X", "PUT", "repos/%s/actions/runners/%s/labels" % (repo, rid), "--input", "-",
+        body=json.dumps({"labels": own}),
+    )
+
+
+def unpark(st):
+    for k, labels in list(st.get("parked", {}).items()):
+        repo, _, rid = k.rpartition(":")
+        try:
+            park(repo, rid, labels)
+            del st["parked"][k]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    save(st)
+
+
+def save(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    os.replace(STATE + ".tmp", STATE)
+
+
+def load():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def ring(st, alarms):
+    told = st.setdefault("told", {})
+    os.makedirs(os.path.dirname(INBOX), exist_ok=True)
+    for k, text in alarms.items():
+        if k in told:
+            continue
+        stamp = datetime.datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC")).strftime("%F %T")
+        with open(os.path.join(os.path.dirname(INBOX), ".bg.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with open(INBOX, "a", encoding="utf-8") as f:
+                f.write(
+                    "%s\tci-scaler\tCI-RUNNERS\tALARM\t-\t%s\t-\n"
+                    % (stamp, text.replace("\t", " "))
+                )
+        told[k] = text
+    for k in list(told):
+        if k not in alarms:
+            del told[k]
+    if alarms:
+        with open(RED + ".tmp", "w", encoding="utf-8") as f:
+            f.write("\n".join(alarms.values()) + "\n")
+        os.replace(RED + ".tmp", RED)
+    elif os.path.exists(RED):
+        os.remove(RED)
+
+
+def say(text):
+    notify("WATCHDOG=1")
+    print("%s %s" % (time.strftime("%FT%TZ", time.gmtime()), text), flush=True)
+
+
+def one_pass(dry=False):
+    st = load()
+    try:
+        cfg = load_table()
+    except (Bad, OSError) as e:
+        say("table: %s" % e)
+        if not dry:
+            ring(
+                st, {"table": "CI-SCALER table unreadable, no runner is started or stopped: %s" % e}
+            )
+            save(st)
+        return False
+    live = cfg["switch"].get("live", False) and not dry
+    try:
+        if not dry and st.get("parked"):
+            unpark(st)
+        with concurrent.futures.ThreadPoolExecutor(8) as ex:
+            probes = {m: ex.submit(probe, cfg, m) for m in cfg["machines"]}
+            jobs, runners = ask_github(cfg)
+            seen = {
+                "jobs": jobs,
+                "runners": runners,
+                "machines": {m: p.result() for m, p in probes.items()},
+            }
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+        say("GitHub gave no full answer, nothing is changed: %s" % e)
+        return False
+    acts, alarms, notes = decide(cfg, seen, st, time.time())
+    for n in notes:
+        say(n)
+    armed = {}
+    if live:
+        up = [m for m, v in seen["machines"].items() if v]
+        with concurrent.futures.ThreadPoolExecutor(4) as ex:
+            armed = dict(zip(up, ex.map(lambda m: arm(cfg, m), up)))
+    for a in acts:
+        what = " ".join(str(x) for x in a)
+        if not live:
+            say("would " + what)
+            continue
+        if a[0] in ("proofs", "card") and not cfg["switch"].get("giveway", False):
+            say("switch giveway is 0, would " + what)
+            continue
+        if a[0] == "stop" and not armed.get(a[1].split(":")[0]):
+            say("not stopped, no dead-man timer: " + what)
+            continue
+        try:
+            say("%s -> %s" % (what, act(cfg, a, seen, st)))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            say("%s -> FAILED %s" % (what, e))
+    for t in alarms.values():
+        say("ALARM " + t)
+    if not dry:
+        ring(st, alarms)
+        save(st)
+        with open(BEAT, "w", encoding="utf-8") as f:
+            f.write("%d\n" % time.time())
+    return True
+
+
+def red():
+    out = []
+    try:
+        with open(RED, encoding="utf-8") as f:
+            out += f.read().splitlines()
+    except OSError:
+        pass
+    try:
+        with open(BEAT, encoding="utf-8") as f:
+            age = time.time() - float(f.read())
+        if age > DEAD:
+            out.append(
+                "CI-SCALER silent for %.0f min; the machines run all their runners meanwhile"
+                % (age / 60)
+            )
+    except (OSError, ValueError):
+        out.append("CI-SCALER has never run")
+    print("\n".join(out) or "ok")
+    return 1 if out else 0
+
+
+def notify(msg):
+    path = os.environ.get("NOTIFY_SOCKET")
+    if path:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect("\0" + path[1:] if path[0] == "@" else path)
+            s.sendall(msg.encode())
+
+
+def pause():
+    try:
+        left = gh("rate_limit")["resources"]["core"]["remaining"]
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        left = 5000
+    return EVERY if left > 800 else EVERY * 4
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--red"]:
+        return red()
+    if args == ["--once", "--dry-run"] or args == ["--dry-run"]:
+        return 0 if one_pass(dry=True) else 1
+    if args not in (["--once"], ["--loop"]):
+        print(__doc__)
+        return 2
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    lock = open(STATE + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another ci-scaler runs")
+        return 1
+    if args == ["--once"]:
+        return 0 if one_pass() else 1
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    notify("READY=1")
+    while True:
+        t = time.time()
+        one_pass()
+        notify("WATCHDOG=1")
+        time.sleep(max(1, pause() - (time.time() - t)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

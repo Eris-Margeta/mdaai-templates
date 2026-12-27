@@ -1,0 +1,33 @@
+# Paths that always need a good judge review before they land, also in a repository whose row in FLOW.tsv says "fast".
+# repository path as in FLOW.tsv, or * for all<TAB>path (no "/" = that file name in any folder; ** = any folders)
+# Files marked in JUDGE-TIERS.tsv and UI-FILES.tsv count too. A broken row makes every card strict.
+# Keep here: the gates, the rules, everything that lands, pushes, publishes, deploys or stops work.
+/opt/mdaai/hq	bin/gate/**
+/opt/mdaai/hq	ops/git-hooks/**
+/opt/mdaai/hq	state/rules/**
+/opt/mdaai/hq	.claude/**
+/opt/mdaai/hq	CLAUDE.md
+/opt/mdaai/hq	bin/mode
+/opt/mdaai/hq	bin/main-ops/autoland
+/opt/mdaai/hq	bin/main-ops/autoland_*.py
+/opt/mdaai/hq	bin/main-ops/lander
+/opt/mdaai/hq	bin/main-ops/land-*
+/opt/mdaai/hq	bin/main-ops/main-land
+/opt/mdaai/hq	bin/main-ops/cardgate*
+/opt/mdaai/hq	bin/main-ops/cutgate.py
+/opt/mdaai/hq	bin/main-ops/judge_tier.py
+/opt/mdaai/hq	bin/main-ops/judge-*
+/opt/mdaai/hq	bin/main-ops/ci-local
+/opt/mdaai/hq	bin/main-ops/ci_local_*.py
+/opt/mdaai/hq	bin/main-ops/claude-worker.sh
+/opt/mdaai/hq	bin/main-ops/bg
+/opt/mdaai/hq	bin/main-ops/ui-gate
+/opt/mdaai/hq	bin/main-ops/ship
+/opt/mdaai/hq	bin/main-ops/gc
+/opt/mdaai/hq	bin/main-ops/gc_plugins/**
+/opt/mdaai/hq	bin/main-ops/wt-reap
+/opt/mdaai/hq	bin/main-ops/*push*
+/opt/mdaai/hq	bin/main-ops/*prune*
+/opt/mdaai/hq	setup/**
+*	.github/workflows/**
+*	*.env

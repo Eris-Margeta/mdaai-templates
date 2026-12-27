@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+# orders: Every message of the user is an open row until done with a proof or dropped with a reason.
+"""orders: every message of the owner is an open row until it is done with a proof or dropped in the owner's words.
+
+  orders s <key|last> "demand" ["demand" ...] [--file <slug>]   split a message into numbered rows <key>.1, <key>.2 ...
+  orders s <key|last> none "<reason>" [--file <slug>]           nothing to do in it
+                             --file: also file the verbatim text through owner-order (time of the message)
+  orders link <row> <card>                                      this card works on the row
+  orders done <row> <proof>  proof = <repo folder>@<commit> | a file or picture | http(s)://link
+  orders drop <row> <key> "<words>"                             the owner took it back: these words stand in message <key>
+  orders open                                                   all open rows, oldest first: row, age, cards, text
+  orders unsorted                                               messages not split yet, with the command that cures each; rc 1
+  orders page                                                   writes private/main/OPEN-ORDERS.md: the open orders on one page
+  orders import <file>                                          the same events from a file (columns of the journal)
+  orders start <YYYY-MM-DD[ HH:MM]>                             make the journal once; older messages do not count
+
+Journal: private/chat/ORDERS.tsv = time, message key, row number, event, text; lines are only added.
+Messages: private/chat/LOG.tsv, written by bin/gate/owner-capture.py. Page: docs/ORDERS-REGISTER.md.
+rc: 0 good, 1 refused or something is unsorted, 2 wrong use, 3 a journal or log line cannot be read (named on stderr).
+Test hooks: MDAAI_ROOT, ORDERS_NOW ("YYYY-MM-DD HH:MM:SS").
+"""
+
+import fcntl
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import textwrap
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+ROOT = Path(os.environ.get("MDAAI_ROOT", "/opt/mdaai/hq"))
+CHAT = ROOT / "private/chat"
+JOURNAL, LOG = CHAT / "ORDERS.tsv", CHAT / "LOG.tsv"
+LOCAL_TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+STAMP = "%Y-%m-%d %H:%M:%S"
+HEAD = re.compile(r"# orders v1 start=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\b.*")
+KEY = re.compile(r"[0-9a-f]{12}")
+ROW = re.compile(r"([0-9a-f]{12})\.([1-9]\d{0,5})")
+CARD = re.compile(r"[A-Z]+\d{4}-[A-Z0-9][A-Z0-9-]*")
+COMMIT = re.compile(r"(/.*)@([0-9a-f]{7,40})")
+PAGE = "private/main/OPEN-ORDERS.md"
+PAGE_LINES, PAGE_WIDTH = 54, 92
+DEMAND_LINES = 2
+PLAIN = {
+    "CUT": ("not started", "the start"),
+    "LAUNCHED": ("running", "the end of the work"),
+    "HOLD": ("on hold", "the start"),
+    "DID-UNLANDED": ("finished, not landed", "the landing"),
+    "DIDNT": ("failed", "a new try"),
+    "DIDNT-STALE": ("failed", "a new try"),
+    "LOST": ("stopped without a result", "a new try"),
+    "OLD": ("not moved for days", "a new try"),
+    "ABANDONED-UNMERGED": ("given up, not landed", "the landing or a new card"),
+    "NOT-IN-LEDGER": ("not in the card list", "a card that exists"),
+    "LEDGER-UNREADABLE": ("state unknown, the card list cannot be read", "the state of the card"),
+    "LANDED": ("landed", ""),
+    "DONE": ("finished", ""),
+    "ABANDONED": ("given up", ""),
+    "SUPERSEDED": ("replaced by a newer card", ""),
+}
+EVENTS = ("row", "none", "filed", "link", "done", "drop")
+
+
+class Refused(Exception):
+    def __init__(self, why, rc=1):
+        super().__init__(why)
+        self.rc = rc
+
+
+def clean(text):
+    text = text.encode("utf-8", "replace").decode()
+    return " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", text).split())
+
+
+def now():
+    return os.environ.get("ORDERS_NOW") or datetime.now(LOCAL_TZ).strftime(STAMP)
+
+
+def is_stamp(text):
+    try:
+        return len(text) == 19 and text[10] == " " and bool(datetime.fromisoformat(text))
+    except ValueError:
+        return False
+
+
+def split_lines(data, name, bad):
+    for n, raw in enumerate(data.split(b"\n"), 1):
+        if raw:
+            try:
+                yield n, raw.decode("utf-8").split("\t")
+            except UnicodeDecodeError:
+                bad.append(f"{name}:{n} cannot be read: {raw[:120]!r}")
+
+
+class State:
+
+    def __init__(self):
+        self.start = ""
+        self.rows, self.none, self.top, self.seen, self.bad = {}, {}, {}, set(), []
+
+    def apply(self, when, key, num, event, text):
+        if not is_stamp(when):
+            return "no time"
+        if not KEY.fullmatch(key):
+            return "no message key"
+        if event not in EVENTS:
+            return f"unknown event {event!r}"
+        if not re.fullmatch(r"0|[1-9]\d{0,5}", num) or (num == "0") != (event in ("none", "filed")):
+            return "wrong row number"
+        if not text.strip():
+            return "no text"
+        if (key, num, event, text) in self.seen:
+            return None
+        n, name = int(num), f"{key}.{num}"
+        row = self.rows.get((key, n))
+        if event == "row":
+            if row:
+                return f"{name} is taken by another text"
+            self.rows[key, n] = {"at": when, "text": text, "cards": [], "end": None}
+            self.top[key] = max(n, self.top.get(key, 0))
+            self.none.pop(key, None)
+        elif event == "none":
+            if any(k == key for k, _ in self.rows):
+                return f"{key} has rows: close them with done or drop"
+            if key in self.none:
+                return f"{key} is already closed with none"
+            self.none[key] = text
+        elif event != "filed":
+            if not row:
+                return f"no row {name}"
+            if row["end"]:
+                return f"{name} is already closed: {row['end']}"
+            if event == "link":
+                if not CARD.fullmatch(text):
+                    return f"no card id: {text!r}"
+                row["cards"].append(text)
+            elif event == "done":
+                if not (text.startswith("/") or is_link(text)):
+                    return "done without a proof"
+                row["end"], row["done"] = f"done {text}", when
+            else:
+                if not re.fullmatch(r"[0-9a-f]{12} .*\w.*", text):
+                    return "drop without the owner's words"
+                row["end"] = f"dropped {text}"
+        self.seen.add((key, num, event, text))
+        return None
+
+
+def read_journal(fh):
+    st = State()
+    data = fh.read()
+    for n, f in split_lines(data, "ORDERS.tsv", st.bad):
+        if n == 1:
+            m = HEAD.fullmatch("\t".join(f))
+            if m:
+                st.start = m[1]
+                continue
+        if f[0].startswith("#"):
+            continue
+        why = f"{len(f)} columns, not 5" if len(f) != 5 else st.apply(*f)
+        if why:
+            st.bad.append(f"ORDERS.tsv:{n} {why}: {chr(9).join(f)[:160]!r}")
+            if len(f) > 2 and re.fullmatch(r"\d{1,6}", f[2]):
+                st.top[f[1]] = max(int(f[2]), st.top.get(f[1], 0))
+    if not st.start:
+        st.bad.insert(0, "ORDERS.tsv:1 has no head '# orders v1 start=...': every message counts")
+    return st, data
+
+
+def journal(write=False):
+    try:
+        fh = open(JOURNAL, "a+b" if write and JOURNAL.exists() else "rb")
+    except FileNotFoundError:
+        raise Refused(
+            f"no journal {JOURNAL}: make it once with: orders start <YYYY-MM-DD>", 3
+        ) from None
+    fcntl.flock(fh, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+    fh.seek(0)
+    return (fh, *read_journal(fh))
+
+
+def add(fh, data, events):
+    text = "".join("\t".join(e) + "\n" for e in events).encode()
+    if data and not data.endswith(b"\n"):
+        text = b"\n" + text
+    while text:
+        text = text[os.write(fh.fileno(), text) :]
+    os.fsync(fh.fileno())
+
+
+def messages(bad):
+    try:
+        fd = os.open(CHAT, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            data = LOG.read_bytes()
+        finally:
+            os.close(fd)
+    except OSError as e:
+        bad.append(f"LOG.tsv cannot be read: {e}")
+        return {}
+    out = {}
+    for n, f in split_lines(data, "LOG.tsv", bad):
+        if len(f) != 4 or not is_stamp(f[0]) or not KEY.fullmatch(f[2]):
+            bad.append(f"LOG.tsv:{n} is no message line: {chr(9).join(f)[:160]!r}")
+        elif f[2] not in out or f[0] > out[f[2]][0]:
+            out[f[2]] = (f[0], f[3])
+    return out
+
+
+def find_message(key, msgs, bad):
+    if key == "last":
+        if bad or not msgs:
+            raise Refused(
+                "LOG.tsv has a line that cannot be read, or none: name the key, not 'last'", 3
+            )
+        return max(reversed(msgs), key=lambda k: msgs[k][0])
+    if key not in msgs:
+        raise Refused(f"no message {key} in LOG.tsv")
+    return key
+
+
+def verbatim(key, when):
+    day = CHAT / f"{when[:10].replace('-', '')}.md"
+    try:
+        text = day.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"the text of {key} cannot be read: {e}", 3) from None
+    heads = list(
+        re.finditer(
+            r"^## \d\d\.\d\d \d\d:\d\d:\d\d local time \(.*, ([0-9a-f]{12})\)$", text, re.M
+        )
+    )
+    ends = [h.start() for h in heads] + [len(text)]
+    for n, h in enumerate(heads):
+        for end in ends[n + 1 :] if h[1] == key else ():
+            body = text[h.end() : end].strip()
+            if key in (
+                hashlib.sha1(b.encode()).hexdigest()[:12] for b in (body, f"{when}\0{body}")
+            ):
+                return body
+    raise Refused(f"the text of {key} in {day.name} is missing or was changed", 3)
+
+
+def is_link(text):
+    try:
+        u = urlsplit(text)
+        return (
+            u.scheme in ("http", "https")
+            and bool(u.hostname)
+            and not re.search(r"[\s\x00-\x1f]", text)
+        )
+    except ValueError:
+        return False
+
+
+def git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CEILING_DIRECTORIES=str(repo.parent), GIT_NO_LAZY_FETCH="1")
+    p = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, env=env, check=False
+    )
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def proof(text):
+    if is_link(text):
+        return text
+    path = Path(os.path.abspath(text)) if text.strip() else None
+    m = COMMIT.fullmatch(str(path)) if path else None
+    if m and not path.exists():
+        repo = Path(m[1]).resolve()
+        if not repo.is_dir() or git(repo, "rev-parse", "--git-dir") is None:
+            raise Refused(f"no git repo: {repo}")
+        sha = git(repo, "rev-parse", "--verify", "--quiet", m[2] + "^{commit}")
+        if not sha or not sha.startswith(m[2]):
+            raise Refused(f"no commit {m[2]} in {repo}")
+        return f"{repo}@{sha}"
+    if not path or not path.is_file():
+        raise Refused(
+            f"no proof: {text!r} is no <repo folder>@<commit>, no file that exists and no http(s) link"
+        )
+    if clean(str(path)) != str(path):
+        raise Refused(f"the file name has blanks that a line cannot hold: {text!r}")
+    try:
+        with path.open("rb") as fh:
+            words = fh.read(65536).strip()
+    except OSError as e:
+        raise Refused(f"the file cannot be read: {e}") from None
+    if not words:
+        raise Refused(f"the file is empty: {path}")
+    if all(re.match(rb"\s*(DID|DIDNT)\b|\s*$", ln) for ln in words.split(b"\n")):
+        raise Refused(f"{path} only says DID: that is a card's word, no proof")
+    return str(path)
+
+
+def owner_words(st, msgs, row_key, key, words):
+    if key not in msgs:
+        raise Refused(f"no message {key} in LOG.tsv")
+    words = clean(words)
+    if not re.search(r"\w", words):
+        raise Refused("drop needs the owner's words")
+    if row_key in msgs and msgs[key][0] < msgs[row_key][0]:
+        raise Refused(f"message {key} is older than the demand")
+    if not re.search(rf"(?<!\w){re.escape(words)}(?!\w)", clean(verbatim(key, msgs[key][0]))):
+        raise Refused(f"these words do not stand in message {key}: {words!r}")
+    return f"{key} {words}"
+
+
+def warn(bad):
+    for line in bad:
+        print(f"orders: BROKEN {line}", file=sys.stderr)
+
+
+def put(fh, st, data, events):
+    for e in events:
+        why = st.apply(*e)
+        if why:
+            raise Refused(why)
+    add(fh, data, events)
+    warn(st.bad)
+
+
+def cmd_start(args):
+    if len(args) != 1:
+        raise Refused("orders start <YYYY-MM-DD[ HH:MM]>", 2)
+    stamp = (args[0] + " 00:00:00")[:19] if len(args[0]) == 10 else args[0] + ":00"
+    if not is_stamp(stamp):
+        raise Refused(f"no date: {args[0]!r}", 2)
+    CHAT.mkdir(parents=True, exist_ok=True)
+    with open(JOURNAL, "a+b") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        if os.fstat(fh.fileno()).st_size:
+            raise Refused(f"{JOURNAL} is there already")
+        add(
+            fh,
+            b"",
+            [
+                (
+                    f"# orders v1 start={stamp} (time, message key, row number, event, text; lines are only added)",
+                )
+            ],
+        )
+    print(f"{JOURNAL} starts {stamp}")
+
+
+def cmd_s(args):
+    slug = None
+    if "--file" in args:
+        i = args.index("--file")
+        if i + 1 >= len(args):
+            raise Refused("--file needs a slug", 2)
+        slug = args[i + 1]
+        args = args[:i] + args[i + 2 :]
+    odd = [a for a in args if re.match(r"--?[a-z][\w-]*$", a)]
+    if len(args) < 2 or odd:
+        raise Refused(
+            f"unknown option {odd[0]}"
+            if odd
+            else 'orders s <key|last> "demand" ... or none "<reason>"',
+            2,
+        )
+    fh, st, data = journal(write=True)
+    bad = []
+    msgs = messages(bad)
+    warn(bad)
+    key = find_message(args[0], msgs, bad)
+    texts = [clean(a) for a in args[1:]]
+    at = now()
+    if texts[0].lower() == "none":
+        if len(texts) > 2:
+            raise Refused('orders s <key> none "<reason>": one reason in quotes', 2)
+        if len(texts) < 2 or not re.search(r"\w", texts[1]):
+            raise Refused("none needs a reason")
+        events = [(at, key, "0", "none", texts[1])]
+    else:
+        if not all(re.search(r"\w", t) for t in texts):
+            raise Refused("a demand is empty")
+        have = {r["text"] for (k, _), r in st.rows.items() if k == key}
+        twice = [t for n, t in enumerate(texts) if t in have or t in texts[:n]]
+        if twice:
+            raise Refused(f"{key} has this row already: {twice[0]!r}")
+        first = st.top.get(key, 0) + 1
+        events = [(at, key, str(n), "row", t) for n, t in enumerate(texts, first)]
+    if events[0][3] == "none" and (key in st.none or any(k == key for k, _ in st.rows)):
+        raise Refused(st.apply(*events[0]) or f"{key} is already closed with none")
+    if slug is not None:
+        when = msgs[key][0]
+        body = verbatim(key, when)
+        epoch = int(datetime.strptime(when, STAMP).replace(tzinfo=LOCAL_TZ).timestamp())
+        p = subprocess.run(
+            [str(Path(__file__).resolve().parent / "owner-order"), slug],
+            input=body + "\n",
+            capture_output=True,
+            text=True,
+            env={**os.environ, "MDAAI_ROOT": str(ROOT), "OO_NOW": str(epoch)},
+            check=False,
+        )
+        if p.returncode:
+            raise Refused(f"owner-order refused, nothing sorted: {clean(p.stderr)[-300:]}")
+        events.append((at, key, "0", "filed", clean(p.stdout)))
+    put(fh, st, data, events)
+    print(f"message {key} of {msgs[key][0]}: {msgs[key][1][:60]}")
+    for _, k, n, event, text in events:
+        print(f"{k}.{n}  {text}" if event == "row" else f"{event}  {text}")
+
+
+def cmd_row(event, args):
+    want = {"link": "<row> <card>", "done": "<row> <proof>", "drop": '<row> <key> "<words>"'}[event]
+    if len(args) != len(re.findall("<", want)):
+        raise Refused(f"orders {event} {want}", 2)
+    m = ROW.fullmatch(args[0])
+    if not m:
+        raise Refused(f"no row {args[0]!r}: a row is <key>.<number>")
+    text = args[1]
+    if event == "done":
+        text = proof(text)
+    fh, st, data = journal(write=True)
+    if event == "drop":
+        bad = []
+        msgs = messages(bad)
+        warn(bad)
+        text = owner_words(st, msgs, m[1], args[1], args[2])
+    row = st.rows.get((m[1], int(m[2])))
+    if event == "link" and row and not row["end"] and text in row["cards"]:
+        print(f"{args[0]} is linked to {text} already")
+        return
+    if row and row["end"]:
+        raise Refused(f"{args[0]} is already closed: {row['end']}")
+    put(fh, st, data, [(now(), m[1], m[2], event, text)])
+    print(f"{args[0]} {event} {text}")
+
+
+def cmd_import(args):
+    if len(args) != 1:
+        raise Refused("orders import <file>", 2)
+    src, bad = Path(args[0]), []
+    try:
+        lines = list(split_lines(src.read_bytes(), src.name, bad))
+    except OSError as e:
+        raise Refused(f"cannot read {src}: {e}") from None
+    fh, st, data = journal(write=True)
+    log_bad, new = [], []
+    msgs = messages(log_bad)
+    for n, f in lines:
+        if f[0].startswith("#"):
+            continue
+        try:
+            if len(f) != 5:
+                raise Refused(f"{len(f)} columns, not 5")
+            when, key, num, event, text = f
+            if (key, num, event, text) in st.seen:
+                continue
+            if key not in msgs:
+                raise Refused(f"no message {key} in LOG.tsv")
+            if event == "done":
+                text = proof(text)
+            elif event == "drop":
+                text = owner_words(st, msgs, key, *(text.split(" ", 1) + [""])[:2])
+            elif text != clean(text) or not re.search(r"\w", text):
+                raise Refused("the text is empty or not in one line")
+            if (key, num, event, text) in st.seen:
+                continue
+            why = st.apply(when, key, num, event, text)
+            if why:
+                raise Refused(why)
+            new.append((when, key, num, event, text))
+        except Refused as e:
+            bad.append(f"{src.name}:{n} {e}")
+    if bad:
+        raise Refused("nothing imported: " + "; ".join(bad))
+    if new:
+        add(fh, data, new)
+    warn(st.bad + log_bad)
+    print(f"{len(new)} events added")
+
+
+def card_states(cards):
+    if not cards:
+        return {}
+    try:
+        text = (ROOT / "state/cards/LEDGER.tsv").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return dict.fromkeys(cards, "LEDGER-UNREADABLE")
+    out = dict.fromkeys(cards, "NOT-IN-LEDGER")
+    for line in text.split("\n"):
+        f = line.split("\t", 2)
+        if len(f) > 1 and f[0] in out:
+            out[f[0]] = f[1]
+    return out
+
+
+def age(when, at):
+    m = int((datetime.strptime(at, STAMP) - datetime.strptime(when, STAMP)).total_seconds() // 60)
+    m = max(m, 0)
+    return f"{m // 1440}d{m // 60 % 24:02}h" if m >= 1440 else f"{m // 60}h{m % 60:02}m"
+
+
+def look():
+    _, st, _ = journal()
+    bad = list(st.bad)
+    msgs = messages(bad)
+    sorted_keys = {k for k, _ in st.rows} | set(st.none)
+    rest = sorted((w, k) for k, (w, _) in msgs.items() if w >= st.start and k not in sorted_keys)
+    return st, msgs, [k for _, k in rest], bad
+
+
+def cmd_open(args):
+    if args:
+        raise Refused("orders open takes nothing more", 2)
+    st, msgs, unsorted, bad = look()
+    at = now()
+    todo = {rk: r for rk, r in st.rows.items() if not r["end"]}
+    states = card_states({c for r in todo.values() for c in r["cards"]})
+    out = [(msgs[k][0], k, 0, "UNSORTED", msgs[k][1][:100]) for k in unsorted]
+    for (k, n), r in todo.items():
+        cards = ", ".join(f"{c} {states[c]}" for c in r["cards"]) or "no card"
+        out.append((msgs[k][0] if k in msgs else r["at"], k, n, cards, r["text"]))
+    for when, k, n, cards, text in sorted(out):
+        print(f"{k}{f'.{n}' if n else ''}  {age(when, at)}  {cards}  {text}")
+    print(
+        f"= {len(todo)} open rows, {len(unsorted)} unsorted messages"
+        + (f", {len(bad)} BROKEN LINES" if bad else "")
+    )
+    warn(bad)
+    return 3 if bad else 0
+
+
+def work(cards, states):
+    if not cards:
+        return "nobody yet", "a card, the proof"
+    plain = [(c, *PLAIN.get(states[c], (states[c].lower(), "the end of the work"))) for c in cards]
+    plain.sort(key=lambda c: not c[2])
+    who = ", ".join(f"{c} {word}" for c, word, _ in plain[:3])
+    if len(plain) > 3:
+        who += f" and {len(plain) - 3} more"
+    lack = list(dict.fromkeys(m for _, _, m in plain if m))
+    if not lack and not {"LANDED", "DONE"} & {states[c] for c in cards}:
+        lack = ["a new card"]
+    return who, ", ".join([*lack, "the proof"])
+
+
+def says(who, lack):
+    return f"{who}, proof missing" if lack == "the proof" else f"{who}; missing: {lack}"
+
+
+def overview(at):
+    st, msgs, unsorted, bad = look()
+    todo = {rk: r for rk, r in st.rows.items() if not r["end"]}
+    states = card_states({c for r in todo.values() for c in r["cards"]})
+    day = (datetime.strptime(at, STAMP) - timedelta(days=1)).strftime(STAMP)
+    rows = sorted(
+        (msgs[k][0] if k in msgs else r["at"], k, n, *work(r["cards"], states), r["text"])
+        for (k, n), r in todo.items()
+    )
+    return {
+        "at": at,
+        "open": rows,
+        "unsorted": [(msgs[k][0], k, msgs[k][1]) for k in unsorted],
+        "done": sum(r.get("done", "") > day for r in st.rows.values()),
+        "bad": bad,
+    }
+
+
+def day(when):
+    return f"{when[8:10]}.{when[5:7]} {when[11:16]}"
+
+
+def fold(text, first, most=None):
+    return textwrap.wrap(
+        text,
+        PAGE_WIDTH,
+        initial_indent=first,
+        subsequent_indent="    ",
+        max_lines=most,
+        placeholder=" …",
+    )
+
+
+def page_text(view):
+    at, rows, rest = view["at"], view["open"], view["unsorted"]
+    top = [f"# Open orders, {day(at)}", ""]
+    top += [
+        f"Open: {len(rows)} | Done in the last 24 hours: {view['done']} | Unsorted: {len(rest)}"
+    ]
+    if view["bad"]:
+        top += fold(
+            f"Unreadable lines of the register: {len(view['bad'])}. Orders may be missing here; "
+            "bin/main-ops/orders open names the lines.",
+            "",
+        )
+    if rest:
+        top += fold(
+            f"Unsorted = messages not split into orders yet; the oldest is from {day(rest[0][0])}.",
+            "",
+        )
+    top += ["", "Oldest first:" if rows else "No open order.", ""]
+    body, shown = [], 0
+    for n, (when, _, _, who, lack, text) in enumerate(rows, 1):
+        one = fold(text, f"{n}. ", DEMAND_LINES)
+        one += fold(f"since {day(when)} ({age(when, at)}); {says(who, lack)}", "    ", 2)
+        if len(top) + len(body) + len(one) + 2 > PAGE_LINES:
+            break
+        body += one
+        shown = n
+    if shown < len(rows):
+        body += [
+            "",
+            f"+{len(rows) - shown} newer open orders are not on this page: bin/main-ops/orders open",
+        ]
+    return "\n".join(top + body).rstrip("\n") + "\n"
+
+
+def page_unreadable(at, why):
+    return (
+        f"# Open orders, {day(at)}\n\nThe register of orders cannot be read, so the open orders are not known. "
+        f"This is no empty list.\n\nReason: {clean(why)[:600]}\n"
+    )
+
+
+def save_page(text):
+    path = ROOT / PAGE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8", opener=lambda p, f: os.open(p, f, 0o600)) as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def cmd_page(args):
+    if args:
+        raise Refused("orders page takes nothing more", 2)
+    at = now()
+    try:
+        view = overview(at)
+    except (Refused, OSError) as e:
+        save_page(page_unreadable(at, str(e)))
+        raise
+    save_page(page_text(view))
+    print(
+        f"{ROOT / PAGE}: {len(view['open'])} open, {view['done']} done in 24 h, {len(view['unsorted'])} unsorted"
+    )
+    warn(view["bad"])
+    return 3 if view["bad"] else 0
+
+
+def cmd_unsorted(args):
+    if args:
+        raise Refused("orders unsorted takes nothing more", 2)
+    _, msgs, unsorted, bad = look()
+    for k in unsorted:
+        print(f'bin/main-ops/orders s {k} "demand" ...   # {msgs[k][0][5:16]} {msgs[k][1][:80]}')
+    warn(bad)
+    return 3 if bad else int(bool(unsorted))
+
+
+def main(args):
+    if "--help" in args or args[:1] == ["-h"]:
+        print(__doc__.strip())
+        return 0
+    cmds = {
+        "start": cmd_start,
+        "s": cmd_s,
+        "import": cmd_import,
+        "open": cmd_open,
+        "unsorted": cmd_unsorted,
+        "page": cmd_page,
+    }
+    word = args[0] if args else ""
+    if word in ("link", "done", "drop"):
+        return cmd_row(word, args[1:])
+    if word not in cmds:
+        raise Refused(f"unknown word {word!r}; see: orders --help", 2)
+    return cmds[word](args[1:])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]) or 0)
+    except Refused as e:
+        print(f"orders: {e}", file=sys.stderr)
+        sys.exit(e.rc)
+    except OSError as e:
+        print(f"orders: {e}", file=sys.stderr)
+        sys.exit(3)

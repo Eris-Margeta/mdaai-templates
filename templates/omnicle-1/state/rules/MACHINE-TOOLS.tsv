@@ -1,0 +1,9 @@
+# The tools every machine must have, in the version your projects ask for. Read by bin/main-ops/machines-ready.
+# Exactly 4 columns, TAB between them. No row = nothing is checked.
+# kind      a word for the kind of work, e.g. web, server, browser
+# tool      node | bun | rust | postgres | zig | zsh | chromium
+# file      where the version stands: an absolute path, or one that begins with ~
+# pattern   regular expression around it; <version> stands for the number
+# kind	tool	file	pattern
+# web	node	/opt/mdaai/work/my-app/.node-version	\Av?<version>\s*\Z
+# rust	rust	/opt/mdaai/work/my-app/rust-toolchain.toml	(?m)^channel = "<version>

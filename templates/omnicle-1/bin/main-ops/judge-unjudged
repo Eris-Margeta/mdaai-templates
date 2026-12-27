@@ -1,0 +1,8 @@
+#!/bin/bash
+# judge-unjudged: starts a review for each card with a given prefix that has not been reviewed yet.
+# Run by hand or by the review loop, so that no finished card is left without a review.
+cd /opt/mdaai/hq || exit 1
+for id in $(bin/main-ops/unjudged "${1:?prefix}"); do
+  bin/main-ops/judge-card.sh "$id" "cd /opt/mdaai/work/worktrees/$id && grep -A2 -m1 '^CHECK' /opt/mdaai/hq/state/jobs/prompts/src/$id.md" \
+    "run the CHECK yourself if node_modules exist (else say NOT VERIFIED); tests meaningful; production fixes are real bugs proven by tests; no safety or permission check weakened; files outside CHANGE named with WHY (EXCEPTION: registering or classifying the card's OWN new files/imports in exampledb scripts/verify-policy.json is IN scope, the land boundary gate requires it: never BAD for that); no secrets/PII in logs or repo; any NEW third-party import (Python/npm/crate) used by tests or tools must be installed by the CI workflow that runs it, else BAD" 2>&1 | tail -1
+done

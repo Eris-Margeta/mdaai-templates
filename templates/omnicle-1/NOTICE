@@ -1,4 +1,14 @@
-Copyright 2026 the Omnicle template contributors
+MDAAI template
+Copyright 2026 the MDAAI template contributors
 
-The template text is offered under the Apache License 2.0 (see LICENSE), consistent with the MDAAI template family.
-An adopting company owns the content it writes into its own copy; this notice covers the template text only.
+Offered under the Apache License 2.0 (see LICENSE).
+
+The files below forms/ come unchanged from version 0.1 of this template, which
+was published as "Omnicle template" under the same licence.
+
+The tools holy-time-is-money, holy-garbage-collection and holy-trinity-testing
+are not part of this repository. The setup tool clones them from their own
+repositories; each carries its own licence.
+
+You own what you write into your own copy: setup.toml, private/, your rules,
+your filled forms. This notice covers the template only.

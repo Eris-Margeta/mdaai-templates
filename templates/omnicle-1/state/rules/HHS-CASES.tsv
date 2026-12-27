@@ -1,0 +1,8 @@
+# Test cases of `bin/main-ops/hhs test`: does the search in your rules find the rule before you have to repeat it?
+# Every time you had to say something twice, add a line. 3 columns and a note, a TAB between:
+#   time you said it (dd.mm hh:mm)
+#   the situation in a few words, as a session would ask
+#   rules:<text that must stand in one of the first five hits>, or "-" when no rule covers it yet
+#   note
+# Without a line the command answers that the file holds no case. Example:
+# 05.01 09:30	may I stop the process by its name	rules:kill	asked again although a rule exists

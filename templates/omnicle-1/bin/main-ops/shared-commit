@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+# shared-commit: lets several workers share one worktree, each committing only its own files.
+# Called by workers to claim, build and commit, and by the launchers and gates.
+# Without it, one worker could commit or overwrite the unfinished work of another.
+"""shared-commit: file-disjoint cards work in ONE worktree; each commits only its own paths.
+
+  shared-commit <ID> "<message>" [-- <path>...]     commit the card's own dirty paths (or the named ones)
+  shared-commit --claim <ID> <path>...              claim more files before writing them
+  shared-commit --build <ID> <tool> -- <cmd>...     one build at a time per tree and tool; a waiter reuses an identical build
+  shared-commit --log <tree|ID>                     the exact commits per card (ledger)
+  shared-commit --status <tree>                     cards, modes, state of the group
+  shared-commit --settle <tree> [--accept <ID>...]  MAIN: land a held group although <ID> is red / commits are unlisted ("-")
+ used by the launchers, gates and the board:
+  --join <ID> <brief> <cwd> [lane] | --finish <ID> DID|DIDNT | --salvage <ID> <cwd> [why] (rc 9 = tree not shared) | --reap
+
+Where "one tree = one card" was assumed, and what handles it in a shared tree:
+  salvage at a limit      board (worker_telemetry.wip_commit), extlane-worker TERM trap -> --salvage: own paths only
+  own-check, stale-base   cardgate_lane.post: the card's diff = its ledger commits' files, not the whole branch
+  git status = all done   --finish commits the card's own leftovers; files of others are neither read as dirty nor touched
+  autoland (card/<ID>)    <tree>.hold + <card>.hold until every card is finished; then ONE landing of card/<tree>
+  clean-up at the end     `git worktree lock` while the group is open (worktree remove --force refuses a locked tree)
+  bg units                named per card already (mdaai-bg-<ID>-*); a card with a running bg unit is not reaped
+  claims                  cardgate per card; the group's landing is exempt from its own members' claims
+State: state/shared-wt/<tree>.json + <tree>.commits.tsv (ts, tree, card, sha, kind, subject). Never deletes or resets a file."""
+
+import contextlib
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("SHARED_WT_ROOT", "/opt/mdaai/hq"))
+DIR = Path(os.environ.get("SHARED_WT_DIR", str(ROOT / "state/shared-wt")))
+WTBASE = Path(os.environ.get("WORKTREES_ROOT", "/opt/mdaai/work/worktrees"))
+WORKERS = ROOT / "state/workers"
+HOLDS = ROOT / "state/autoland"
+MAX_WRITERS = 4
+GRACE = 180
+LOCK_WAIT = float(os.environ.get("SHARED_WT_LOCK_WAIT", "300"))
+GENERATED = re.compile(
+    r"(^|/)(spec/build(/|$)|db-model\.json$|pnpm-lock\.yaml$|package-lock\.json$|yarn\.lock$|bun\.lockb?$"
+    r"|Cargo\.lock$|Podfile\.lock$|Package\.resolved$|gradle\.lockfile$)"
+)
+ALONE = re.compile(r"(^|/)(migrations?|contracts?)(/|$|\*)|(^|/)spec/openapi")
+TRAILER = re.compile(r"(?mi)^\s*(co-authored-by:|claude-session:|.*generated with\b)")
+
+
+def now():
+    return time.strftime("%F %T")
+
+
+def git(top, *a, inp=None, env=None):
+    e = dict(os.environ, GIT_LITERAL_PATHSPECS="1", **(env or {}))
+    r = subprocess.run(["git", "-C", str(top), *a], capture_output=True, input=inp, env=e)
+    return (
+        r.returncode,
+        r.stdout.decode(errors="surrogateescape"),
+        r.stderr.decode(errors="replace"),
+    )
+
+
+def lit(p):
+    m = re.search(r"[*?\[]", p)
+    return p[: m.start()] if m else None
+
+
+def rx(p):
+    out, i = "", 0
+    while i < len(p):
+        if p.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif p.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif p[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif p[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(p[i]), i + 1
+    return re.compile(out + r"(?:/.*)?\Z", re.S)
+
+
+def owns(files, path):
+    path = path.rstrip("/")
+    return any(
+        (path == f or path.startswith(f + "/")) if lit(f) is None else bool(rx(f).match(path))
+        for f in files
+    )
+
+
+def meet(a, b):
+    la, lb = lit(a), lit(b)
+    if la is None and lb is None:
+        return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+    if la is not None and lb is not None:
+        return la.startswith(lb) or lb.startswith(la)
+    if la is None:
+        a, b, lb = b, a, la
+        la = lit(a)
+    return bool(rx(a).match(b)) or la.startswith(b + "/") or fnmatch.fnmatch(b, a)
+
+
+def norm(tok, top):
+    tok = tok.strip("`'\";()")
+    for pre in (str(top) + "/", "/opt/mdaai/hq/"):
+        if tok.startswith(pre):
+            tok = tok[len(pre) :]
+    while tok.startswith("./"):
+        tok = tok[2:]
+    return tok.rstrip("/")
+
+
+def brief_files(text, top, keys="FILES|NEW|TESTFILES"):
+    out = []
+    for m in re.finditer(r"(?m)^\s*(?:%s):(.*)$" % keys, text):
+        for t in re.split(r"[,\s]+", m.group(1)):
+            t = norm(t, top)
+            if t and ("/" in t or "." in t.strip(".") or "*" in t):
+                out.append(t)
+    return list(dict.fromkeys(out))
+
+
+def mode_of(text, top):
+    f = [t for t in brief_files(text, top, "FILES") if not t.startswith("state/")]
+    return "write" if f else "read"
+
+
+def tree_of(cwd):
+    base, p = Path(os.path.realpath(WTBASE)), Path(os.path.realpath(cwd))
+    if base in p.parents:
+        name = p.relative_to(base).parts[0]
+        return name, base / name
+    return None, None
+
+
+def load(tree):
+    try:
+        return json.loads((DIR / (tree + ".json")).read_text())
+    except FileNotFoundError:
+        return None
+
+
+def save(reg):
+    DIR.mkdir(parents=True, exist_ok=True)
+    p = DIR / (reg["tree"] + ".json")
+    t = p.with_suffix(".tmp%d" % os.getpid())
+    t.write_text(json.dumps(reg, indent=1) + "\n")
+    t.replace(p)
+
+
+@contextlib.contextmanager
+def locked(name):
+    DIR.mkdir(parents=True, exist_ok=True)
+    with open(DIR / (name + ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def regs():
+    return [r for r in (load(p.stem) for p in sorted(DIR.glob("*.json"))) if r]
+
+
+def find(cid):
+    c = [r for r in regs() if cid in r["cards"] and r["state"] in ("open", "held")]
+    return c[0] if c else None
+
+
+def is_open(reg):
+    return bool(reg) and reg["state"] in ("open", "held")
+
+
+def ledger(tree):
+    try:
+        rows = (DIR / (tree + ".commits.tsv")).read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    return [r.split("\t") for r in rows if r.count("\t") >= 5]
+
+
+def record(tree, card, sha, kind, subj):
+    with open(DIR / (tree + ".commits.tsv"), "a") as f:
+        f.write("\t".join([now(), tree, card, sha, kind, re.sub(r"\s+", " ", subj)[:120]]) + "\n")
+
+
+def card_shas(tree, card):
+    return [r[3] for r in ledger(tree) if r[2] == card]
+
+
+def card_changed(reg, card):
+    out = set()
+    for s in card_shas(reg["tree"], card):
+        rc, o, e = git(
+            reg["path"],
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "-r",
+            "-z",
+            s,
+        )
+        if rc:
+            raise RuntimeError(
+                "ledger commit %s of %s is unreadable: %s" % (s[:9], card, e.strip()[:120])
+            )
+        out.update(x for x in o.split("\0") if x)
+    return out
+
+
+def live(reg, but=None, write=False):
+    return {
+        c: v
+        for c, v in reg["cards"].items()
+        if v["status"] == "live" and c != but and (not write or v["mode"] == "write")
+    }
+
+
+def hold(cid, why):
+    HOLDS.mkdir(parents=True, exist_ok=True)
+    p = HOLDS / (cid + ".hold")
+    if not p.exists() or p.read_text().startswith("shared-wt"):
+        p.write_text("shared-wt " + why + "\n")
+
+
+def unhold(cid):
+    p = HOLDS / (cid + ".hold")
+    if p.exists() and p.read_text().startswith("shared-wt"):
+        p.unlink()
+
+
+def inbox(tree, msg):
+    p = ROOT / "state/inbox/inbox.tsv"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a") as f:
+        f.write(
+            "\t".join([now(), "shared-wt", tree, "ALARM", "-", msg, str(DIR / (tree + ".json"))])
+            + "\n"
+        )
+
+
+def unit_alive(cid):
+    fake = os.environ.get("SHARED_WT_UNITS")
+    if fake:
+        return cid in Path(fake).read_text().split()
+    for u in ("mdaai-w-" + cid, "mdaai-wr-" + cid):
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", u + ".service"], capture_output=True, text=True
+        )
+        if r.stdout.strip() not in ("inactive", "failed"):
+            return True
+    r = subprocess.run(
+        [
+            "systemctl",
+            "--user",
+            "list-units",
+            "--plain",
+            "--no-legend",
+            "--state=active,activating",
+            "mdaai-bg-%s-*" % cid,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return r.returncode != 0 or bool(r.stdout.strip())
+
+
+def result(cid, since=0):
+    p = WORKERS / (cid + ".result")
+    try:
+        return p.read_text(errors="replace").strip() if p.stat().st_mtime >= since else ""
+    except OSError:
+        return ""
+
+
+def autoland_busy(tree):
+    try:
+        return json.loads((HOLDS / (tree + ".json")).read_text()).get("step") != "done"
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def dirty(top):
+    rc, o, e = git(
+        top, "--no-optional-locks", "status", "--porcelain", "--no-renames", "-z", "-uall"
+    )
+    if rc:
+        raise RuntimeError("git status failed: " + e.strip()[:200])
+    return {x[3:]: x[:2] for x in o.split("\0") if x}
+
+
+def wait_index(top):
+    _, d, _ = git(top, "rev-parse", "--absolute-git-dir")
+    p, t0 = Path(d.strip()) / "index.lock", time.time()
+    while p.exists():
+        if time.time() - t0 > LOCK_WAIT:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def commit_paths(reg, cid, paths, msg, kind, verify=True):
+    top = reg["path"]
+    _, gd, _ = git(top, "rev-parse", "--absolute-git-dir")
+    if any(
+        (Path(gd.strip()) / x).exists()
+        for x in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
+    ):
+        return "", "a merge/rebase is open in the tree"
+    st = dirty(top)
+    new = "\0".join(p for p in paths if st.get(p) == "??").encode(errors="surrogateescape")
+    spec = "\0".join(paths).encode(errors="surrogateescape")
+    frm = ("--pathspec-from-file=-", "--pathspec-file-nul")
+    _, old, _ = git(top, "rev-parse", "HEAD")
+    err = ""
+    t0 = time.time()
+    while True:
+        if not wait_index(top):
+            err = "index.lock held longer than %ds" % LOCK_WAIT
+            break
+        rc, err = 0, ""
+        if new:
+            rc, _, err = git(top, "add", *frm, inp=new)
+        if not rc:
+            rc, o, err = git(
+                top,
+                "commit",
+                "-q",
+                *([] if verify else ["--no-verify"]),
+                "-m",
+                msg,
+                "--only",
+                *frm,
+                inp=spec,
+            )
+            err = err or o
+        if not rc or "index.lock" not in err or time.time() - t0 > LOCK_WAIT:
+            break
+        time.sleep(0.2)
+    _, sha, _ = git(top, "rev-parse", "HEAD")
+    sha = sha.strip()
+    if sha == old.strip():
+        if new:
+            git(top, "reset", "-q", *frm, inp=new)
+        return "", (err.strip() or "no commit was made")[:300]
+    record(reg["tree"], cid, sha, kind, msg)
+    git(top, "reset", "-q", *frm, inp=spec)
+    _, o, _ = git(
+        top, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha
+    )
+    extra = [x for x in o.split("\0") if x and x not in paths]
+    if extra:
+        inbox(
+            reg["tree"],
+            "commit %s of %s carries paths a git hook added: %s"
+            % (sha[:9], cid, " ".join(extra[:5])),
+        )
+        return sha, "a git hook added paths that are not in this commit's list: " + " ".join(
+            extra[:5]
+        )
+    return sha, ""
+
+
+def own_dirty(reg, cid):
+    files = reg["cards"][cid]["files"]
+    others = [f for v in live(reg, cid, True).values() for f in v["files"]]
+    return sorted(p for p in dirty(reg["path"]) if owns(files, p) and not owns(others, p))
+
+
+def salvage(reg, cid, why):
+    if reg["cards"].get(cid, {}).get("mode") != "write":
+        return "clean:" + reg["branch"]
+    paths = own_dirty(reg, cid)
+    if not paths:
+        return "clean:" + reg["branch"]
+    sha, err = commit_paths(
+        reg, cid, paths, "wip: salvage %s (%s)" % (cid, why), "salvage", verify=False
+    )
+    return "wip:%s@%s" % (reg["branch"], sha[:9]) if sha else "commit-failed:" + err[:120]
+
+
+def cmd_commit(cid, msg, paths):
+    me = os.environ.get("MDAAI_WORKER_ID")
+    if me and me != cid:
+        return refuse(cid, "worker %s cannot commit for %s" % (me, cid))
+    if TRAILER.search(msg):
+        return refuse(cid, "no AI/attribution trailers in the message")
+    reg = find(cid)
+    if not reg:
+        return refuse(cid, "is not a card of an open shared tree; use plain git commit")
+    with locked(reg["tree"]):
+        reg = load(reg["tree"])
+        c = reg["cards"][cid]
+        if c["mode"] != "write" or c["status"] != "live":
+            return refuse(
+                cid, "is %s/%s in %s and cannot commit" % (c["mode"], c["status"], reg["tree"])
+            )
+        st = dirty(reg["path"])
+        if paths:
+            want = []
+            for p in paths:
+                q = norm(os.path.abspath(p) if not p.startswith("/") else p, reg["path"])
+                if q.startswith("/"):
+                    return refuse(cid, "%s is outside the tree" % p)
+                for o, v in live(reg, cid, True).items():
+                    if owns(v["files"], q) or any(meet(f, q) for f in v["files"]):
+                        return refuse(cid, "%s belongs to %s" % (q, o))
+                if not owns(c["files"], q):
+                    return refuse(
+                        cid, "%s is not claimed: shared-commit --claim %s %s" % (q, cid, q)
+                    )
+                want += [d for d in st if d == q or d.startswith(q + "/")]
+            want = sorted(set(want))
+        else:
+            want = own_dirty(reg, cid)
+        if not want:
+            print("shared-commit: nothing of %s to commit" % cid)
+            return 4
+        sha, err = commit_paths(reg, cid, want, msg, "commit")
+        if err:
+            print(
+                "shared-commit: %s%s"
+                % ("FAILED " if not sha else "committed %s BUT " % sha[:9], err),
+                file=sys.stderr,
+            )
+            return 1 if not sha else 6
+    print("COMMITTED %s %s %d file(s)" % (cid, sha[:9], len(want)))
+    return 0
+
+
+def refuse(cid, msg):
+    print("REFUSED %s WHY:SHARED-WT %s" % (cid, msg))
+    return 5
+
+
+def clash(reg, cid, files):
+    for o, v in live(reg, cid, True).items():
+        for a in files:
+            for b in v["files"]:
+                if meet(a, b):
+                    return "%s overlaps %s of %s" % (a, b, o)
+    return ""
+
+
+def base_commits(top):
+    for ref in ("upstream/develop", "origin/develop", "origin/main"):
+        if not git(top, "rev-parse", "-q", "--verify", "refs/remotes/" + ref)[0]:
+            break
+    else:
+        ref = next(
+            (
+                b
+                for b in ("develop", "main", "master")
+                if not git(top, "rev-parse", "-q", "--verify", "refs/heads/" + b)[0]
+            ),
+            "",
+        )
+    rc, o, e = git(top, "rev-list", "--reverse", "HEAD", *(["^" + ref] if ref else []))
+    if rc:
+        raise RuntimeError("rev-list failed: " + e.strip()[:120])
+    return o.split()
+
+
+def new_reg(tree, top):
+    reg = {
+        "tree": tree,
+        "path": str(top),
+        "branch": "card/" + tree,
+        "state": "open",
+        "cards": {},
+        "created": now(),
+    }
+    b = WORKERS / (tree + ".brief.md")
+    own = b.is_file()
+    if own:
+        text = b.read_text(errors="replace")
+        alive, res = unit_alive(tree), result(tree)
+        if alive:
+            run = WORKERS / (tree + ".run.sh")
+            s = WORKERS / (tree + ".settings.json")
+            if run.is_file() and "extlane-bwrap" in run.read_text(errors="replace"):
+                return None, "the tree's own card %s runs on extlane (no guard hook)" % tree
+            if mode_of(text, top) == "write" and not (
+                s.is_file() and "shared-wt-guard" in s.read_text()
+            ):
+                return (
+                    None,
+                    "the tree's own card %s was started without the shared-tree guard" % tree,
+                )
+        reg["cards"][tree] = {
+            "mode": mode_of(text, top),
+            "files": brief_files(text, top),
+            "alone": is_alone(text, top),
+            "status": "live" if alive else "did" if res.startswith("DID ") else "didnt",
+            "joined": time.time(),
+        }
+    return reg, ""
+
+
+def is_alone(text, top):
+    return bool(re.search(r"(?mi)^\s*(BASE-CHANGE:|ROLE:.*\bmerge\b)", text)) or any(
+        ALONE.search(f)
+        for f in brief_files(text, top, "FILES|NEW")
+        if mode_of(text, top) == "write"
+    )
+
+
+def cmd_join(cid, brief, cwd, lane="claude"):
+    tree, top = tree_of(cwd)
+    if not tree:
+        return 0
+    text = Path(brief).read_text(errors="replace")
+    asked = bool(re.search(r"(?m)^SHARED-WT: %s(\s|$)" % re.escape(tree), text))
+    if not asked and not load(tree):
+        return 0
+    with locked(tree):
+        reg = load(tree)
+        if reg:
+            reap(reg)
+        if not asked and not is_open(reg):
+            return 0
+        if not asked and cid != tree:
+            if re.search(r"(?mi)^ROLE:.*\bjudge\b", text):
+                return 0
+            return refuse(
+                cid,
+                "tree %s is shared by %s; the brief needs `SHARED-WT: %s <reason>`"
+                % (tree, " ".join(reg["cards"]), tree),
+            )
+        if not is_open(reg):
+            if autoland_busy(tree):
+                return refuse(cid, "tree %s is landing" % tree)
+            pre = reg
+            reg, err = new_reg(tree, top)
+            if err:
+                return refuse(cid, err)
+            if pre:
+                reg["cards"] = {**pre["cards"], **reg["cards"]}
+        rc, br, _ = git(top, "symbolic-ref", "--short", "HEAD")
+        if rc or br.strip() != "card/" + tree:
+            return refuse(
+                cid, "tree %s is on %s, not card/%s" % (tree, br.strip() or "a detached HEAD", tree)
+            )
+        mode, files, alone = mode_of(text, top), brief_files(text, top), is_alone(text, top)
+        if lane == "extlane" and (mode == "write" or cid == tree):
+            return refuse(
+                cid,
+                "a writing card and the tree's own card need the Claude CLI lane (extlane has no guard hook)",
+            )
+        if mode == "write":
+            if cid != tree and not re.search(
+                r"(?m)^WORKTREE:.*\(branch card/%s[)\s;]" % re.escape(tree), text
+            ):
+                return refuse(
+                    cid,
+                    "brief line must read `WORKTREE: %s (branch card/%s)` (autoland lands the group by it)"
+                    % (top, tree),
+                )
+            if len(live(reg, cid, True)) >= MAX_WRITERS:
+                return refuse(cid, "tree %s already has %d writing cards" % (tree, MAX_WRITERS))
+            c = clash(reg, cid, files)
+            if c:
+                return refuse(cid, c)
+        others = live(reg, cid)
+        if alone and others:
+            return refuse(
+                cid,
+                "changes the base (merge/migration/contract) and needs the tree alone; live: "
+                + " ".join(others),
+            )
+        for o, v in others.items():
+            if v.get("alone"):
+                return refuse(cid, "%s changes the base and has the tree alone" % o)
+        known = {r[3] for r in ledger(tree)}
+        for s in base_commits(top):
+            if s not in known:
+                record(
+                    tree,
+                    tree if tree in reg["cards"] else "-",
+                    s,
+                    "pre",
+                    git(top, "log", "-1", "--format=%s", s)[1],
+                )
+        reg["cards"][cid] = {
+            "mode": mode,
+            "files": files,
+            "alone": alone,
+            "status": "live",
+            "joined": time.time(),
+        }
+        reg["state"] = "open"
+        save(reg)
+        for c in {tree, *reg["cards"]}:
+            hold(c, "group %s is open (bin/main-ops/shared-commit --status %s)" % (tree, tree))
+        git(top, "worktree", "lock", "--reason", "shared-wt group open", str(top))
+    print("SHARED-WT %s joined %s (%s, %d live)" % (cid, tree, mode, len(live(reg))))
+    return 0
+
+
+def cmd_claim(cid, paths):
+    me = os.environ.get("MDAAI_WORKER_ID")
+    if me and me != cid:
+        return refuse(cid, "worker %s cannot claim for %s" % (me, cid))
+    reg = find(cid)
+    if not reg:
+        return refuse(cid, "is not a card of an open shared tree")
+    with locked(reg["tree"]):
+        reg = load(reg["tree"])
+        c = reg["cards"][cid]
+        if c["mode"] != "write" or c["status"] != "live":
+            return refuse(cid, "is %s/%s and cannot claim" % (c["mode"], c["status"]))
+        add = [norm(p if p.startswith("/") else os.path.abspath(p), reg["path"]) for p in paths]
+        if any(p.startswith("/") or not p or p == "." or lit(p) == "" for p in add):
+            return refuse(cid, "claim files or subfolders inside the tree, not the whole tree")
+        bad = clash(reg, cid, add)
+        if bad:
+            return refuse(cid, bad)
+        if any(ALONE.search(p) for p in add) and live(reg, cid):
+            return refuse(cid, "a migration/contract needs the tree alone")
+        files = list(dict.fromkeys(c["files"] + add))
+        sys.path.insert(0, str(HERE))
+        import cardgate
+
+        if cardgate.is_product(reg["path"]):
+            r = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(HERE / "cardgate.py"),
+                    "claim",
+                    cid,
+                    "--lane",
+                    "claude",
+                    "--repo",
+                    reg["path"],
+                ]
+                + ["--files", ",".join(files), "--no-dedupe", "--status", "running"],
+                capture_output=True,
+                text=True,
+            )
+            if r.returncode:
+                print((r.stdout + r.stderr).strip())
+                return refuse(cid, "the claims gate said no")
+        c["files"] = files
+        save(reg)
+    print("CLAIMED %s %s" % (cid, " ".join(add)))
+    return 0
+
+
+def finish(reg, cid, status, why="finished"):
+    w = salvage(reg, cid, why)
+    reg["cards"][cid]["status"] = "did" if status == "DID" else "didnt"
+    if w.startswith("commit-failed"):
+        reg["cards"][cid]["leftover"] = w
+        inbox(reg["tree"], "%s: own files are still uncommitted: %s" % (cid, w))
+    else:
+        reg["cards"][cid].pop("leftover", None)
+    save(reg)
+    settle(reg)
+    return w
+
+
+def settle(reg, accept=()):
+    tree = reg["tree"]
+    if live(reg):
+        return
+    cards = reg["cards"]
+    done = [c for c, v in cards.items() if v["status"] == "did"]
+    bad = []
+    for c, v in cards.items():
+        if c in accept or v["mode"] != "write":
+            continue
+        if v.get("leftover"):
+            bad.append("%s left uncommitted files" % c)
+        n = len([r for r in ledger(tree) if r[2] == c and r[4] != "pre"])
+        if v["status"] == "didnt" and n and not any(d.startswith(c + "-") for d in done):
+            bad.append("%s is red with %d commit(s)" % (c, n))
+    known = {r[3] for r in ledger(tree)}
+    un = [s for s in base_commits(reg["path"]) if s not in known]
+    if un and "-" not in accept:
+        bad.append("%d commit(s) not in the ledger: %s" % (len(un), un[0][:9]))
+    if bad:
+        reg["state"] = "held"
+        save(reg)
+        msg = (
+            "HELD %s done: %s; %s -> fix round <card>-R2 in this tree, or shared-commit --settle %s --accept <card|->"
+            % (tree, " ".join(done) or "none", "; ".join(bad), tree)
+        )
+        hold(tree, msg)
+        inbox(tree, msg)
+        return
+    reg["state"] = "landing"
+    if any(cards[c]["mode"] == "write" for c in done):
+        group_brief(reg)
+    save(reg)
+    git(reg["path"], "worktree", "unlock", reg["path"])
+    for c in {tree, *cards}:
+        unhold(c)
+
+
+MARK = "\n## SHARED TREE GROUP (written by shared-commit)\n"
+
+
+def group_brief(reg):
+    tree = reg["tree"]
+    p = WORKERS / (tree + ".brief.md")
+    old = (
+        p.read_text(errors="replace")
+        if p.is_file()
+        else "# %s shared tree group\nREPO: %s\n" % (tree, reg["path"])
+    )
+    t = (
+        MARK
+        + "This branch carries several cards. Judge EACH card alone, against its own brief, by its own commits.\n"
+    )
+    for c, v in reg["cards"].items():
+        if v["mode"] != "write":
+            continue
+        shas = [r[3][:12] for r in ledger(tree) if r[2] == c]
+        t += (
+            "### %s: %s\nbrief: %s\nresult: %s\ncommits: %s\nshow: git -C %s show %s\nFILES: %s\n"
+            % (
+                c,
+                v["status"].upper(),
+                WORKERS / (c + ".brief.md"),
+                WORKERS / (c + ".result"),
+                " ".join(shas) or "none",
+                reg["path"],
+                " ".join(shas),
+                " ".join(v["files"]),
+            )
+        )
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp%d" % os.getpid())
+    tmp.write_text(old.split(MARK)[0].rstrip("\n") + "\n" + t)
+    tmp.replace(p)
+
+
+def reap(reg):
+    if not is_open(reg):
+        return
+    for c, v in list(live(reg).items()):
+        if time.time() - v["joined"] < float(
+            os.environ.get("SHARED_WT_GRACE", GRACE)
+        ) or unit_alive(c):
+            continue
+        res = result(c, v["joined"])
+        print(
+            "REAPED %s %s"
+            % (c, finish(reg, c, "DID" if res.startswith("DID ") else "DIDNT", "stopped"))
+        )
+
+
+def cmd_finish(cid, status, why="finished"):
+    reg = find(cid)
+    if not reg:
+        return 0
+    with locked(reg["tree"]):
+        reg = load(reg["tree"])
+        if is_open(reg) and reg["cards"][cid]["status"] == "live":
+            print(
+                "SHARED-WT %s %s %s group=%s"
+                % (cid, status, finish(reg, cid, status, why), reg["state"])
+            )
+    return 0
+
+
+def cmd_salvage(cid, cwd, why="stopped"):
+    tree, _ = tree_of(cwd)
+    if not tree or not is_open(load(tree)):
+        return 9
+    with locked(tree):
+        w = salvage(load(tree), cid, why)
+    print(w)
+    return 1 if w.startswith("commit-failed") else 0
+
+
+def cmd_build(cid, tool, cmd):
+    tree, top = tree_of(os.getcwd())
+    if not tree:
+        return refuse(cid, "--build runs inside the shared tree")
+
+    def key():
+        h = hashlib.sha256(json.dumps([os.path.realpath(os.getcwd()), cmd]).encode())
+        h.update(git(top, "rev-parse", "HEAD")[1].encode())
+        for p, s in sorted(dirty(top).items()):
+            h.update(("%s %s" % (s, p)).encode(errors="surrogateescape"))
+            f = Path(top) / p
+            if f.is_file():
+                h.update(hashlib.sha256(f.read_bytes()).digest())
+        return h.hexdigest()
+
+    t0, tool = time.time(), re.sub(r"[^A-Za-z0-9._-]", "_", tool)
+    stamp = DIR / ("%s.build-%s.ok" % (tree, tool))
+    with locked("%s.build-%s" % (tree, tool)):
+        k = key()
+        if stamp.is_file() and stamp.stat().st_mtime >= t0 and stamp.read_text() == k:
+            print("BUILD-REUSED %s %s: identical build finished while waiting" % (cid, tool))
+            return 0
+        rc = subprocess.run(cmd).returncode
+        if not rc and key() == k:
+            stamp.write_text(k)
+    return rc
+
+
+def cmd_log(x):
+    reg = load(x) or next((r for r in regs() if x in r["cards"]), None)
+    if not reg:
+        print("no shared tree or card " + x)
+        return 1
+    for r in ledger(reg["tree"]):
+        if x in (r[1], r[2]):
+            print("%s\t%s\t%s\t%s" % (r[2], r[3], r[4], r[5]))
+    return 0
+
+
+def main(a):
+    if len(a) < 1 or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 2
+    c, r = a[0], a[1:]
+    if c == "--join" and len(r) in (3, 4):
+        return cmd_join(*r)
+    if c == "--claim" and len(r) >= 2:
+        return cmd_claim(r[0], r[1:])
+    if c == "--finish" and len(r) in (2, 3):
+        return cmd_finish(*r)
+    if c == "--salvage" and len(r) in (2, 3):
+        return cmd_salvage(*r)
+    if c == "--build" and len(r) >= 4 and r[2] == "--":
+        return cmd_build(r[0], r[1], r[3:])
+    if c == "--log" and len(r) == 1:
+        return cmd_log(r[0])
+    if c == "--status" and len(r) == 1:
+        reg = load(r[0])
+        print(json.dumps(reg, indent=1) if reg else "not shared: " + r[0])
+        return 0 if reg else 1
+    if c == "--reap" and not r:
+        for g in regs():
+            if is_open(g):
+                with locked(g["tree"]):
+                    reap(load(g["tree"]))
+        return 0
+    if c == "--settle" and r and load(r[0]):
+        with locked(r[0]):
+            reg = load(r[0])
+            if live(reg):
+                return refuse(r[0], "still live: " + " ".join(live(reg)))
+            settle(reg, accept=r[2:] if r[1:2] == ["--accept"] else ())
+        print("GROUP %s %s" % (r[0], reg["state"]))
+        return 0 if reg["state"] == "landing" else 1
+    if not c.startswith("-") and r and (len(r) == 1 or (r[1] == "--" and len(r) > 2)):
+        return cmd_commit(c, r[0], r[2:])
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,12 @@
+#!ipxe
+echo
+echo This machine becomes @NAME@. No disk is written before the command on @CONTROLLER@ has said which one.
+echo
+kernel @HTTP@/linux auto=true priority=critical url=@HTTP@/preseed.cfg hostname=@NAME@ domain=lan locale=en_US.UTF-8 @CONSOLE@ --- quiet || goto failed
+initrd @HTTP@/initrd.gz || goto failed
+initrd @HTTP@/firmware.cpio.gz || echo no firmware archive, going on
+boot || goto failed
+:failed
+echo The installer did not start: the machine starts from its own disk in 10 s
+sleep 10
+exit 1

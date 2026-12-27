@@ -1,0 +1,11 @@
+[Unit]
+Description=MDAAI-HQ numbers of speed: judge the open trials, start the next
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=/opt/mdaai/hq
+# the steps of the day before come first; when they fail, no trial gets a verdict on that day
+ExecStartPre=-/bin/sh -c 'exec bin/main-ops/lost-time --steps "$$(date -d yesterday +%%F)"'
+ExecStart=/opt/mdaai/hq/bin/main-ops/speed-params daily
+TimeoutStartSec=15min

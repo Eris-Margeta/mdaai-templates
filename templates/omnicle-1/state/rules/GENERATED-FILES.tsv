@@ -1,0 +1,9 @@
+# Files that a command writes, such as lock files. Read by bin/main-ops/generated_files.py. 6 columns, none empty.
+# Cards may change such a file at the same time once `generated_files.py verify <repo>` proved that the landing writes it anew.
+# A project can hold its own list, with the first column left out, in a file at its root; the program names that file.
+#   repo     path of the main checkout          path   the file, from the root of the project
+#   command  writes the file, run at the root   tools  what decides its result, "," between: files of the project, ~/x or /x
+#   roads    <name>=<script that lands and runs the command>, "," between; "-" = none, such cards wait for each other
+#   step     the text of the command in that script; when the line changes, the proof is old
+# repo	path	command	tools	roads	step
+# /opt/mdaai/work/my-app	package-lock.json	npm install --package-lock-only	package.json	-	-

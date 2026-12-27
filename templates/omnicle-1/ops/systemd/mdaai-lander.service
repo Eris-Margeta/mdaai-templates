@@ -1,0 +1,5 @@
+[Unit]
+Description=mdaai lander (one good card per repository per pass, never pushes)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/mdaai/hq/bin/main-ops/lander

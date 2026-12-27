@@ -1,0 +1,8 @@
+#!/bin/sh
+# htim: starts the separately installed holy-time-is-money command line tool.
+cli=/opt/mdaai/work/holy-time-is-money/packages/cli/dist/src/cli.js
+[ -f "$cli" ] || {
+  echo "htim: NOT INSTALLED: $cli is missing. Run: python3 setup/mdaai-setup apply tools, then build it as its README says" >&2
+  exit 127
+}
+exec node "$cli" "$@"

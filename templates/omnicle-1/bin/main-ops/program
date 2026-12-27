@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# program: keeps one file per long-running effort: its goal, current state, done items and next steps.
+# The main session runs it by hand; the handover text lists the active ones.
+# Without it, work that spans many sessions loses its thread.
+"""program: long-running program docs. Docs live in state/programs/<NAME>.md, cap 8 KB.
+
+  program new   <NAME> "<goal: owner order link + one line>"   create the doc from the fixed template
+  program state <NAME> "<text>"     add a State line (newest first, stamped dd.mm HH:MM local time); overflow -> archive
+  program done  <NAME> "<text>"     add a Done line; removes the Next line containing <text> (if any)
+  program next  <NAME> "<text>"     append an ordered Next line
+  program close <NAME> "<text>"     move the doc to state/programs/archive/<NAME>-<yyyymm>.md + DONE register line
+  program list                      one line per active program (what state-now/entry-doc render)
+Env PROGRAMS_DIR / DONE_FILE override the locations (tests)."""
+
+import os, re, subprocess, sys, tempfile
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(os.environ.get("MDAAI_ROOT", "/opt/mdaai/hq"))
+PDIR = Path(os.environ.get("PROGRAMS_DIR", ROOT / "state/programs"))
+CAP = 8192
+SECTIONS = ["Goal", "Hard rules", "State", "Done", "Next", "Evidence"]
+HEAD = {
+    "Goal": "## Goal (owner verbatim orders, newest first)",
+    "Hard rules": "## Hard rules (never break)",
+    "State": "## State (update every step; newest first)",
+    "Done": "## Done (one line each, never re-opened)",
+    "Next": "## Next (ordered)",
+    "Evidence": "## Evidence / reports",
+}
+
+
+def now():
+    return datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC"))
+
+
+def atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".program.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def parse(text):
+    head, secs, cur = [], {}, None
+    for line in text.splitlines():
+        m = re.match(r"## (Goal|Hard rules|State|Done|Next|Evidence)\b", line)
+        if m:
+            cur = m.group(1)
+            secs[cur] = []
+        elif cur is None:
+            head.append(line)
+        else:
+            secs[cur].append(line)
+    return head, secs
+
+
+def render(head, secs):
+    out = [l for l in head]
+    while out and not out[-1].strip():
+        out.pop()
+    for s in SECTIONS:
+        out.append("")
+        out.append(HEAD[s] if s in secs else f"## {s}")
+        body = [l for l in secs.get(s, [])]
+        while body and not body[-1].strip():
+            body.pop()
+        while body and not body[0].strip():
+            body.pop(0)
+        out.extend(body)
+    return "\n".join(out).rstrip() + "\n"
+
+
+def fit(head, secs, name):
+    moved = []
+    while len(render(head, secs).encode()) > CAP:
+        items = [i for i, l in enumerate(secs.get("State", [])) if l.startswith("- ")]
+        if len(items) <= 1:
+            raise SystemExit(
+                f"FAIL {name}: doc > {CAP} B and nothing left to archive (trim Goal/Hard rules/Next by hand)"
+            )
+        moved.append(secs["State"].pop(items[-1]))
+    if moved:
+        arc = PDIR / "archive" / f"{name}-{now():%Y%m}.md"
+        old = (
+            arc.read_text(encoding="utf-8")
+            if arc.exists()
+            else f"# {name} archived State lines (not read at start)\n"
+        )
+        atomic(arc, old.rstrip("\n") + "\n" + "\n".join(reversed(moved)) + "\n")
+
+
+def path(name):
+    if not re.fullmatch(r"[A-Z0-9][A-Z0-9-]{1,40}", name):
+        raise SystemExit("FAIL name must be UPPER-CASE letters/digits/dash")
+    return PDIR / f"{name}.md"
+
+
+def lines(secs, s):
+    return secs.setdefault(s, [])
+
+
+TERMINAL_CARD = ("DONE", "ABANDONED", "OLD", "LANDED", "SUPERSEDED")
+
+
+def terminal_cards(text):
+    ledger = ROOT / "state/cards/LEDGER.tsv"
+    if not ledger.exists():
+        return []
+    state = {}
+    for row in ledger.read_text(encoding="utf-8").splitlines()[1:]:
+        f = row.split("\t")
+        if len(f) > 1:
+            state[f[0]] = f[1]
+    return [
+        f"{t}={state[t]}"
+        for t in dict.fromkeys(re.findall(r"[A-Za-z0-9][A-Za-z0-9_.-]*", text))
+        if state.get(t) in TERMINAL_CARD
+    ]
+
+
+def main(argv):
+    if not argv:
+        print(__doc__)
+        return 2
+    cmd = argv[0]
+    if cmd == "list":
+        for p in sorted(PDIR.glob("*.md")):
+            print(summary(p))
+        return 0
+    if len(argv) != 3 or cmd not in ("new", "state", "done", "next", "close"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    name, text = argv[1], argv[2].strip()
+    p = path(name)
+    stamp = f"{now():%d.%m %H:%M}"
+    if cmd == "new":
+        if p.exists():
+            raise SystemExit(f"FAIL {name} exists")
+        head = [
+            f"# PROGRAM {name} (long-running; started {now():%d.%m.%Y}; every handover carries it)",
+            "",
+        ]
+        secs = {s: [] for s in SECTIONS}
+        secs["Goal"] = [f"- {stamp} {text}"]
+        atomic(p, render(head, secs))
+        print(f"NEW {name}")
+        return 0
+    if not p.exists():
+        raise SystemExit(f"FAIL no program {name}")
+    head, secs = parse(p.read_text(encoding="utf-8"))
+    if cmd == "state":
+        lines(secs, "State")
+        secs["State"] = [l for l in secs["State"] if l.strip()]
+        secs["State"].insert(0, f"- {stamp} {text}")
+    elif cmd == "done":
+        secs["Next"] = (
+            [
+                l
+                for l in lines(secs, "Next")
+                if not (
+                    l.startswith(("1", "2", "3", "4", "5", "6", "7", "8", "9", "-")) and text in l
+                )
+            ]
+            if any(text in l for l in lines(secs, "Next"))
+            else secs["Next"]
+        )
+        secs["Done"] = [l for l in lines(secs, "Done") if l.strip() and "(see State" not in l] + [
+            f"- {stamp} {text}"
+        ]
+    elif cmd == "next":
+        dead = terminal_cards(text)
+        if dead:
+            raise SystemExit(
+                f"FAIL {name}: Next line names terminal card(s) {', '.join(dead)} (state/cards/LEDGER.tsv). Name the live card or the open work, not a finished one."
+            )
+        nxt = [l for l in lines(secs, "Next") if l.strip()]
+        n = max([int(m.group(1)) for l in nxt for m in [re.match(r"(\d+)\.", l)] if m] or [0]) + 1
+        secs["Next"] = nxt + [f"{n}. {text}"]
+    elif cmd == "close":
+        lines(secs, "State")
+        secs["State"].insert(0, f"- {stamp} CLOSED: {text}")
+        arc = PDIR / "archive" / f"{name}-{now():%Y%m}.md"
+        full = render(head, secs)
+        if arc.exists():
+            full = arc.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + full
+        atomic(arc, full)
+        p.unlink()
+        sha = (
+            subprocess.run(
+                ["git", "-C", str(ROOT), "rev-parse", "--short=9", "HEAD"],
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            or "0000000"
+        )
+        env = dict(os.environ)
+        r = subprocess.run(
+            [
+                str(ROOT / "bin/main-ops/done-add"),
+                f"PROGRAM-{name}",
+                name.lower(),
+                f"{text} (archive {arc.name}, {sha})",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        print(f"CLOSED {name} -> {arc} ; {r.stdout.strip() or r.stderr.strip()}")
+        return 0
+    fit(head, secs, name)
+    atomic(p, render(head, secs))
+    print(f"OK {cmd} {name} {len(render(head, secs).encode())} B")
+    return 0
+
+
+def section_lines(p, sec):
+    _, secs = parse(p.read_text(encoding="utf-8"))
+    return [l for l in secs.get(sec, []) if l.strip()]
+
+
+def summary(p):
+    g = section_lines(p, "Goal")
+    s = section_lines(p, "State")
+    goal = (
+        re.sub(r"\s+", " ", re.sub(r"^- \d\d\.\d\d( \d\d:\d\d)? ", "", g[0])) if g else "(no goal)"
+    )
+    goal = (goal.split(".md: ", 1)[1] if ".md: " in goal else goal)[:100]
+    last = re.sub(r"\s+", " ", s[0].lstrip("- "))[:150] if s else "(no state yet)"
+    stale = ""
+    m = re.match(r"- (\d\d)\.(\d\d) (\d\d):(\d\d)", s[0]) if s else None
+    try:
+        when = (
+            now().replace(
+                month=int(m.group(2)),
+                day=int(m.group(1)),
+                hour=int(m.group(3)),
+                minute=int(m.group(4)),
+                second=0,
+            )
+            if m
+            else None
+        )
+        if when is not None and when > now():
+            when = when.replace(year=when.year - 1)
+        if when is None or (now() - when).total_seconds() > 6 * 3600:
+            stale = "STALE>6h "
+    except ValueError:
+        stale = "STALE>6h "
+    return f"{stale}{p.stem} | {goal} | last: {last} | {p.relative_to(ROOT) if str(p).startswith(str(ROOT)) else p}"
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# worker-reap: runs a worker command and stops it if it stays alive after giving its final answer.
+# The worker launcher wraps each worker session in it.
+# Without it, leftover child processes can keep a finished worker hanging.
+ID=$1
+EV=$2; shift 2
+[ "$1" = "--" ] && shift
+[ -n "$ID" ] && [ -n "$EV" ] && [ $# -gt 0 ] || {
+  echo "usage: worker-reap <ID> <events.jsonl> -- <cmd...>" >&2; exit 2
+}
+GRACE=${WORKER_REAP_GRACE:-45}
+
+"$@" &
+PID=$!
+
+descendants() {
+  local c
+  for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do
+    descendants "$c"
+    echo "$c"
+  done
+}
+final_seen() {
+  [ -s "$EV" ] || return 1
+  python3 -I - "$ID" "$EV" <<'PY'
+import json, re, sys
+i, p = sys.argv[1], sys.argv[2]
+pat = re.compile(r"^(DID|DIDNT) " + re.escape(i) + r"(\s|$)", re.M)
+try:
+    for raw in open(p, errors="replace"):
+        if '"result"' not in raw:
+            continue
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        r = ev.get("result") if isinstance(ev, dict) else None
+        if isinstance(ev, dict) and ev.get("type") == "result" and isinstance(r, str) and pat.search(r):
+            sys.exit(0)
+except OSError:
+    pass
+sys.exit(1)
+PY
+}
+
+seen=0
+while kill -0 "$PID" 2>/dev/null; do
+  if final_seen; then
+    seen=1; break
+  fi
+  sleep 1
+done
+if [ "$seen" = 1 ]; then
+  n=0
+  while [ "$n" -lt "$GRACE" ] && kill -0 "$PID" 2>/dev/null; do
+    sleep 1
+    n=$((n + 1))
+  done
+  if kill -0 "$PID" 2>/dev/null; then
+    D=$(descendants "$PID" | tr '\n' ' ')
+    [ -n "$D" ] && kill -TERM $D 2>/dev/null
+    n=0
+    while [ "$n" -lt 10 ]; do
+      alive=""
+      for p in $D; do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+      [ -z "$alive" ] && break
+      sleep 1
+      n=$((n + 1))
+    done
+    [ -n "$alive" ] && kill -KILL $alive 2>/dev/null
+    n=0
+    while [ "$n" -lt 15 ] && kill -0 "$PID" 2>/dev/null; do
+      sleep 1
+      n=$((n + 1))
+    done
+    if kill -0 "$PID" 2>/dev/null; then
+      kill -TERM "$PID" 2>/dev/null
+      alive_c=y
+    else alive_c=n; fi
+    echo "REAP $ID after-result pids=${D:-none} cmd-alive=${alive_c:-n}" >&2
+  fi
+fi
+wait "$PID"
+exit $?

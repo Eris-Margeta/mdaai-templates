@@ -1,0 +1,17 @@
+# proxy-DHCP only: hands out no address and never touches the router. Runs only while add-machine waits for the machine.
+port=0
+user=root
+interface=@IFACE@
+bind-interfaces
+dhcp-range=@NET@,proxy
+log-dhcp
+# @MAC@ = one card, or *:*:*:*:*:* = whoever starts over the network now (the http side takes only the first one)
+dhcp-mac=set:target,@MAC@
+dhcp-ignore=tag:!target
+dhcp-match=set:ipxe,175
+pxe-service=tag:target,tag:!ipxe,X86-64_EFI,"iPXE",snponly.efi
+pxe-service=tag:target,tag:ipxe,X86-64_EFI,"add-machine",menu.ipxe
+pxe-service=tag:target,tag:!ipxe,x86PC,"iPXE",undionly.kpxe
+pxe-service=tag:target,tag:ipxe,x86PC,"add-machine",menu.ipxe
+enable-tftp
+tftp-root=/tftp

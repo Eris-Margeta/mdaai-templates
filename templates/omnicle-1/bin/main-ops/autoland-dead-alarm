@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# autoland-dead-alarm: puts one alarm line into the inbox when the autoland timer has failed, and
+# starts the timer again.
+# Started by the unit mdaai-autoland-dead.
+# Without it, landing can stand still and nobody sees it.
+set -u
+
+ROOT="${AUTOLAND_DEAD_ROOT:-/opt/mdaai/hq}"
+INBOX="${AUTOLAND_DEAD_INBOX:-$ROOT/state/inbox/inbox.tsv}"
+LOCK="${AUTOLAND_DEAD_LOCK:-$(dirname "$INBOX")/.bg.lock}"
+LOG="${AUTOLAND_DEAD_LOG:-$ROOT/state/out/autoland-dead.log}"
+UNITS="${AUTOLAND_DEAD_UNITS:-mdaai-autoland.service mdaai-autoland.timer}"
+
+read -r SVC_UNIT PATH_UNIT _ <<<"$UNITS"
+if [ -z "${SVC_UNIT:-}" ] || [ -z "${PATH_UNIT:-}" ]; then
+  echo "autoland-dead-alarm: AUTOLAND_DEAD_UNITS must be '<service> <path>'" >&2
+  exit 2
+fi
+
+TS="$(TZ=${TZ:-UTC} date '+%F %T')"
+PATH_RESULT="$(systemctl --user show -p Result --value "$PATH_UNIT" 2>/dev/null || true)"
+SVC_RESULT="$(systemctl --user show -p Result --value "$SVC_UNIT" 2>/dev/null || true)"
+PATH_RESULT="${PATH_RESULT:-unknown}"
+SVC_RESULT="${SVC_RESULT:-unknown}"
+
+PATH_RESULT="${PATH_RESULT//$'\t'/ }"
+PATH_RESULT="${PATH_RESULT//$'\n'/ }"
+SVC_RESULT="${SVC_RESULT//$'\t'/ }"
+SVC_RESULT="${SVC_RESULT//$'\n'/ }"
+
+if [ "$LOG" = "$ROOT/state/out/autoland-dead.log" ]; then
+  LOG_COL="state/out/autoland-dead.log"
+else
+  LOG_COL="$LOG"
+fi
+
+mkdir -p "$(dirname "$INBOX")" "$(dirname "$LOG")"
+
+(
+  flock -x 9
+  printf '%s\thelper\tAUTOLAND\tALARM\t-\tWHY:AUTOLAND-DEAD %s (%s)\t%s\n' \
+    "$TS" "$PATH_RESULT" "$PATH_UNIT" "$LOG_COL" >>"$INBOX"
+) 9>>"$LOCK"
+inbox_rc=$?
+
+systemctl --user reset-failed "$SVC_UNIT" "$PATH_UNIT" 2>/dev/null
+reset_rc=$?
+
+systemctl --user start "$PATH_UNIT"
+start_rc=$?
+
+printf '%s AUTOLAND-DEAD path=%s result=%s svc=%s svc_result=%s inbox_rc=%s reset_rc=%s start_rc=%s\n' \
+  "$TS" "$PATH_UNIT" "$PATH_RESULT" "$SVC_UNIT" "$SVC_RESULT" "$inbox_rc" "$reset_rc" "$start_rc" >>"$LOG"
+
+if [ "$inbox_rc" -ne 0 ]; then
+  exit "$inbox_rc"
+fi
+exit "$start_rc"

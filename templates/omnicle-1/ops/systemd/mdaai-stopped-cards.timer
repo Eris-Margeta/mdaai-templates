@@ -1,0 +1,9 @@
+[Unit]
+Description=cards that stopped, every 2 minutes
+
+[Timer]
+OnCalendar=*:0/2
+AccuracySec=10
+
+[Install]
+WantedBy=timers.target

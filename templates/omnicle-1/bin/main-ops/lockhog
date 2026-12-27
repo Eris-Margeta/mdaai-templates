@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+# lockhog: reports a lock held too long while others wait for it, and processes waiting in a circle.
+# Called by the watchdog.
+# Without it, one stuck job can stall every other job and nobody notices.
+import glob, json, os, re, sys, time
+
+HEAVY_DEFAULT = "/tmp/company-site-browser-suite.flock:/tmp/company-site-browser-suite.flock.slot*"
+
+
+def opener(ino, skip):
+    best, best_t = None, None
+    for d in glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            if os.stat(d).st_ino != ino:
+                continue
+            pid = int(d.split("/")[2])
+            if pid in skip:
+                continue
+            t = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+        except (OSError, ValueError, IndexError):
+            continue
+        if best is None or t > best_t:
+            best, best_t = pid, t
+    return best
+
+
+def hogs(globs, limit_min):
+    try:
+        locks = [l.split() for l in open("/proc/locks")]
+    except OSError:
+        return []
+    hz = os.sysconf("SC_CLK_TCK")
+    up = float(open("/proc/uptime").read().split()[0])
+    out = []
+    for pat in globs:
+        for path in sorted(glob.glob(pat)):
+            try:
+                ino = os.stat(path).st_ino
+            except OSError:
+                continue
+            holder, waiters, wpids = None, 0, set()
+            for f in locks:
+                w = "->" in f
+                f = [x for x in f if x != "->"]
+                if len(f) < 6 or f[1] != "FLOCK" or not re.search(r":%d$" % ino, f[5]):
+                    continue
+                if w:
+                    waiters += 1
+                    wpids.add(int(f[4]))
+                elif holder is None:
+                    holder = int(f[4])
+            if holder is None or waiters < 1:
+                continue
+            holder = opener(ino, wpids) or holder
+            if not holder:
+                continue
+            try:
+                start = int(open(f"/proc/{holder}/stat").read().rsplit(")", 1)[1].split()[19])
+                age = (up - start / hz) / 60
+            except (OSError, ValueError, IndexError):
+                continue
+            if age <= limit_min:
+                continue
+            unit = "?"
+            try:
+                m = re.findall(
+                    r"([\w@.:-]+\.(?:service|scope))", open(f"/proc/{holder}/cgroup").read()
+                )
+                unit = m[-1] if m else "?"
+            except OSError:
+                pass
+            out.append(f"LOCKHOG {path} held {age:.0f} by {unit} waiters={waiters}")
+    return out
+
+
+def unit_of(pid):
+    try:
+        m = [
+            u
+            for u in re.findall(
+                r"([\w@.:-]+\.(?:service|scope))", open(f"/proc/{pid}/cgroup").read()
+            )
+            if not re.match(r"(session-|user@|init\.scope|user-)", u)
+        ]
+        if m:
+            return m[-1]
+        return "pgid%s" % os.getpgid(pid)
+    except (OSError, ValueError):
+        return None
+
+
+def cycles(globs):
+    inos = {}
+    for pat in globs:
+        for path in sorted(glob.glob(pat)):
+            try:
+                inos[os.stat(path).st_ino] = path
+            except OSError:
+                pass
+    try:
+        locks = [l.split() for l in open("/proc/locks")]
+    except OSError:
+        return []
+    waits = {}
+    for f in locks:
+        if "->" not in f:
+            continue
+        f = [x for x in f if x != "->"]
+        if len(f) < 6 or f[1] != "FLOCK":
+            continue
+        ino = int(f[5].rsplit(":", 1)[-1])
+        if ino in inos:
+            u = unit_of(int(f[4]))
+            if u:
+                waits.setdefault(u, set()).add(ino)
+    if not waits:
+        return []
+    holds = {}
+    for d in glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            ino = os.stat(d).st_ino
+            if ino not in inos:
+                continue
+            pid = int(d.split("/")[2])
+            info = open(f"/proc/{pid}/fdinfo/{d.rsplit('/', 1)[1]}").read()
+        except (OSError, ValueError):
+            continue
+        if not re.search(r"^lock:.*FLOCK.*:%d\b" % ino, info, re.M):
+            continue
+        u = unit_of(pid)
+        if u:
+            holds.setdefault(ino, set()).add(u)
+    edges = {}
+    for u, wl in waits.items():
+        for ino in wl:
+            for v in holds.get(ino, ()):
+                edges.setdefault(u, []).append((v, ino))
+    found, seen = [], set()
+
+    def dfs(start, u, path):
+        for v, ino in sorted(edges.get(u, ())):
+            if v == start:
+                cyc = path + [(u, ino)]
+                key = tuple(sorted(cyc))
+                if key not in seen:
+                    seen.add(key)
+                    found.append(cyc)
+            elif v > start and v not in [x[0] for x in path] and v != u:
+                dfs(start, v, path + [(u, ino)])
+
+    for st in sorted(edges):
+        dfs(st, st, [])
+    out = []
+    for cyc in found:
+        n = len(cyc)
+        parts = []
+        for i, (u, ino) in enumerate(cyc):
+            parts.append("%s holds %s waits %s" % (u, inos[cyc[i - 1][1]], inos[ino]))
+        units = [u for u, _ in cyc]
+        out.append(("|".join(sorted(parts)), "; ".join(parts), inos[cyc[-1][1]], units, n))
+    return out
+
+
+def cycle_lines(globs, min_s, state_path, now=None):
+    now = time.time() if now is None else now
+    try:
+        st = json.load(open(state_path))
+    except (OSError, ValueError):
+        st = {}
+    cur = cycles(globs)
+    new = {}
+    for sig, text, lock, units, n in cur:
+        e = st.get(sig) or {"first": now}
+        new[sig] = {"first": e["first"], "seen": now}
+    for sig, e in st.items():
+        if sig not in new and now - e.get("seen", 0) < 30:
+            new[sig] = e
+    try:
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        json.dump(new, open(state_path, "w"))
+    except OSError:
+        pass
+    out = []
+    for sig, text, lock, units, n in cur:
+        age = int(now - new[sig]["first"])
+        if age < min_s:
+            continue
+        out.append("LOCKCYCLE %s age=%d" % (text, age))
+        out.append(
+            "LOCKHOG %s held %d by %s waiters=%d CYCLE %s age=%d"
+            % (lock, age // 60, "+".join(units), n, text, age)
+        )
+    return out
+
+
+if __name__ == "__main__":
+    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp/lockhog-%d" % os.getuid()
+    state = os.path.join(os.environ.get("LOCKCYCLE_STATE_DIR") or base, "lockhog-cycles.json")
+    hv = (os.environ.get("LOCKHOG_HEAVY") or HEAVY_DEFAULT).split(":")
+    lines = cycle_lines(hv, float(os.environ.get("LOCKCYCLE_MIN", "120")), state)
+    if lines:
+        print("\n".join(lines))
+    globs = (os.environ.get("LOCKHOG_GLOBS") or "/tmp/verify-e2e-*.lock").split(":")
+    print("\n".join(hogs(globs, float(os.environ.get("LOCKHOG_MIN", "45")))))

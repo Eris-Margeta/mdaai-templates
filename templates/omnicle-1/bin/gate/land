@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# land: moves the base branch of a repository forward to one commit that passed full-chain. It never
+# pushes.
+# Run with a name of state/repos.tsv and the commit.
+# Without it, a commit nobody checked, or one that is behind the base, can be merged by hand.
+source "$(dirname -- "${BASH_SOURCE[0]}")/_summary.sh"
+gate_setup "$@"
+ROOT=${LAND_ROOT:-/opt/mdaai/hq}
+GE="$ROOT/bin/gate/gate-event"
+t0=$(date +%s%N)
+ev() { "$GE" land "$1" "$((($(date +%s%N) - t0) / 1000000))" "$2" >/dev/null 2>&1 || true; }
+no() {
+  gate_error "$1"
+  echo "refused: $1" >&2
+  ev refuse "$1"; exit 3
+}
+repo=$1 commit=$2
+[ -n "$repo" ] && [ -n "$commit" ] || {
+  gate_error 'usage: land REPO COMMIT'
+  echo "$gate_first_error" >&2; exit 2
+}
+row=$(awk -F'\t' -v r="$repo" 'NR>1&&$1==r{print $2"\t"$3}' "$ROOT/state/repos.tsv")
+[ -n "$row" ] || no "unknown repo"
+path=${row%%$'\t'*}
+base=${row##*$'\t'}
+path=$(cd -- "$path" && pwd -P) || no "bad checkout path"
+[ -e "$ROOT/state/gates/HOLD-DISK" ] && no HOLD-DISK
+full=$(git -C "$path" rev-parse --verify -q "$commit^{commit}") || no "bad commit"
+[ -f "$ROOT/state/gates/markers/$repo/$full.ok" ] || no "no full-chain marker for $full"
+[ "$(git -C "$path" symbolic-ref -q --short HEAD)" = "$base" ] || no "checkout not on $base"
+[ -z "$(git -C "$path" status --porcelain)" ] || no "checkout dirty"
+previous=$(git -C "$path" rev-parse --verify "refs/heads/$base") || no "bad main ref"
+git -C "$path" merge-base --is-ancestor "$previous" "$full" || no "not fast-forward of $base"
+[ "$(git -C "$path" rev-parse --verify "refs/heads/$base")" = "$previous" ] || no "main moved; stale gate evidence"
+git -C "$path" merge -q --ff-only "$full" >/dev/null 2>&1 || no "merge failed"
+echo "LANDED $repo ${full:0:12}"
+ev pass "$repo ${full:0:12}"

@@ -1,0 +1,7 @@
+# What a part of the local check reads, so that bin/main-ops/ci-local can keep its green result while none of it changed.
+# repository (folder name)<TAB>part or job id<TAB>paths, a blank between
+# "dir/" = the folder; "code:dir/" = the folder and every tracked path that its code names in quotes.
+# Workflow files, lock files, tool versions and the tools of the machine always count.
+# A part without a row reads everything: slower, never wrong. A path you forget here lets an untested tree pass.
+# Switch: state/rules/CI-PART-REUSE (on or off). Example:
+# my-app	unit-tests	code:src/ tests/ config/

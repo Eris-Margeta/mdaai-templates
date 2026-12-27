@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+# cardtools-serve: serves one connection of the card tools socket: an Android build or a ci-local
+# run, with fixed options only.
+# Started by the units mdaai-cardtools.socket and mdaai-cardtools@.
+# Without it, a worker in a sandbox cannot run these jobs, or gets more access than it needs.
+import json, os, re, shlex, signal, subprocess, sys, threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAXTAR = 600 * 1024 * 1024
+HOST = os.environ.get("CARDTOOLS_HOST", "")
+PREFIX = shlex.split(
+    os.environ.get("CARDTOOLS_REMOTE_PREFIX")
+    or "ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=30 -o ControlMaster=no -o ControlPath=none -o ClearAllForwardings=yes "
+    + shlex.quote(HOST)
+)
+def check_android_host():
+    if not HOST and not os.environ.get("CARDTOOLS_REMOTE_PREFIX"):
+        return "ANDROID-HOST-REFUSED no machine for Android builds: set machines.android in setup.toml, then run mdaai-setup apply units"
+
+
+SCRATCH = os.environ.get("CARDTOOLS_SCRATCH", "/opt/mdaai/work/ci-local/android")
+KVMDEV = os.environ.get("CARDTOOLS_KVM_DEV", "/dev/kvm")
+WT_ROOT = os.path.realpath(os.environ.get("CARDTOOLS_WT_ROOT", "/opt/mdaai/work/worktrees"))
+CI_LOCAL = os.environ.get("CARDTOOLS_CI_LOCAL", os.path.join(HERE, "ci-local"))
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+TASK_RE = re.compile(r"^:?[A-Za-z][A-Za-z0-9_.:-]{0,160}$")
+PFLAG_RE = re.compile(
+    r"^-P[A-Za-z][A-Za-z0-9_.]{0,60}=[A-Za-z0-9_.,:/+#*-]{0,4000}$"
+)
+PLAIN = {
+    "--offline",
+    "--info",
+    "--warn",
+    "--stacktrace",
+    "--continue",
+    "-q",
+    "--quiet",
+    "--rerun-tasks",
+    "--console=plain",
+    "--no-build-cache",
+    "--tests",
+    "--no-daemon",
+}
+TESTPAT = re.compile(r"^[A-Za-z0-9_.*$-]{1,200}$")
+DIR_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_./-]{0,120}$")
+
+
+def die(msg, rc=2):
+    out(("DENIED: %s\n" % msg).encode())
+    out(b"CARDTOOLS-RC %d\n" % rc)
+    sys.exit(0)
+
+
+def out(b):
+    sys.stdout.buffer.write(b)
+    sys.stdout.buffer.flush()
+
+
+def check_gradle_args(args):
+    if (
+        not isinstance(args, list)
+        or not args
+        or len(args) > 40
+        or not all(isinstance(a, str) for a in args)
+    ):
+        die("gradle args: 1..40 strings")
+    i, tasks = 0, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--tests":
+            if i + 1 >= len(args) or not TESTPAT.match(args[i + 1]):
+                die("--tests needs a simple class/method pattern")
+            i += 2
+            continue
+        if a in PLAIN or PFLAG_RE.match(a):
+            i += 1
+            continue
+        if TASK_RE.match(a):
+            tasks += 1
+            i += 1
+            continue
+        die("gradle arg not allowed: %r" % a[:60])
+    if not tasks:
+        die("no gradle task given")
+
+
+REMOTE = r"""set -u
+if [ %(needkvm)d = 1 ] && ! { : <>%(kvmdev)s; } 2>/dev/null; then
+  echo "EMU-REFUSED $(hostname): no usable /dev/kvm -> run emulator tests on a machine with hardware virtualization"
+  cat >/dev/null; echo ANDTOOL-RC 91; exit 0
+fi
+R=%(scratch)s; D=$R/%(id)s.$$
+mkdir -p "$R" && find "$R" -mindepth 1 -maxdepth 1 -mmin +480 -exec rm -rf {} + 2>/dev/null
+mkdir -p "$D" && trap 'rm -rf "$D"' EXIT
+tar -x -C "$D" || { echo "SHIP-FAIL tar extract"; echo ANDTOOL-RC 97; exit 0; }
+cd "$D/%(dir)s" 2>/dev/null || { echo "no dir %(dir)s in tree"; echo ANDTOOL-RC 96; exit 0; }
+[ -f gradlew ] || { echo "no gradlew in %(dir)s"; echo ANDTOOL-RC 95; exit 0; }
+AC=$HOME/.cache/android-test
+[ -n "${ANDROID_HOME:-}" ] || [ -f local.properties ] || { s=$(ls -d "$AC"/sdk-* 2>/dev/null | tail -n1); [ -n "$s" ] && export ANDROID_HOME="$s" ANDROID_SDK_ROOT="$s" && echo "ANDTOOL sdk fallback $s"; }
+[ -n "${ANDROID_HOME:-}" ] || [ -f local.properties ] || { echo "ANDTOOL-PREFLIGHT no Android SDK on $(hostname) (looked in $AC/sdk-*): install it there or set ANDROID_HOME, card is not at fault"; echo ANDTOOL-RC 92; exit 0; }
+got=; for i in $(seq 1 720); do for n in 1 2; do exec 9>"$R/.slot.$n"; if flock -n 9; then got=$n; break 2; fi; done; [ "$i" = 1 ] && echo "WAIT android-test: both android slots busy"; sleep 5; done
+[ -n "$got" ] || { echo "no slot after 1h"; echo ANDTOOL-RC 94; exit 0; }
+echo "RUN android-test %(id)s on $(hostname) slot $got: ./gradlew --no-daemon %(args)s"
+%(run)s
+echo ANDTOOL-RC $rc
+"""
+
+CREDS_BLOCK = r"""STG_E=; STG_P=; MBT_O=; MBT_S=; QA_O=; QA_E=; QA_P=; STG_MASK=
+cred_exec() { ( export STG_E STG_P MBT_O MBT_S QA_O QA_E QA_P; exec python3 -c 'import os,sys
+p="ORG_GRADLE_PROJECT_android.testInstrumentationRunnerArguments."
+e=os.environ.pop("STG_E",""); w=os.environ.pop("STG_P","")
+if e and w: os.environ[p+"stagingEmail"]=e; os.environ[p+"stagingPassword"]=w
+o=os.environ.pop("MBT_O",""); s=os.environ.pop("MBT_S","")
+if o and s: os.environ[p+"mbt.origin"]=o; os.environ[p+"mbt.sessions"]=s
+qo=os.environ.pop("QA_O",""); qe=os.environ.pop("QA_E",""); qp=os.environ.pop("QA_P","")
+if qo and qe and qp: os.environ[p+"qa.origin"]=qo; os.environ[p+"qa.testerEmail"]=qe; os.environ[p+"qa.testerPassword"]=qp
+os.execvp(sys.argv[1],sys.argv[1:])' "$@" ); }
+mkfiles() { STG_MASK="$STG_MASK" python3 -c 'import os,sys
+m=[v.encode() for v in os.environ.get("STG_MASK","").split("\n") if len(v)>=3]
+for r,_,fs in os.walk(sys.argv[1]):
+    for n in fs:
+        q=os.path.join(r,n)
+        try:
+            b=open(q,"rb").read()
+            if b"\0" in b[:8192] or not m: continue
+            c=b
+            for v in m: c=c.replace(v,b"***")
+            if c!=b: open(q,"wb").write(c)
+        except OSError: pass' "$1"; }
+mk() { STG_MASK="$STG_MASK" python3 -uc 'import os,sys
+m=[v for v in os.environ.get("STG_MASK","").split("\n") if len(v)>=3]
+for l in sys.stdin:
+    for v in m: l=l.replace(v,"***")
+    sys.stdout.write(l)'; }
+if [ %(show)d = 1 ]; then
+  SF=${ANDROID_TEST_SECRETS:-$HOME/.secrets/android-test}/showcase.env
+  if [ ! -f "$SF" ] || [ "$(stat -c %%a "$SF")" != 600 ]; then echo "ANDCREDS-REFUSED $(hostname): secret file missing or not mode 600 (name: android-test/showcase.env)"; rc=93; return 0; fi
+  SE=$(sed -n 's/^LOGIN_EMAIL=//p' "$SF" | tail -n1 | tr -d '\r"'"'"''); SP=$(sed -n 's/^LOGIN_PASSWORD=//p' "$SF" | tail -n1 | tr -d '\r"'"'"'')
+  if [ -z "$SE" ] || [ -z "$SP" ]; then echo "ANDCREDS-REFUSED $(hostname): android-test/showcase.env has no LOGIN_EMAIL/LOGIN_PASSWORD"; rc=93; return 0; fi
+  STG_MASK="$SE
+$SP"
+  STG_E=$SE; STG_P=$SP; unset SE SP
+  echo "ANDCREDS showcase login passed from the runner secret file (values masked)"
+fi
+"""
+
+MBT_BLOCK = r"""if [ %(mbt)d = 1 ]; then
+  MF=${ANDROID_TEST_SECRETS:-$HOME/.secrets/android-test}/sessions.env
+  if [ ! -f "$MF" ] || [ "$(stat -c %%a "$MF")" != 600 ]; then echo "ANDCREDS-REFUSED $(hostname): secret file missing or not mode 600 (name: android-test/sessions.env)"; rc=93; return 0; fi
+  MOUT=$(MF="$MF" python3 -c 'import json,os,sys
+raw=""
+for ln in open(os.environ["MF"],encoding="utf-8",errors="replace"):
+    s=ln.strip()
+    if s.startswith("export "): s=s[7:].lstrip()
+    if s.startswith("E2E_ROLE_SESSIONS="):
+        v=s.split("=",1)[1].strip()
+        if len(v)>=2 and v[0]==v[-1] and v[0] in (chr(39),chr(34)): v=v[1:-1]
+        raw=v
+try: d=json.loads(raw)
+except Exception: sys.exit(1)
+if not isinstance(d,dict): sys.exit(1)
+out={}; vals=[]
+roles=[r for r in d if r!="guest"]
+if not roles: sys.exit(2)
+for r in roles:
+    st=d.get(r)
+    cs=st.get("cookies") if isinstance(st,dict) else None
+    if not isinstance(cs,list) or not cs: sys.exit(2)
+    ok=False
+    for c in cs:
+        if isinstance(c,dict) and isinstance(c.get("name"),str) and c["name"] and isinstance(c.get("value"),str) and c["value"]:
+            vals.append(c["value"]); ok=True
+    if not ok: sys.exit(2)
+    out[r]=st
+g=d.get("guest")
+out["guest"]=g if isinstance(g,dict) else {"origins":[],"cookies":[]}
+for c in (out["guest"].get("cookies") if isinstance(out["guest"].get("cookies"),list) else []):
+    if isinstance(c,dict) and isinstance(c.get("value"),str) and c["value"]: vals.append(c["value"])
+print(json.dumps(out,separators=(",",":")))
+for v in vals: print(v)') || { echo "ANDCREDS-REFUSED $(hostname): android-test/sessions.env has no valid E2E_ROLE_SESSIONS (JSON: role -> cookies)"; rc=93; return 0; }
+  MBT_S=${MOUT%%$'\n'*}
+  MVALS=${MOUT#*$'\n'}
+  MBT_O=$(sed -n 's/^E2E_ORIGIN=//p' "$MF" | tail -n1 | tr -d '\r"'"'"'')
+  STG_MASK="${STG_MASK:+$STG_MASK
+}$MBT_S
+$MVALS"
+  unset MOUT MVALS
+  echo "ANDCREDS mbt origin + role sessions passed from the runner secret file (values masked)"
+fi
+"""
+
+QA_BLOCK = r"""if [ %(qa)d = 1 ]; then
+  QF=${ANDROID_TEST_SECRETS:-$HOME/.secrets/android-test}/tester.env
+  if [ ! -f "$QF" ] || [ "$(stat -c %%a "$QF")" != 600 ]; then echo "ANDCREDS-REFUSED $(hostname): secret file missing or not mode 600 (name: android-test/tester.env)"; rc=93; return 0; fi
+  QE=$(sed -n 's/^export[[:space:]]*//; s/^TESTER_EMAIL=//p' "$QF" | tail -n1 | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")
+  QP=$(sed -n 's/^export[[:space:]]*//; s/^TESTER_PASSWORD=//p' "$QF" | tail -n1 | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")
+  if [ -z "$QE" ] || [ -z "$QP" ]; then echo "ANDCREDS-REFUSED $(hostname): android-test/tester.env has no TESTER_EMAIL/TESTER_PASSWORD"; rc=93; return 0; fi
+  QA_O=$(sed -n 's/^E2E_ORIGIN=//p' "$QF" | tail -n1 | tr -d '\r"'"'"'')
+  QA_E=$QE; QA_P=$QP
+  STG_MASK="${STG_MASK:+$STG_MASK
+}$QE
+$QP"
+  unset QE QP
+  echo "ANDCREDS qa tester login passed from the runner secret file (values masked)"
+fi
+"""
+
+RUN_UNIT = "timeout %(timeout)d bash ./gradlew --no-daemon %(args)s 2>&1; rc=$?"
+
+RUN_UI = r"""ui_main() {
+C=$HOME/.cache/android-test; S=${ANDROID_HOME:-$(ls -d $AC/sdk-*|tail -n1)}; SM=$(ls -d "$S"/cmdline-tools/*/bin 2>/dev/null | tail -n1)
+JB=$(ls -d $C/jdk-* 2>/dev/null | tail -n1); [ -n "$JB" ] && export JAVA_HOME=$(dirname $(dirname $(find $JB -name java -type f|head -1)))
+export ANDROID_USER_HOME=$C/android-user ANDROID_SDK_ROOT=$S ANDROID_HOME=$S ANDROID_AVD_HOME=$C/avd
+PORT=$((5570+2*got)); unset ANDROID_ADB_SERVER_PORT; ADB=$S/platform-tools/adb; SER=emulator-$PORT; export ANDROID_SERIAL=$SER
+mkdir -p "$ANDROID_AVD_HOME"; rc=1; EP=; GP=; PP=; EMU_DONE=0
+desc() { local c; [ -n "${1:-}" ] || return 0; for c in $(pgrep -P "${1:-}" 2>/dev/null); do echo $c; desc $c; done; }
+kgrp() { local g=${1:-} l w x alive; [ -n "$g" ] || return 0; l="$g $(desc $g)"; kill -TERM -- -$g $l 2>/dev/null
+  for w in $(seq 1 20); do alive=; for x in $l; do kill -0 $x 2>/dev/null && alive=1; done; [ -z "$alive" ] && return 0; sleep 0.5; done
+  kill -KILL -- -$g $l 2>/dev/null; return 0; }
+stop_emu() { [ "${EMU_DONE:-0}" = 1 ] && return 0; EMU_DONE=1; [ -n "${EP:-}" ] && { "$ADB" -s "${SER:-}" emu kill >/dev/null 2>&1; sleep 2; kgrp "${EP:-}"; }; return 0; }
+cleanup() { trap - HUP INT TERM PIPE; kgrp "${GP:-}"; kgrp "${PP:-}"; stop_emu; rm -rf "$D"; }
+trap cleanup EXIT; trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 141' PIPE
+busy_pid() { local f p c; for f in /proc/[0-9]*/cmdline; do IFS=/ read -r _ _ p _ <<<"$f"; [ "$p" = $$ ] && continue; [ -O "/proc/$p" ] || continue
+  c=$(cat /proc/$p/comm 2>/dev/null); case "$c" in bash|sh|dash|ssh|sshd|timeout) continue;; esac
+  case " $(tr '\0' ' ' <"$f" 2>/dev/null)" in *" -avd %(avd)s "*) echo $p; return 0;; esac; done; return 1; }
+id -nG | tr ' ' '\n' | grep -qx kvm || echo "ANDEMU-WARN user not in group kvm: emulator will be software-slow"
+if [ "%(avd)s" = ui28 ] && { [ ! -x "$S/emulator/emulator" ] || [ ! -d "$S/system-images/android-28/default/x86_64" ]; }; then
+  echo "ANDEMU installing emulator + android-28 x86_64 image (one time)"
+  exec 8>"$C/sdk.lock"; flock -x 8
+  set +o pipefail; yes | "$SM/sdkmanager" --sdk_root="$S" emulator "system-images;android-28;default;x86_64" >/dev/null 2>&1; set -o pipefail
+  flock -u 8
+fi
+[ -x "$S/emulator/emulator" ] || { echo "ANDEMU-RESULT FAIL emulator not installed"; rc=90; return 0; }
+if [ "%(avd)s" = ui28 ] && [ ! -d "$ANDROID_AVD_HOME/ui28.avd" ]; then
+  echo no | "$SM/avdmanager" create avd -n ui28 -k "system-images;android-28;default;x86_64" -d pixel_2 --force >/dev/null 2>&1
+  printf 'hw.ramSize=2048\nhw.keyboard=yes\ndisk.dataPartition.size=4096M\n' >> "$ANDROID_AVD_HOME/ui28.avd/config.ini"
+fi
+if [ "%(avd)s" = wear34 ] && [ ! -f "$ANDROID_AVD_HOME/wear34.avd/config.ini" ]; then
+  echo "ANDEMU installing Wear OS image + AVD wear34 (one time)"
+  exec 8>"$C/sdk.lock"; flock -x 8
+  set +o pipefail; yes | "$SM/sdkmanager" --sdk_root="$S" emulator "system-images;android-34;android-wear;x86_64" >/dev/null 2>&1
+  echo no | "$SM/avdmanager" create avd -n wear34 -k "system-images;android-34;android-wear;x86_64" -d wearos_large_round --force >/dev/null 2>&1; set -o pipefail
+  F="$ANDROID_AVD_HOME/wear34.avd/config.ini"
+  [ -f "$F" ] && { sed -i -E '/^(hw.lcd.width|hw.lcd.height|hw.lcd.density|hw.ramSize)=/d' "$F"; printf 'hw.lcd.width=480\nhw.lcd.height=480\nhw.lcd.density=320\nhw.ramSize=1536\n' >> "$F"; }
+  flock -u 8
+fi
+[ "%(avd)s" = wear34 ] && [ ! -f "$ANDROID_AVD_HOME/wear34.avd/config.ini" ] && { echo "ANDEMU-RESULT FAIL Wear AVD wear34 missing and could not be provisioned (no phone stand-in)"; rc=93; return 0; }
+if [ "%(avd)s" = phone34 ] && [ ! -f "$ANDROID_AVD_HOME/phone34.avd/config.ini" ]; then
+  echo "ANDEMU installing phone image + AVD phone34 (one time)"
+  exec 8>"$C/sdk.lock"; flock -x 8
+  set +o pipefail; yes | "$SM/sdkmanager" --sdk_root="$S" emulator "system-images;android-34;google_apis;x86_64" >/dev/null 2>&1
+  echo no | "$SM/avdmanager" create avd -n phone34 -k "system-images;android-34;google_apis;x86_64" -d pixel_7_pro --force >/dev/null 2>&1; set -o pipefail
+  F="$ANDROID_AVD_HOME/phone34.avd/config.ini"
+  [ -f "$F" ] && { sed -i -E '/^(hw.ramSize)=/d' "$F"; printf 'hw.ramSize=3072\n' >> "$F"; }
+  flock -u 8
+fi
+[ "%(avd)s" = phone34 ] && [ ! -f "$ANDROID_AVD_HOME/phone34.avd/config.ini" ] && { echo "ANDEMU-RESULT FAIL phone AVD phone34 missing and could not be provisioned (no phone stand-in)"; rc=93; return 0; }
+ram=$(sed -n 's/^hw.ramSize=//p' "$ANDROID_AVD_HOME/%(avd)s.avd/config.ini" 2>/dev/null | tail -n1 | tr -dc 0-9); need=$(( ${ram:-2048} + 4096 ))
+for w in $(seq 1 60); do av=$(( $(sed -n 's/^MemAvailable: *\([0-9]*\).*/\1/p' /proc/meminfo) / 1024 )); [ $av -ge $need ] && break; [ $w = 1 ] && echo "ANDEMU-WAIT memory: available ${av} MB < needed ${need} MB (other emulators/builds on this machine)"; sleep 10; done
+if [ $av -lt $need ]; then echo "ANDEMU-RESULT FAIL low memory: available ${av} MB < needed ${need} MB after 10 min (not started, would be OOM-killed)"; rc=92; return 0; fi
+bp=$(busy_pid)
+if [ -n "$bp" ]; then
+  echo "ANDEMU-WAIT avd-busy %(avd)s pid=$bp"
+  for w in $(seq 1 %(avdwait)d); do bp=$(busy_pid) || break; sleep 1; done
+  if bp=$(busy_pid); then echo "ANDEMU-RESULT FAIL avd-busy %(avd)s pid=$bp"; rc=88; return 0; fi
+fi
+boot_emu() {
+"$ADB" start-server >/dev/null 2>&1 9>&-
+set -m
+"$S/emulator/emulator" -avd %(avd)s -port $PORT -no-window -no-audio -no-boot-anim -no-snapshot -read-only -gpu swiftshader_indirect -accel on >"$D/emulator.log" 2>&1 9>&- &
+EP=$!; set +m
+b=; for i in $(seq 1 150); do b=$(timeout 15 "$ADB" -s $SER shell getprop sys.boot_completed 2>/dev/null 9>&- | tr -d '\r'); [ "$b" = 1 ] && break; kill -0 $EP 2>/dev/null || break; sleep 4; done
+if [ "$b" != 1 ]; then echo "ANDEMU-RESULT FAIL emulator did not boot ($(tail -n2 "$D/emulator.log" | tr '\n' ' '))"; rc=91; return 1; fi
+timeout 60 "$ADB" -s $SER wait-for-device 9>&-
+if ! timeout 15 "$ADB" devices 2>/dev/null 9>&- | grep -q "^$SER[[:space:]]*device"; then echo "ANDEMU-CAUSE $SER not listed by the default adb server 5037: $(timeout 10 "$ADB" devices 2>&1 9>&- | tr '\n\t' '  ')"; fi
+case "%(avd)s" in ui28|wear34) ;; *) "$ADB" -s $SER shell cmd overlay enable com.android.internal.systemui.navbar.gestural >/dev/null 2>&1;; esac
+echo "ANDEMU emulator $SER booted in $((i*4))s (kvm: $(grep -ci 'kvm' "$D/emulator.log") log lines)"
+if [ "%(avd)s" != ui28 ]; then ok=0; for j in $(seq 1 60); do if timeout 15 "$ADB" -s $SER shell cmd package list packages -s 2>/dev/null 9>&- | grep -q package:android; then ok=$((ok+1)); [ $ok -ge 3 ] && break; else ok=0; fi; sleep 3; done; sleep 15; echo "ANDEMU package service ready (ok=$ok)"; fi
+for k in window_animation_scale transition_animation_scale animator_duration_scale; do "$ADB" -s $SER shell settings put global $k 0 >/dev/null 2>&1; done
+"$ADB" -s $SER shell settings put secure show_ime_with_hard_keyboard 0 >/dev/null 2>&1
+}
+boot_emu || return 0
+%(creds)s
+touch "$D/.start"
+SHD=/sdcard/googletest/test_outputfiles
+"$ADB" -s $SER shell "rm -rf /sdcard/Android/data/*/files/ui-shots $SHD; mkdir -p $SHD; chmod -R 777 /sdcard/googletest" >/dev/null 2>&1
+mkdir -p "$D/shots"
+set -m
+( while :; do for P in $("$ADB" -s $SER shell 'ls -d /sdcard/Android/data/*/files/ui-shots 2>/dev/null' | tr -d '\r'); do q=$(echo $P | cut -d/ -f5); mkdir -p "$D/shots/$q"; "$ADB" -s $SER pull "$P/." "$D/shots/$q/" >/dev/null 2>&1; done; sleep 0.2; done ) & PP=$!
+%(lc_clear)s{ cred_exec timeout %(timeout)d bash ./gradlew --no-daemon %(args)s -Pandroid.testInstrumentationRunnerArguments.additionalTestOutputDir=$SHD 2>&1 | mk | tee "$D/gradle.out"; echo ${PIPESTATUS[0]} >"$D/gradle.rc"; } & GP=$!; set +m
+wait $GP; GP=; rc=$(cat "$D/gradle.rc" 2>/dev/null); rc=${rc:-1}
+if [ $rc -ne 0 ] && grep -q 'InstallException' "$D/gradle.out" && ! grep -q 'Finished [1-9][0-9]* tests' "$D/gradle.out"; then
+  echo "ANDEMU-RETRY install race (InstallException, 0 tests ran): waiting 30 s, one re-run"; sleep 30
+  set -m; { cred_exec timeout %(timeout)d bash ./gradlew --no-daemon %(args)s -Pandroid.testInstrumentationRunnerArguments.additionalTestOutputDir=$SHD 2>&1 | mk | tee "$D/gradle.out"; echo ${PIPESTATUS[0]} >"$D/gradle.rc"; } & GP=$!; set +m
+  wait $GP; GP=; rc=$(cat "$D/gradle.rc" 2>/dev/null); rc=${rc:-1}
+fi
+devlost() { grep -q "device '[^']*' not found\|no devices/emulators found\|AndroidTestRunner failed on $SER" "$D/gradle.out" && ! grep -q 'Finished [1-9][0-9]* tests' "$D/gradle.out"; }
+DL=0
+if devlost; then
+  if kill -0 $EP 2>/dev/null; then al=alive; else al=DEAD; fi
+  echo "ANDEMU-CAUSE device-lost: emulator pid $EP $al, adb: $(timeout 10 "$ADB" devices 2>&1 9>&- | tr '\n\t' '  '); emulator.log tail: $(tail -n3 "$D/emulator.log" 2>/dev/null | tr '\n' ' ')"
+  echo "ANDEMU-RETRY device lost (0 tests ran): re-booting the emulator, one re-run"
+  kgrp "${PP:-}"; PP=; stop_emu; EMU_DONE=0; EP=; "$ADB" start-server >/dev/null 2>&1 9>&-
+  if boot_emu; then
+    touch "$D/.start"; "$ADB" -s $SER shell "rm -rf $SHD; mkdir -p $SHD; chmod -R 777 /sdcard/googletest" >/dev/null 2>&1
+    set -m; { cred_exec timeout %(timeout)d bash ./gradlew --no-daemon %(args)s -Pandroid.testInstrumentationRunnerArguments.additionalTestOutputDir=$SHD 2>&1 | mk | tee "$D/gradle.out"; echo ${PIPESTATUS[0]} >"$D/gradle.rc"; } & GP=$!; set +m
+    wait $GP; GP=; rc=$(cat "$D/gradle.rc" 2>/dev/null); rc=${rc:-1}
+  fi
+  devlost && DL=1
+fi
+grep -q 'NoSuchMethodException: android.hardware.input.InputManager.getInstance' "$D/gradle.out" && echo "ANDEMU-CAUSE espresso too old for this API (InputManager.getInstance removed): force androidx.test.espresso 3.7.0+ in the project"
+kgrp "${PP:-}"; PP=
+%(lc_dump)s# pull shots the tests wrote to $SHD and ship them back as a base64 tar between markers (client unpacks, cap 40 MB)
+mkdir -p "$D/shots"; "$ADB" -s $SER pull "$SHD/." "$D/shots/" >/dev/null 2>&1
+for P in $("$ADB" -s $SER shell 'ls -d /sdcard/Android/data/*/files/ui-shots 2>/dev/null' | tr -d '\r'); do mkdir -p "$D/shots/$(echo $P | cut -d/ -f5)"; "$ADB" -s $SER pull "$P/." "$D/shots/$(echo $P | cut -d/ -f5)/" >/dev/null 2>&1; done
+# ship the androidTest result XML + logcat back too
+R=$(pwd -P)
+mkdir -p "$D/shots/androidtest/xml"
+find "$R" -path '*androidTest-results*' -name '*.xml' -newer "$D/.start" 2>/dev/null | head -n 200 | while read -r X; do cp "$X" "$D/shots/androidtest/xml/$(printf %%s "$X" | sha256sum | cut -c1-8)-$(basename "$X")" 2>/dev/null; done
+XML_N=$(find "$D/shots/androidtest/xml" -type f 2>/dev/null | wc -l)
+AT_RUN=0; case "$(printf '%%s ' %(args)s)" in *connected*AndroidTest*) AT_RUN=1;; esac
+if [ ! -f "$D/shots/androidtest/logcat.txt" ] && { [ "$AT_RUN" -eq 1 ] || [ "$rc" -ne 0 ] || [ "$XML_N" -gt 0 ]; }; then
+  "$ADB" -s $SER logcat -d -v time 2>&1 9>&- | head -c 2097152 > "$D/shots/androidtest/logcat.txt"
+fi
+mkfiles "$D/shots" # text report files get the same *** mask as stdout (binary untouched)
+SN=$(find "$D/shots" -type f | wc -l)
+AT_KB=$(du -sk "$D/shots/androidtest" 2>/dev/null | cut -f1); AT_KB=${AT_KB:-0}
+TOT_KB=$(du -sk "$D/shots" 2>/dev/null | cut -f1); TOT_KB=${TOT_KB:-0}
+if [ "$SN" -gt 0 ]; then
+  if [ $((TOT_KB - AT_KB)) -le 40960 ]; then echo "ANDSHOTS-BEGIN $SN"; tar -c -C "$D/shots" . | base64 -w 76; echo "ANDSHOTS-END"
+  else
+    echo "ANDEMU-WARN shots over 40 MB cap, shipping androidtest/ only ($SN files)"
+    AN=$(find "$D/shots/androidtest" -type f 2>/dev/null | wc -l)
+    if [ "$AN" -gt 0 ]; then echo "ANDSHOTS-BEGIN $AN"; tar -c -C "$D/shots" androidtest | base64 -w 76; echo "ANDSHOTS-END"
+    else echo "ANDSHOTS-BEGIN 0"; echo "ANDSHOTS-END"; fi
+  fi
+else echo "ANDSHOTS-BEGIN 0"; echo "ANDSHOTS-END"; fi
+stop_emu # the emulator is gone BEFORE the ANDEMU-RESULT line, never left to the next run
+python3 - "$R" "$D/.start" "$rc" "$DL" <<'PY'
+import sys, os, glob, re
+root, mark, rc, dl = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1"; t = f = e = s = 0; n = 0; jp = 0; ff = ""
+for x in sorted(set(glob.glob(root + "/**/androidTest-results/**/*.xml", recursive=True))):
+    try:
+        if os.path.getmtime(x) < os.path.getmtime(mark): continue
+        if "SHOTJPG:" in open(x, errors="replace").read(): jp += 1
+        h = open(x, errors="replace").read(2000); m = re.search(r'<testsuite[^>]*>', h)
+        if not m: continue
+        a = dict(re.findall(r'(\w+)="([^"]*)"', m.group(0))); n += 1
+        t += int(a.get("tests", 0)); f += int(a.get("failures", 0)); e += int(a.get("errors", 0)); s += int(a.get("skipped", 0))
+        if not ff:
+            mm = re.search(r'<testcase\b([^>]*?)/?>\s*<(?:failure|error)\b([^>]*)', open(x, errors="replace").read())
+            if mm:
+                ta = dict(re.findall(r'(\w+)="([^"]*)"', mm.group(1))); fa = re.search(r'message="([^"]*)"', mm.group(2))
+                msg = (fa.group(1) if fa else "").replace("&quot;", '"').replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+                ff = " first_fail=%%s.%%s: %%s" %% (ta.get("classname", "?").rsplit(".", 1)[-1], ta.get("name", "?"), " ".join(msg.split())[:200])
+    except OSError: pass
+if jp: print("ANDEMU-HINT %%d result file(s) carry failure messages starting with SHOTJPG: (pictures sent as an assertion text); write PNG/JPG files into the test output dir instead" %% jp)
+if n == 0:  # say where results really are when the glob finds none
+    xs = [y for y in glob.glob(root + "/**/*.xml", recursive=True) if "build/outputs" in y or "test-results" in y][:5]
+    print("ANDEMU-DEBUG no androidTest-results under %%s; result-like xml: %%s" %% (root, xs))
+ok = rc == 0 and t > s and f == 0 and e == 0
+if dl and n == 0: print("ANDEMU-RESULT FAIL WHY:DEVICE-LOST tests=0 failures=0 errors=0 skipped=0 suites=0 gradle_rc=%%d (device left adb during the gradle run, re-boot + re-run also lost it)" %% rc); sys.exit(1)
+print("ANDEMU-RESULT %%s tests=%%d failures=%%d errors=%%d skipped=%%d suites=%%d gradle_rc=%%d%%s%%s" %% ("PASS" if ok else "FAIL", t, f, e, s, n, rc, (ff if (f or e) else ""), (" (ALL %%d TESTS SKIPPED: no proof; check @Ignore/assume/device filters)" %% s if t and s >= t else "") if t else " (no test result files: check gradle output above)"))
+sys.exit(0 if ok else 1)
+PY
+prc=$?; [ "$rc" -ne 0 ] || rc=$prc
+}
+ui_main
+"""
+
+
+def stop_proc(p, grace=10):
+    try:
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(grace)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(grace)
+    except Exception:
+        pass
+
+
+def op_android(h):
+    cid, d, args = h.get("id"), h.get("dir", "apps/phone/android"), h.get("args")
+    if not isinstance(cid, str) or not ID_RE.match(cid):
+        die("bad id")
+    if not isinstance(d, str) or not DIR_RE.match(d) or ".." in d.split("/") or d.startswith("/"):
+        die("bad dir")
+    t = h.get("timeout", 1800)
+    if not isinstance(t, int) or not 60 <= t <= 5400:
+        die("timeout 60..5400")
+    size = h.get("size")
+    if not isinstance(size, int) or not 0 < size <= MAXTAR:
+        die("tar size")
+    check_gradle_args(args)
+    ui = bool(h.get("ui"))
+    if any("additionalTestOutputDir" in a for a in args):
+        die("additionalTestOutputDir is fixed by the --ui lane")
+    ga = " ".join(shlex.quote(a) for a in args)
+    avd = h.get(
+        "avd", "ui28"
+    )
+    if avd not in ("ui28", "phone34", "wear34"):
+        die("avd must be ui28, phone34 or wear34")
+    bad_host = check_android_host()
+    if bad_host:
+        out((bad_host + "\n").encode())
+        out(b"CARDTOOLS-RC 94\n")
+        return
+    show = bool(h.get("staging_showcase"))
+    if show and not ui:
+        die("staging_showcase needs ui")
+    mbt = bool(h.get("staging_mbt"))
+    if mbt and not ui:
+        die("staging_mbt needs ui")
+    qa = bool(h.get("staging_qa"))
+    if qa and not ui:
+        die("staging_qa needs ui")
+    lc = h.get("logcat")
+    lc_clear = lc_dump = ""
+    if lc is not None:
+        if (
+            not ui
+            or not isinstance(lc, list)
+            or not 1 <= len(lc) <= 8
+            or not all(isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9_]{1,32}", x) for x in lc)
+        ):
+            die("logcat needs ui and 1..8 tags matching [A-Za-z0-9_]{1,32}", 2)
+        flt = " ".join("'%s:*'" % x for x in lc)
+        lc_clear = '"$ADB" -s $SER logcat -c >/dev/null 2>&1\n'
+        lc_dump = (
+            'mkdir -p "$D/shots/androidtest"; echo "== LOGCAT BEGIN =="; "$ADB" -s $SER logcat -d -v time -s %s 2>&1 9>&- | head -c 262144 | tee "$D/shots/androidtest/logcat.txt"; echo; echo "== LOGCAT END =="\n'
+            % flt
+        )
+    run = (RUN_UI if ui else RUN_UNIT) % dict(
+        lc_clear=lc_clear,
+        lc_dump=lc_dump,
+        timeout=t,
+        args=ga,
+        avd=avd,
+        avdwait=int(
+            os.environ.get("CARDTOOLS_AVD_WAIT", "600")
+        ),
+        creds=(CREDS_BLOCK % dict(show=int(show)))
+        + (MBT_BLOCK % dict(mbt=int(mbt)))
+        + (QA_BLOCK % dict(qa=int(qa))),
+    )
+    script = REMOTE % dict(
+        needkvm=int(ui or any(re.search(r"connected.*AndroidTest", a) for a in args)),
+        kvmdev=shlex.quote(KVMDEV),
+        scratch=shlex.quote(SCRATCH),
+        id=cid,
+        dir=shlex.quote(d),
+        timeout=t,
+        args=ga,
+        run=run,
+    )
+    import tempfile, time
+
+    spool = tempfile.TemporaryFile()
+    left = size
+    while left:
+        b = sys.stdin.buffer.read(min(left, 1 << 20))
+        if not b:
+            break
+        left -= len(b)
+        spool.write(b)
+    if left:
+        die("client sent a short tar (%d of %d bytes)" % (size - left, size), 98)
+    deadline = time.time() + int(os.environ.get("CARDTOOLS_HOST_WAIT", "900"))
+    attempt = 0
+    while True:
+        attempt += 1
+        spool.seek(0)
+        p = subprocess.Popen(
+            PREFIX + [script], stdin=spool, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        rc, seen, pending = None, False, []
+        linger = None
+        try:
+            for line in iter(p.stdout.readline, b""):
+                m = re.match(rb"ANDTOOL-RC (\d+)\s*$", line)
+                if m:
+                    rc = int(m.group(1))
+                    seen = True
+                    if linger is None:
+                        linger = threading.Timer(
+                            float(os.environ.get("CARDTOOLS_SSH_LINGER", "20")), stop_proc, (p,)
+                        )
+                        linger.daemon = True
+                        linger.start()
+                    continue
+                if not seen and len(pending) < 20:
+                    pending.append(line)
+                    continue
+                seen = True
+                for q in pending:
+                    out(q)
+                pending = []
+                out(line)
+            p.wait()
+        finally:
+            if linger is not None:
+                linger.cancel()
+            stop_proc(p)
+        if rc is None and not seen and p.returncode == 255 and time.time() < deadline:
+            msg = b"".join(pending).decode(errors="replace").strip().replace("\n", " | ")[:200]
+            out(
+                ("card-tools: runner unreachable (%s), retry %d in 20s\n" % (msg, attempt)).encode()
+            )
+            time.sleep(float(os.environ.get("CARDTOOLS_RETRY_SLEEP", "20")))
+            continue
+        for q in pending:
+            out(q)
+        if rc is None:
+            rc = 99 if p.returncode == 0 else 100 + (p.returncode & 0x1F)
+        out(b"CARDTOOLS-RC %d\n" % rc)
+        return
+
+
+def op_ci_local(h):
+    wt = h.get("worktree")
+    if not isinstance(wt, str):
+        die("worktree")
+    rp = os.path.realpath(wt)
+    if os.path.dirname(rp) != WT_ROOT or not os.path.isfile(os.path.join(rp, ".git")):
+        die("worktree must be a card worktree directly under %s" % WT_ROOT)
+    args, cmd, i = h.get("args", []), [CI_LOCAL, rp], 0
+    if not isinstance(args, list) or len(args) > 12 or not all(isinstance(a, str) for a in args):
+        die("args")
+    while i < len(args):
+        a = args[i]
+        if a in ("--smoke", "--full", "--keep"):
+            cmd.append(a)
+            i += 1
+            continue
+        if a in ("--where", "--jobs", "--id", "--base", "--parallel") and i + 1 < len(args):
+            v = args[i + 1]
+            ok = {
+                "--where": lambda: v in ("split", "host-main", "host-b"),
+                "--jobs": lambda: re.fullmatch(r"[A-Za-z0-9_.,:-]{1,200}", v),
+                "--id": lambda: ID_RE.match(v),
+                "--base": lambda: re.fullmatch(r"[0-9a-f]{7,40}", v),
+                "--parallel": lambda: re.fullmatch(r"[1-9][0-9]?", v),
+            }[a]()
+            if not ok:
+                die("bad value for %s" % a)
+            cmd += [a, v]
+            i += 2
+            continue
+        die("ci-local arg not allowed: %r" % a[:60])
+    if "--id" not in cmd:
+        cmd += ["--id", os.path.basename(rp)]
+    p = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=rp
+    )
+    for line in iter(p.stdout.readline, b""):
+        out(line)
+    out(b"CARDTOOLS-RC %d\n" % p.wait())
+
+
+def main():
+    for sg in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sg, lambda n, f: sys.exit(128 + n))
+    line = sys.stdin.buffer.readline(65536)
+    try:
+        h = json.loads(line)
+    except ValueError:
+        die("bad header")
+    if not isinstance(h, dict):
+        die("bad header")
+    {"android": op_android, "ci-local": op_ci_local}.get(h.get("op"), lambda _: die("unknown op"))(
+        h
+    )
+
+
+if __name__ == "__main__":
+    main()

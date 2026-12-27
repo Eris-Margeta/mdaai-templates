@@ -1,0 +1,2491 @@
+#!/usr/bin/env python3
+# card-ledger: lists every card and its current state, worked out from files and running jobs.
+# Run by hand, by the handover checks, by the lander and by a hook when the session stops.
+# Without it, a card that was never started or never merged can be silently forgotten.
+"""card-ledger: every card id and its state, DERIVED from files.
+
+Work state comes from files, never from MAIN memory or a handover prompt.
+
+Sources: state/jobs/prompts/src/*.md (cut cards), state/workers/*.brief.md (workers), running
+mdaai-w-*/mdaai-bg-* units + Jobs bwrap (via live-work), results (state/jobs/<ID>[.rN].result[-N],
+/opt/mdaai/work/outbox/<ID>/result, state/workers/<ID>[.<tag>].result), launch traces (state/jobs/<ID>.launch.log|.log,
+state/workers/<ID>.run.sh|.log, _out/<ID>, /opt/mdaai/work/worktrees/<ID> worktree), card/<ID> branches + base history of every
+repo in state/main/live-repos.tsv, the REPO line of recent srcs and MDAAI-HQ itself (main), state/main/abandoned.txt.
+
+States (first match wins):
+  ABANDONED     id in state/main/abandoned.txt ('<ID> <reason>')
+  ABANDONED-UNMERGED  id in abandoned.txt but card/<ID> has commits not in base (land it or remove the line)
+  HOLD          src has a 'HOLD: <owner reason>' line (empty reason = not a hold)
+  LAUNCHED      a mdaai-w-<ID> / mdaai-bg-<ID>-* unit or Jobs bwrap runs; or a launch trace with no unit and no
+                result that is younger than CARD_LEDGER_LOST_GRACE_S (default 180 s: the unit is still starting);
+                or a card that would be LOST while a round of its own (<ID>-AF/ACI/AC/R<n>) is
+                LAUNCHED or state/autoland/<ID>.json has step != done with a live job (evidence 'round <name> runs')
+  LANDED        base history has a '<ID>:' subject or a merge of card/<ID>, or DID and card/<ID> merged into base
+  DID-UNLANDED  newest result DID and card/<ID> is not in base (lander = LANDER: line / running worker naming it)
+  DONE          newest result DID, no card/<ID> branch anywhere (nothing to land)
+  DIDNT         newest result DIDNT, < 60 min old;  DIDNT-STALE: older, not relaunched
+  LOST          launch trace older than the grace (CARD_LEDGER_LOST_GRACE_S, default 180 s), no result, nothing running
+                (except a bare worktree dir with no other launch trace and no unmerged card/<ID> commits -> CUT)
+  CUT           src/brief exists, never launched (or bare worktree dir with no unmerged card/<ID> commits)
+  SUPERSEDED    non-terminal, but a newer round of the same card exists (A-R/A-FIX/A2..., or stem+higher round naming A)
+  OLD           CUT/LOST/DIDNT-STALE whose newest trace is older than the horizon (7 days; CARD_LEDGER_HORIZON_DAYS)
+WAITING = CUT, LOST, DIDNT-STALE, DID-UNLANDED without a live lander, older than 30 min (never helper rows: J<date>-*
+judges, *-JUDGE, NL-* nightlane evals, or autoland fix rounds <parent>-(AF|ACI|AC)<n> whose parent has
+state/autoland/<parent>.json or is LANDED; the card they serve / nightlane-report carries that state): MAIN decides now (launch, land, or
+a line in state/main/abandoned.txt; or 'HOLD: <owner reason>' in the src). A round (-R/AF/ACI/AC<n>) needs no line: ended
+(DIDNT / DID-UNLANDED) with a living card it is not waiting; the card is waiting instead when the last round ended
+DIDNT, or when any round is DID but not landed with no live lander and no newer round is waiting, live, on hold or
+CUT/LOST (a newer DONE or LANDED round does not cover it).
+A CUT card (or LOST, or on hold by the feeder's own 'HOLD: FEED' line) that is a live row of the running
+feeder (unit mdaai-bg-FEED*-feeder; in feed.tsv, not ended in feed.done) is HOLD with the reason of feed.wait. It is
+CUT and waits as before, with that reason, when the feeder is not active, its files cannot be read, a need is abandoned, or
+it was not tried for 60 minutes although its needs have landed. REFUSED in feed.done waits at once. The folder comes from the
+argument of the feeder's unit, else from the default in bin/main-ops/feed. Test hook: FEED_APP (as in feed).
+
+  card-ledger              write state/cards/LEDGER.tsv (atomic), print the CARDS summary + every non-terminal id
+  card-ledger --summary    summary line + non-terminal ids only (live-work, handover-gate --start)
+  card-ledger --waiting    WAITING rows '<STATE> <ID> <age>'; exit 1 when any (bell-guard Stop hook)
+  card-ledger --hold-deadlines [--within 12h]   '<id> <dd.mm HH:MM> <soon|past|future>' (tab separated) for HOLDs with a time limit
+  card-ledger --alarm [--mark]   'CARDWAIT <ids>' (--mark: each id once per 30 min, state/cards/alarm.json; watchdog)
+  card-ledger --id <ID>    one row
+  card-ledger --fresh      (with any of the above) do not use the kept answers: read and ask everything anew
+Kept answers (state/out/card-ledger-keep.json): the commits of a card branch by (base commit, branch commit),
+the landed list of a repo by (base commit, HISTORY_DAYS, day), and what one card/brief/result/autoland file says by its
+(mtime, ctime, size, inode). Written whole, then renamed; a missing, old or broken file means a full run.
+Stdlib only, never prints command lines or secrets. Test hooks: MDAAI_ROOT, CARD_LEDGER_NOW, CARD_LEDGER_WORKTREES,
+CARD_LEDGER_NO_SELF_REPO=1, plus the live-work hooks (LIVE_WORK_UNITS, LIVE_WORK_JOBS, LIVE_WORK_JOBS_OUT).
+Write guard: write_ledger skips the write (REFUSED on stderr; plain run rc 2) when MDAAI_ROOT is unset and ROOT is under CARD_LEDGER_WORKTREES.
+"""
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+from operator import attrgetter, itemgetter
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("MDAAI_ROOT") or HERE.parents[1])
+STATE = ROOT / "state"
+ROOT_SLASH = str(ROOT) + "/"
+SRC = STATE / "jobs/prompts/src"
+WORKERS = STATE / "workers"
+SRC_DIR, WORKERS_DIR, AUTOLAND_DIR = (
+    str(SRC),
+    str(WORKERS),
+    str(STATE / "autoland"),
+)
+LEDGER = STATE / "cards/LEDGER.tsv"
+ALARM_STATE = STATE / "cards/alarm.json"
+KEEP = STATE / "out/card-ledger-keep.json"
+RACY_S = 2
+WORKTREES = Path(os.environ.get("CARD_LEDGER_WORKTREES", "/opt/mdaai/work/worktrees"))
+NOW = float(os.environ.get("CARD_LEDGER_NOW") or os.environ.get("LIVE_WORK_NOW") or time.time())
+WAIT_S = 30 * 60
+DIDNT_STALE_S = 60 * 60
+ALARM_EVERY = 30 * 60
+HORIZON_S = float(os.environ.get("CARD_LEDGER_HORIZON_DAYS") or 7) * 86400
+LOST_GRACE_S = int(os.environ.get("CARD_LEDGER_LOST_GRACE_S", "180"))
+HISTORY_DAYS = 60
+HELPER = re.compile(
+    r"\AJ\d{4}-|-JUDGE\Z|\\ANL-"
+)
+AUTOLAND_FIX = re.compile(
+    r"\A(.+)-(AF|ACI|AC)\d+\Z"
+)
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+RESULT_RE = re.compile(r"(?<![\w-])(DIDNT|DID)(?![\w-])")
+NONTERMINAL = (
+    "CUT",
+    "LOST",
+    "DIDNT-STALE",
+    "DIDNT",
+    "DID-UNLANDED",
+    "LAUNCHED",
+    "ABANDONED-UNMERGED",
+)
+ORDER = (
+    "CUT",
+    "LAUNCHED",
+    "DID-UNLANDED",
+    "DIDNT-STALE",
+    "LANDED",
+    "ABANDONED",
+    "ABANDONED-UNMERGED",
+    "LOST",
+    "DIDNT",
+    "DONE",
+    "HOLD",
+    "OLD",
+    "SUPERSEDED",
+)
+
+
+def live_work():
+    if "live_work" in sys.modules:
+        return sys.modules["live_work"]
+    loader = importlib.machinery.SourceFileLoader("live_work", str(HERE / "live-work"))
+    spec = importlib.util.spec_from_loader("live_work", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def run(args, timeout=5):
+    try:
+        r = subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+        )
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def code_version():
+    h = hashlib.sha256()
+    for path in (__file__, HERE / "holdlines.py", HERE / "wtcap_lib.py"):
+        try:
+            with open(path, "rb") as stream:
+                h.update(stream.read())
+        except OSError:
+            pass
+    return h.hexdigest()
+
+
+def _sig(st):
+    return f"{st.st_mtime_ns:x}.{st.st_ctime_ns:x}.{st.st_size:x}.{st.st_ino:x}"
+
+
+class Kept:
+
+    def __init__(self, fresh=False):
+        self.version = code_version()
+        self.old_f, self.old_sup, self.old_cards, self.old_git, self.old_meta, self.digest = (
+            {},
+            {},
+            {},
+            {},
+            {},
+            "",
+        )
+        self.f, self.sup, self.cards, self.git, self.meta, self.dirs = {}, {}, {}, {}, {}, {}
+        self.dirty = fresh
+        if fresh:
+            return
+        try:
+            with open(KEEP, "rb") as stream:
+                digest, _, body = stream.read().partition(b"\n")
+            if hashlib.sha256(body).hexdigest().encode() == digest:
+                data = json.loads(body)
+                if data["version"] == self.version:
+                    self.old_f = data["f"]
+                    self.old_sup = data.get("sup") or {}
+                    self.old_cards = data.get("cards") or {}
+                    self.old_git = data["git"]
+                    self.old_meta = data.get("meta") or {}
+                    self.digest = digest.decode()
+                    return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        self.dirty = True
+
+    def has(self, directory, name):
+        found = self.dirs.get(directory)
+        if found is None:
+            found = self.dirs[directory] = set(listdir(directory))
+        return name in found
+
+    def one(self, ckey, path, st, parse, limit=6000):
+        if st is None:
+            return parse("")
+        mns = st.st_mtime_ns
+        cd = st.st_ctime_ns - mns
+        sz = st.st_size
+        ino = st.st_ino
+        entry = self.f.get(ckey)
+        if entry is None:
+            old = self.old_f.get(ckey)
+            if (
+                old is not None
+                and old[0] == mns
+                and old[1] == cd
+                and old[2] == sz
+                and old[3] == ino
+            ):
+                self.f[ckey] = old
+                return old[4]
+        elif entry[0] == mns and entry[1] == cd and entry[2] == sz and entry[3] == ino:
+            return entry[4]
+        try:
+            with open(path, "rb") as stream:
+                text = stream.read(limit).decode("utf-8", "replace")
+        except OSError:
+            return parse("")
+        value = parse(text)
+        if time.time() - st.st_mtime > RACY_S:
+            self.f[ckey] = [mns, cd, sz, ino, value]
+            self.dirty = True
+        return value
+
+    def file_st(self, key, st, kind, parse, limit=6000):
+        if st is None:
+            return parse("")
+        rkey = key.removeprefix(ROOT_SLASH)
+        mns = st.st_mtime_ns
+        cd = st.st_ctime_ns - mns
+        sz = st.st_size
+        ino = st.st_ino
+        entry = self.sup.get(rkey)
+        if entry is None or entry[0] != mns or entry[1] != cd or entry[2] != sz or entry[3] != ino:
+            old = self.old_sup.get(rkey)
+            if (
+                old is not None
+                and old[0] == mns
+                and old[1] == cd
+                and old[2] == sz
+                and old[3] == ino
+            ):
+                entry = old
+            else:
+                entry = [mns, cd, sz, ino, {}]
+        vals = entry[4]
+        if kind in vals:
+            self.sup[rkey] = entry
+            return vals[kind]
+        try:
+            with open(key, "rb") as stream:
+                text = stream.read(limit).decode("utf-8", "replace")
+        except OSError:
+            return parse("")
+        value = parse(text)
+        if time.time() - st.st_mtime > RACY_S:
+            vals[kind] = value
+            self.sup[rkey] = entry
+            self.dirty = True
+        return value
+
+    def file(self, key, kind, parse, limit=6000):
+        return self.file_st(key, stat_of(key), kind, parse, limit)
+
+    def lookup(self, key):
+        value = self.git.get(key)
+        if value is None:
+            value = self.old_git.get(key)
+        if value is not None:
+            self.git[key] = value
+        return value
+
+    def set_git(self, key, value):
+        self.git[key] = value
+        if self.old_git.get(key) != value:
+            self.dirty = True
+
+    def save(self):
+        if refused():
+            return
+        if (
+            not self.dirty
+            and self.digest
+            and len(self.f) == len(self.old_f)
+            and len(self.sup) == len(self.old_sup)
+            and len(self.cards) == len(self.old_cards)
+            and len(self.git) == len(self.old_git)
+            and self.meta == self.old_meta
+        ):
+            return
+        body = json.dumps(
+            {
+                "version": self.version,
+                "f": self.f,
+                "sup": self.sup,
+                "cards": self.cards,
+                "git": self.git,
+                "meta": self.meta,
+            },
+            separators=(",", ":"),
+        ).encode()
+        digest = hashlib.sha256(body).hexdigest()
+        if digest == self.digest:
+            self.dirty = False
+            return
+        tmp = None
+        try:
+            KEEP.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".card-ledger-keep.", dir=KEEP.parent)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(digest.encode() + b"\n" + body)
+            os.replace(tmp, KEEP)
+            self.digest = digest
+            self.dirty = False
+            self.old_f, self.old_sup, self.old_cards, self.old_git, self.old_meta = (
+                self.f,
+                self.sup,
+                self.cards,
+                self.git,
+                dict(self.meta),
+            )
+        except OSError as error:
+            print(f"WARN cannot write {rel(KEEP)}: {error.strerror}", file=sys.stderr)
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+
+
+def refused():
+    return not os.environ.get("MDAAI_ROOT") and ROOT.resolve().is_relative_to(WORKTREES.resolve())
+
+
+def head(path, limit=6000):
+    try:
+        with open(path, "rb") as stream:
+            return stream.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def listdir(path):
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
+
+
+STATS = {}
+
+
+def stat_of(path):
+    try:
+        return STATS[path]
+    except KeyError:
+        try:
+            st = os.stat(path)
+        except OSError:
+            st = None
+        STATS[path] = st
+        return st
+
+
+def mtime(path):
+    st = stat_of(str(path))
+    return st.st_mtime if st else None
+
+
+def age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds >= 86400:
+        return f"{seconds // 86400}d{seconds % 86400 // 3600:02d}h"
+    return (
+        f"{seconds // 3600}h{seconds % 3600 // 60:02d}m" if seconds >= 3600 else f"{seconds // 60}m"
+    )
+
+
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import holdlines
+
+holdlines.set_root(ROOT)
+_HOLD_LED = None
+
+HOLD_DEP_ID_RE = re.compile(r"\b[KWD]\d{4}-[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?\b")
+HOLD_WAIT_LAND_RE = re.compile(
+    r"\Awaits for (?:DEPENDS\s+)?"
+    r"([KWD]\d{4}-[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?(?:[\s,]+[KWD]\d{4}-[A-Z0-9](?:[A-Z0-9-]*[A-Z0-9])?)*)"
+    r"\s+to\s+(?:LAND|land)\b"
+)
+
+
+def hold_deps(reason):
+    if reason.startswith("FEED "):
+        return holdlines.feed_deps("HOLD: " + reason)
+    if reason.startswith("DEPENDS not landed"):
+        return HOLD_DEP_ID_RE.findall(reason.split("(")[0])
+    m = HOLD_WAIT_LAND_RE.match(reason)
+    return HOLD_DEP_ID_RE.findall(m.group(1)) if m else []
+
+
+HOLD_DL_DATE_RE = re.compile(
+    r"start no later than (\d{1,2})\.(\d{1,2})\.?\s+(?:at\s+)?(\d{1,2}):(\d{2})", re.I
+)
+HOLD_DL_BY_RE = re.compile(r"\bby (\d{1,2}):(\d{2})\b", re.I)
+DL_SOON_S = 30 * 60
+
+
+def parse_hold_deadline(reason, now, anchor=None):
+    import datetime as dt
+
+    try:
+        m = HOLD_DL_DATE_RE.search(reason)
+        if m:
+            d, mo, h, mi = (int(x) for x in m.groups())
+            cur = dt.datetime.fromtimestamp(now)
+            best = None
+            for y in (cur.year - 1, cur.year, cur.year + 1):
+                t = dt.datetime(y, mo, d, h, mi).timestamp()
+                if best is None or abs(t - now) < abs(best - now):
+                    best = t
+            return best
+        m = HOLD_DL_BY_RE.search(reason)
+        if m:
+            h, mi = int(m.group(1)), int(m.group(2))
+            base = dt.datetime.fromtimestamp(anchor or now)
+            t = base.replace(hour=h, minute=mi, second=0, microsecond=0)
+            if t <= base:
+                t += dt.timedelta(days=1)
+            return t.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return None
+
+
+def deadline_status(dl, now):
+    return "past" if now >= dl else "soon" if dl - now <= DL_SOON_S else "future"
+
+
+def _wait_satisfied(s):
+    global _HOLD_LED
+    if not holdlines.is_wait_line(s):
+        return False
+    if _HOLD_LED is None:
+        _HOLD_LED = holdlines.read_ledger()
+    return holdlines.wait_satisfied(s, _HOLD_LED)
+
+
+def src_fields(body):
+    out = {}
+    for line in body.splitlines():
+        s = line.strip().lstrip("*").strip()
+        if "tier" not in out and s.startswith("TIER "):
+            out["tier"] = (s.split() + ["?"])[1]
+        elif "lander" not in out and s.startswith("LANDER:"):
+            m = re.match(r"LANDER:\s*\**([A-Za-z0-9][A-Za-z0-9_-]*-[A-Za-z0-9_-]*[A-Za-z0-9])", s)
+            if m:
+                out["lander"] = m.group(1)
+        elif "hold" not in out and re.match(r"HOLD:\s*\S", s) and not _wait_satisfied(s):
+            full = " ".join(s[5:].split())
+            out["hold"] = full[:80]
+            out["hold_full"] = full
+        elif "repo" not in out and s.startswith("REPO "):
+            name = s.split()[1]
+            base = re.search(r"\bfrom ([\w./-]+?)\)?(?:[\s,;]|$)", s)
+            path = name if name.startswith("/") else f"/opt/mdaai/work/{name}"
+            out["repo"] = (path, base.group(1) if base else "")
+    return out
+
+
+def _parse_result(text):
+    v = (RESULT_RE.findall(text) or ["DIDNT"])[-1]
+    m = re.search(r"WHY:\S+", text[:600])
+    why = m.group(0) if m else ""
+    shas = list(dict.fromkeys(SHA_RE.findall(text))) if v == "DID" else []
+    return [v, why, shas]
+
+
+def result_info(ckey, path, st, kept):
+    return kept.one(ckey, path, st, _parse_result, 4000)
+
+
+def verdict(path, kept):
+    return result_info("r:" + rel(path), path, stat_of(path), kept)[0]
+
+
+def why_of(path, kept):
+    return result_info("r:" + rel(path), path, stat_of(path), kept)[1]
+
+
+def autoland_doc(text):
+    try:
+        d = json.loads(text)
+        if not isinstance(d, dict):
+            return None
+        path = d.get("path") or []
+        if isinstance(path, str):
+            path = path.split()
+        par = next((str(x)[9:] for x in path if str(x).startswith("redirect>")), "")
+        job = d.get("job")
+        job = job if isinstance(job, str) else ""
+        side = d.get("side")
+        side_jid = (
+            side.get("jid")
+            if isinstance(side, dict)
+            and side.get("state") == "running"
+            and isinstance(side.get("jid"), str)
+            else ""
+        )
+        lu = d.get("land_unit")
+        lu = lu if isinstance(lu, str) else ""
+        return [d.get("step"), d.get("end"), par, job, side_jid, lu]
+    except ValueError:
+        return None
+
+
+def autoland_read_entry(ident, entries, kept):
+    e = entries.get(ident)
+    if e is None:
+        return None
+    path = e.path
+    st = STATS.get(path)
+    if st is None and path not in STATS:
+        try:
+            st = e.stat()
+        except OSError:
+            st = None
+        STATS[path] = st
+    return kept.one("a/" + ident, path, st, autoland_doc, -1)
+
+
+def is_autoland_helper(ident, landed, gone, branches, autoland_entries):
+    if "-A" not in ident:
+        return False
+    m = AUTOLAND_FIX.match(ident)
+    if not m:
+        return False
+    parent = m.group(1)
+    e = autoland_entries.get(parent)
+    if e is not None:
+        try:
+            if e.is_file():
+                return True
+        except OSError:
+            pass
+    if parent in gone:
+        return bool(LANDED_VIA.match(gone[parent]))
+    if parent in landed:
+        return True
+    br = branches.get(parent, [])
+    return bool(br and all(b[1] for b in br))
+
+
+def repo_list(srcs):
+    rows, seen = [], set()
+    lw = live_work()
+    candidates = list(lw.repos())
+    if os.environ.get("CARD_LEDGER_NO_SELF_REPO") != "1":
+        candidates.append((str(ROOT), "main"))
+    candidates += [tuple(f["repo"]) for f in srcs.values() if f.get("repo") and f["repo"][1]]
+    for path, base in candidates:
+        key = (os.path.realpath(path), base)
+        if key in seen or not base or not os.path.exists(os.path.join(path, ".git")):
+            continue
+        seen.add(key)
+        rows.append((path, base))
+    return rows
+
+
+def base_refs(base):
+    if base.startswith("refs/"):
+        return [base]
+    return [f"refs/{base}", f"refs/tags/{base}", f"refs/heads/{base}", f"refs/remotes/{base}"]
+
+
+def read_refs(path, bases):
+    patterns = ["refs/heads/card/"] + [ref for base in bases for ref in base_refs(base)]
+    out = run(
+        [
+            "git",
+            "-C",
+            path,
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(committerdate:unix)",
+            *patterns,
+        ]
+    )
+    refs = {}
+    for line in (out or "").splitlines():
+        ref, sha, peeled, when = line.split("\t")
+        refs[ref] = (peeled or sha, float(when or 0))
+    return refs
+
+
+def card_commits(path, real, base_sha, cards, kept):
+    out, unknown = {}, []
+    for _ident, tip, _when in cards:
+        known = kept.lookup(f"{real}|{base_sha}|{tip}")
+        if known is None:
+            unknown.append(tip)
+        else:
+            out[tip] = known
+    if not unknown:
+        return out
+    merged = run(
+        [
+            "git",
+            "-C",
+            path,
+            "for-each-ref",
+            f"--merged={base_sha}",
+            "--format=%(objectname)",
+            "refs/heads/card/",
+        ]
+    )
+    merged = set((merged or "").split())
+    for tip in unknown:
+        if tip in merged:
+            commits = []
+        else:
+            log = run(["git", "-C", path, "log", "--format=%H", f"{base_sha}..{tip}"])
+            if log is None:
+                out[tip] = None
+                continue
+            commits = log.split()
+        out[tip] = commits
+        kept.set_git(f"{real}|{base_sha}|{tip}", commits)
+    return out
+
+
+def landed_ids(path, real, base, base_sha, kept):
+    day = time.strftime("%Y-%m-%d", time.localtime(NOW))
+    key = f"{real}|{base_sha}|{base}|{HISTORY_DAYS}|{day}"
+    known = kept.lookup(key)
+    if known is not None:
+        return known
+    log = run(
+        ["git", "-C", path, "log", base_sha, f"--since={HISTORY_DAYS}.days", "--format=%s"],
+        timeout=10,
+    )
+    if log is None:
+        return []
+    found = {}
+    for subject in log.splitlines():
+        m = re.match(r"([A-Za-z0-9][A-Za-z0-9_-]*):", subject)
+        if m:
+            found[m.group(1)] = 1
+        m = re.match(r"(?:chore: )?[Ll]and ([A-Z][A-Za-z0-9_-]*[0-9A-Z])\b", subject)
+        if m:
+            found[m.group(1)] = 1
+        for ident in re.findall(
+            r"card/([A-Za-z0-9][A-Za-z0-9_-]*)'? into " + re.escape(base) + r"\b", subject
+        ):
+            found[ident] = 1
+        if base in ("main", "master"):
+            m = re.fullmatch(
+                r"Merge (?:remote-tracking )?branch '(?:refs/heads/)?card/([A-Za-z0-9][A-Za-z0-9_-]*)'",
+                subject,
+            )
+            if m:
+                found[m.group(1)] = 1
+    res_list = list(found)
+    kept.set_git(key, res_list)
+    return res_list
+
+
+def git_facts(repos, kept):
+    branches, landed, unmerged_shas = {}, {}, {}
+    bases, refs_of = {}, {}
+    for path, base in repos:
+        bases.setdefault(os.path.realpath(path), []).append(base)
+    for path, base in repos:
+        name = os.path.basename(path.rstrip("/"))
+        real = os.path.realpath(path)
+        if real not in refs_of:
+            refs_of[real] = read_refs(path, bases[real])
+        refs = refs_of[real]
+        base_sha = next((refs[r][0] for r in base_refs(base) if r in refs), None)
+        if not base_sha:
+            base_sha = (
+                run(["git", "-C", path, "rev-parse", "--verify", "-q", f"{base}^{{commit}}"]) or ""
+            ).strip()
+        if not base_sha:
+            continue
+        cards = [
+            (ref[len("refs/heads/card/") :], sha, when)
+            for ref, (sha, when) in sorted(refs.items())
+            if ref.startswith("refs/heads/card/")
+        ]
+        commits = card_commits(path, real, base_sha, cards, kept)
+        for ident, tip, when in cards:
+            merged = commits[tip] == []
+            branches.setdefault(ident, []).append((name, merged, when))
+            for sha in commits[tip] or ():
+                if len(sha) >= 7:
+                    unmerged_shas.setdefault(sha[:7], []).append((sha, name, ident))
+        for ident in landed_ids(path, real, base, base_sha, kept):
+            landed.setdefault(ident, name)
+    return branches, landed, unmerged_shas
+
+
+SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+
+
+def unmerged_card_sha(shas, unmerged_shas):
+    if not unmerged_shas or not shas:
+        return None
+    for cand in shas:
+        for full, rname, other in unmerged_shas.get(cand[:7], ()):
+            if full.startswith(cand):
+                return cand, rname, other
+    return None
+
+
+LANDED_VIA = re.compile(r"landed via \S+ (?:[0-9a-f]{7,40}|ring \d+)\b")
+
+
+def abandoned_map():
+    out = {}
+    for line in head(STATE / "main/abandoned.txt", 400000).splitlines():
+        if line.strip() and not line.startswith("#"):
+            ident, _, reason = line.strip().partition(" ")
+            out[ident] = reason.strip()
+    return out
+
+
+REWORK = re.compile(r"-?(?:R|FIX|REWORK|MERGEFIX|V|N)?\d*\Z|-r\d+\Z")
+
+
+def body_file(ident, srcs):
+    if ident in srcs:
+        return f"{SRC_DIR}/{ident}.md", 200000
+    return f"{WORKERS_DIR}/{ident}.brief.md", 6000
+
+
+def depends_on(ident, srcs, kept):
+
+    def parse(text):
+        out = set()
+        for l in text.splitlines():
+            l = l.lstrip("* ")
+            if l.startswith("DEPENDS"):
+                out.update(x for x in re.split(r"[\s,]+", l.partition(":")[2]) if x)
+        return sorted(out)
+
+    path, limit = body_file(ident, srcs)
+    return kept.file(path, "d", parse, limit)
+
+
+def names(ident, other, srcs, kept):
+
+    def parse(text):
+        text = "\n".join(l for l in text.splitlines() if not l.lstrip("* ").startswith("DEPENDS"))
+        return bool(re.search(r"(?<![\w-])" + re.escape(other) + r"(?![\w-])", text))
+
+    path, limit = body_file(ident, srcs)
+    return kept.file(path, "n:" + other, parse, limit)
+
+
+ROUND_MARK = re.compile(r"(.*?)-(?:R|r|AF|ACI|AC|AJ)(\d+)\Z|(.*[A-Za-z])(\d)\Z")
+WAVE_ONLY_RE = re.compile(r"W\d+\Z")
+
+
+CARD_ROUND = re.compile(r"(.+)-(?:R|AF|ACI|AC)\d+\Z")
+
+
+def round_of(ident, known):
+    m = ROUND_MARK.match(ident)
+    if not m:
+        return None
+    parent, n = (m.group(1), m.group(2)) if m.group(1) is not None else (m.group(3), m.group(4))
+    if not parent or not (parent in known or not WAVE_ONLY_RE.match(parent)):
+        return None
+    return parent, int(n)
+
+
+def superseded(rows, srcs, kept, ensure_first=None):
+    cands = [
+        r
+        for r in rows
+        if r["state"] in ("CUT", "LOST", "DIDNT", "DIDNT-STALE", "DID-UNLANDED", "OLD")
+    ]
+    if not cands:
+        return
+    by_id = {r["id"]: r for r in rows}
+    cand_ids = {r["id"] for r in cands}
+    cand_rounds = {}
+    cand_stems = set()
+    for r in cands:
+        rd = round_of(r["id"], by_id)
+        if rd:
+            cand_rounds[r["id"]] = rd
+            cand_stems.add(rd[0])
+    stems = {}
+    if cand_stems:
+        short_stems = [s for s in cand_stems if len(s) < 8]
+        stem_p8 = {s[:8] for s in cand_stems if len(s) >= 8}
+        short_p = {s[0] for s in short_stems}
+        for r in rows:
+            rid = r["id"]
+            if rid[-1].isdigit() and (rid[:8] in stem_p8 or (short_p and rid[0] in short_p)):
+                rd = round_of(rid, by_id)
+                if rd and rd[0] in cand_stems:
+                    stems.setdefault(rd[0], []).append((rd[1], r))
+    reworks = {}
+    short_cands = [a for a in cand_ids if len(a) < 8]
+    cand_p8 = {a[:8] for a in cand_ids if len(a) >= 8}
+    short_cp = {a[0] for a in short_cands}
+    for b, rb in by_id.items():
+        if b[:8] not in cand_p8 and not (short_cp and b[0] in short_cp):
+            continue
+        lb = len(b)
+        for k in range(max(1, lb - 12), lb):
+            prefix = b[:k]
+            if (
+                prefix in cand_ids
+                and not (b[k].isdigit() and b[k - 1].isdigit())
+                and REWORK.fullmatch(b[k:])
+            ):
+                reworks.setdefault(prefix, []).append(rb)
+    for r in cands:
+        a = r["id"]
+        rws = reworks.get(a)
+        rd = cand_rounds.get(a)
+        stm = stems.get(rd[0]) if rd else None
+        if not rws and not stm:
+            continue
+        if ensure_first:
+            ensure_first(r)
+        newer = []
+        if rws:
+            for rb in rws:
+                if ensure_first:
+                    ensure_first(rb)
+                if rb["first"] > r["first"] and a not in depends_on(rb["id"], srcs, kept):
+                    newer.append(rb)
+        if stm:
+            for n, rb in stm:
+                if n > rd[1]:
+                    if ensure_first:
+                        ensure_first(rb)
+                    if (
+                        rb["first"] > r["first"]
+                        and a not in depends_on(rb["id"], srcs, kept)
+                        and names(rb["id"], a, srcs, kept)
+                    ):
+                        newer.append(rb)
+        if newer:
+            b = max(newer, key=lambda x: x["first"])
+            r["evidence"] = f"superseded by {b['id']} ({b['state']}); was {r['state']}"
+            r["state"], r["waiting"] = "SUPERSEDED", False
+
+
+_HOLD_LINE_RE = re.compile(r"HOLD:\s*\S")
+
+
+def _parse_fields(text):
+    out = {}
+    hc = None
+    for line in text.splitlines():
+        s = line.strip().lstrip("*").strip()
+        if "tier" not in out and s.startswith("TIER "):
+            out["tier"] = (s.split() + ["?"])[1]
+        elif "lander" not in out and s.startswith("LANDER:"):
+            m = re.match(r"LANDER:\s*\**([A-Za-z0-9][A-Za-z0-9_-]*-[A-Za-z0-9_-]*[A-Za-z0-9])", s)
+            if m:
+                out["lander"] = m.group(1)
+        elif "hold" not in out and _HOLD_LINE_RE.match(s):
+            if holdlines.is_wait_line(s):
+                if hc is None:
+                    hc = []
+                hc.append(s)
+            elif hc is not None:
+                hc.append(s)
+                out["_hc"] = hc
+                out["hold"] = ""
+            else:
+                full = " ".join(s[5:].split())
+                out["hold"] = full[:80]
+                out["hold_full"] = full
+        elif "repo" not in out and s.startswith("REPO "):
+            name = s.split()[1]
+            base = re.search(r"\bfrom ([\w./-]+?)\)?(?:[\s,;]|$)", s)
+            path = name if name.startswith("/") else f"/opt/mdaai/work/{name}"
+            out["repo"] = [path, base.group(1) if base else ""]
+    if hc is not None and "_hc" not in out:
+        out["_hc"] = hc
+    return out
+
+
+def _resolve_hold(f):
+    hc = f.get("_hc")
+    if hc is None:
+        h = f.get("hold")
+        return (h, f.get("hold_full", h)) if h else ("", "")
+    for s in hc:
+        if not _wait_satisfied(s):
+            full = " ".join(s[5:].split())
+            return full[:80], full
+    return "", ""
+
+
+def fields_of(ckey, path, kept, st=None):
+    return kept.one(ckey, path, st if st is not None else stat_of(path), _parse_fields, 200000)
+
+
+def _parse_model(text):
+    m = re.search(r"--model\s+\"?([A-Za-z0-9_.:-]+)", text)
+    return re.sub(r"^claude-", "", m.group(1)) if m else "?"
+
+
+def model_of_entry(ident, entry, kept):
+    if entry is None:
+        return "?"
+    path = entry.path
+    st = STATS.get(path)
+    if st is None and path not in STATS:
+        try:
+            st = entry.stat()
+        except OSError:
+            st = None
+        STATS[path] = st
+    return kept.one("m/" + ident, path, st, _parse_model, 20000)
+
+
+def _jobs_ids():
+    fake = os.environ.get("LIVE_WORK_JOBS")
+    if fake is not None:
+        return set(fake.split())
+    ids, me = set(), str(os.getpid())
+    try:
+        with os.scandir("/proc") as it:
+            for e in it:
+                name = e.name
+                if not name[0].isdigit() or name == me or not name.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{name}/cmdline", "rb") as stream:
+                        raw = stream.read(4096)
+                except OSError:
+                    continue
+                if b"jobs-card-bwrap" not in raw:
+                    continue
+                argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+                if (
+                    len(argv) >= 2
+                    and "python" in os.path.basename(argv[0])
+                    and any("jobs-card-bwrap" in a for a in argv[1:3])
+                ):
+                    ids.add(argv[-1])
+    except OSError:
+        pass
+    return ids
+
+
+_LAST_KEPT = None
+
+
+def _entry_stat(entry):
+    path = entry.path
+    st = STATS.get(path)
+    if st is None and path not in STATS:
+        try:
+            st = entry.stat()
+        except OSError:
+            st = None
+        STATS[path] = st
+    return st
+
+
+_M64 = (1 << 64) - 1
+_FNV_PRIME = 0x100000001B3
+_NAME_KEY = attrgetter("name")
+
+
+class Feeder:
+
+    UNIT = re.compile(r"FEED[A-Za-z0-9]*-feeder")
+    UNTRIED_S = 3600
+
+    def __init__(self, bg, landed, gone):
+        self.landed, self.gone = landed, gone
+        self.off = None
+        self.rows, self.ended, self.waits = {}, {}, {}
+        self.led = self.smpl = None
+        units = [j for j in bg if self.UNIT.fullmatch(j)]
+        unit = max(units, key=lambda j: bg[j]) if units else None
+        if unit is None:
+            self.off = "the feeder is not active"
+        folder = self.folder(unit)
+        if folder is None:
+            self.off = self.off or "the folder of the feeder is not known"
+            return
+        try:
+            for line in (folder / "feed.tsv").read_text(errors="replace").split("\n"):
+                r = line.split("\t")
+                if line[:1] != "#" and len(r) > 1:
+                    self.rows[r[0]] = [n.strip() for n in (r + ["-"])[2].split(",")]
+            for line in self.optional(folder / "feed.done").split("\n"):
+                r = line.split("\t")
+                if len(r) > 1:
+                    self.ended[r[0]] = r[-1]
+            self.waits = json.loads(self.optional(folder / "feed.wait") or "{}")
+            if not isinstance(self.waits, dict):
+                raise TypeError("feed.wait")
+        except (OSError, TypeError, ValueError) as error:
+            self.waits = {}
+            self.off = self.off or f"the list of the feeder cannot be read ({type(error).__name__})"
+
+    @staticmethod
+    def optional(path):
+        try:
+            return path.read_text(errors="replace")
+        except FileNotFoundError:
+            return ""
+
+    @staticmethod
+    def default(name):
+        try:
+            m = re.search(
+                r'os\.environ\.get\("' + name + r'"\) or "([^"]+)"', (HERE / "feed").read_text()
+            )
+        except OSError:
+            return None
+        return m.group(1) if m else None
+
+    def folder(self, unit):
+        name = None
+        if unit:
+            shown = run(
+                ["systemctl", "--user", "show", "-p", "ExecStart", "--value", f"mdaai-bg-{unit}"]
+            )
+            m = re.search(r"argv\[\]=(.*?) ;", shown or "")
+            args = m.group(1).split() if m else []
+            at = next((k for k, a in enumerate(args) if a.rsplit("/", 1)[-1] == "feed"), None)
+            if at is None:
+                return None
+            name = args[at + 1] if len(args) > at + 1 else None
+        name = name or self.default("FEED_DIR")
+        return ROOT / name if name else None
+
+    def landed_at(self, need):
+        if need in ("-", ""):
+            return 0
+        auto = STATE / f"autoland/{need}.json"
+        try:
+            end = json.loads(auto.read_text()).get("end")
+        except (OSError, ValueError, AttributeError):
+            end = None
+        if self.led is None:
+            self.led = holdlines.read_ledger()
+            app = os.environ.get("FEED_APP") or self.default("FEED_APP")
+            try:
+                self.smpl = Path(app or "/nonexistent", "plan/STATUS.tsv").read_text(
+                    errors="replace"
+                )
+            except OSError:
+                self.smpl = ""
+        if (
+            end == "LANDED"
+            or need in self.landed
+            or holdlines.resolve(need, self.led)[0]
+            or re.search(rf"(?m)^{re.escape(need)}\t.*\bdone\b", self.smpl)
+        ):
+            return mtime(auto) or 0
+        return None
+
+    def ask(self, ident, anchor):
+        if ident not in self.rows:
+            return None, "the feeder has no row for it"
+        end, w = self.ended.get(ident), self.waits.get(ident)
+        if end is not None and not end.startswith("REFUSED"):
+            return None, "the feeder has ended its row: " + end[:60]
+        if end is not None and w is None:
+            return "refused", "the feeder REFUSED: " + end[7:].strip()[:160]
+        if self.off:
+            return "dropped", self.off
+        needs = self.rows[ident]
+        bad = [n for n in needs if n in self.gone]
+        if bad:
+            return "dropped", f"need {bad[0]} is abandoned"
+        met = {n: self.landed_at(n) for n in needs}
+        still = [n for n in needs if met[n] is None]
+        if still:
+            return "live", ",".join(still)
+        if w is not None:
+            try:
+                last = float(w["at"])
+                why = str(w["why"])
+            except (KeyError, TypeError, ValueError):
+                return "dropped", "its entry in feed.wait cannot be read"
+        else:
+            last, why = max([anchor, *met.values()]), None
+        idle = int(max(0, NOW - last)) // 60
+        if NOW - last >= self.UNTRIED_S:
+            return "dropped", f"the feeder has not tried it for {idle} min, its needs have landed"
+        if why is None:
+            return "live", "its first try, its needs have landed"
+        why = why[max(why.find("WHY:"), 0) :].split(" (override")[0]
+        return "live", f"a free place, tried {idle} min ago: {why[:120]}"
+
+
+def ledger(fresh=False):
+    global _LAST_KEPT
+    lw = live_work()
+    STATS.clear()
+    kept = Kept(fresh)
+    _LAST_KEPT = kept
+    if kept.old_meta:
+        kept.meta.update(kept.old_meta)
+    old_cards = kept.old_cards
+    new_cards = kept.cards
+    jobs_out = str(lw.JOBS_OUT)
+    jobs_dir = str(STATE / "jobs")
+    now = NOW
+    now_real = time.time()
+    id_match = ID_RE.match
+
+    src_entries = {}
+    try:
+        with os.scandir(SRC_DIR) as it:
+            for e in it:
+                name = e.name
+                if name[-1] != "d" or not name.endswith(".md") or name[0] == "_":
+                    continue
+                stem = name[:-3]
+                if stem in old_cards or id_match(stem):
+                    src_entries[stem] = e
+    except OSError:
+        pass
+
+    brief_dir_entries = {}
+    wres_e = {}
+    wres_dotted = []
+    run_sh_entries = {}
+    worker_log_entries = {}
+    try:
+        with os.scandir(WORKERS_DIR) as it:
+            for e in it:
+                name = e.name
+                last = name[-1]
+                if last == "d" and name.endswith(".brief.md"):
+                    stem = name[:-9]
+                    if stem in old_cards or id_match(stem):
+                        brief_dir_entries[stem] = e
+                elif last == "h" and name.endswith(".run.sh"):
+                    run_sh_entries[name[:-7]] = e
+                elif last == "g" and name.endswith(".log"):
+                    worker_log_entries[name[:-4]] = e
+                if ".result" in name:
+                    at = name.find(".result")
+                    if at > 0:
+                        base = name[:at]
+                        if "." in base:
+                            wres_dotted.append((base, e))
+                        else:
+                            prev = wres_e.get(base)
+                            if prev is None:
+                                wres_e[base] = e
+                            elif type(prev) is list:
+                                prev.append(e)
+                            else:
+                                wres_e[base] = [prev, e]
+    except OSError:
+        pass
+
+    cres_e = {}
+    cres_dotted = []
+    jobs_launch_entries = {}
+    try:
+        with os.scandir(jobs_dir) as it:
+            for e in it:
+                name = e.name
+                if name[-1] == "g":
+                    if name.endswith(".launch.log"):
+                        stem = name[:-11]
+                        prev = jobs_launch_entries.get(stem)
+                        if prev is None:
+                            jobs_launch_entries[stem] = e
+                        elif type(prev) is list:
+                            prev.append(e)
+                        else:
+                            jobs_launch_entries[stem] = [prev, e]
+                    elif name.endswith(".log"):
+                        stem = name[:-4]
+                        prev = jobs_launch_entries.get(stem)
+                        if prev is None:
+                            jobs_launch_entries[stem] = e
+                        elif type(prev) is list:
+                            prev.append(e)
+                        else:
+                            jobs_launch_entries[stem] = [prev, e]
+                if ".result" in name:
+                    at = name.find(".result")
+                    if at > 0:
+                        base = name[:at]
+                        if "." in base:
+                            cres_dotted.append((base, e))
+                        else:
+                            prev = cres_e.get(base)
+                            if prev is None:
+                                cres_e[base] = e
+                            elif type(prev) is list:
+                                prev.append(e)
+                            else:
+                                cres_e[base] = [prev, e]
+    except OSError:
+        pass
+
+    autoland_entries = {}
+    try:
+        with os.scandir(AUTOLAND_DIR) as it:
+            for e in it:
+                name = e.name
+                if name[-1] == "n" and name.endswith(".json"):
+                    autoland_entries[name[:-5]] = e
+    except OSError:
+        pass
+
+    outbox_entries = {}
+    try:
+        with os.scandir(jobs_out) as it:
+            for e in it:
+                outbox_entries[e.name] = e
+    except OSError:
+        pass
+
+    worktree_entries = {}
+    try:
+        with os.scandir(str(WORKTREES)) as it:
+            for e in it:
+                worktree_entries[e.name] = e
+    except OSError:
+        pass
+
+    recent_srcs = {}
+    src_stats = {}
+    for stem, e in src_entries.items():
+        try:
+            st = e.stat()
+        except OSError:
+            st = None
+        src_stats[stem] = st
+        if st and now - st.st_mtime < HORIZON_S:
+            STATS[e.path] = st
+            recent_srcs[stem] = fields_of("s/" + stem, e.path, kept, st)
+
+    unit_map = lw.units()
+    workers = {
+        n[len("mdaai-w-") :].removesuffix(".service"): t
+        for n, t in unit_map.items()
+        if n.startswith("mdaai-w-")
+    }
+    bg = {
+        n[len("mdaai-bg-") :].removesuffix(".service"): t
+        for n, t in unit_map.items()
+        if n.startswith("mdaai-bg-")
+    }
+    jobs = _jobs_ids()
+    repos = repo_list(recent_srcs)
+    branches, landed, unmerged_shas = git_facts(repos, kept)
+    ids = set(src_entries) | set(brief_dir_entries) | set(workers) | jobs | set(branches)
+
+    for target, dotted in ((wres_e, wres_dotted), (cres_e, cres_dotted)):
+        for base, e in dotted:
+            ident = base if base in ids else base.rsplit(".", 1)[0]
+            if ident not in ids:
+                continue
+            prev = target.get(ident)
+            if prev is None:
+                target[ident] = e
+            elif type(prev) is list:
+                prev.append(e)
+            else:
+                target[ident] = [prev, e]
+
+    running = {}
+    for w, t in workers.items():
+        running[w] = (t, f"unit mdaai-w-{w}")
+    for c in jobs:
+        running.setdefault(c, (now, "jobs bwrap"))
+    job_prefixes = {j: [j[:k] for k, c in enumerate(j) if c == "-"] for j in bg}
+    bg_owners = {p for prefixes in job_prefixes.values() for p in prefixes}
+    land_jobs = {}
+    for j, prefixes in job_prefixes.items():
+        for prefix in prefixes:
+            if "land" in j[len(prefix) :].lower():
+                land_jobs.setdefault(prefix, []).append(j)
+    for job, t in bg.items():
+        owner = next((p for p in reversed(job_prefixes[job]) if p in ids), None)
+        if owner and owner not in running:
+            running[owner] = (t, f"bg mdaai-bg-{job}")
+
+    launches_cache = {}
+
+    def launch_of(ident):
+        if ident in launches_cache:
+            return launches_cache[ident]
+        best_t = 0
+        sources = None
+        cl = jobs_launch_entries.get(ident)
+        if cl is not None:
+            for e in cl if type(cl) is list else (cl,):
+                st = _entry_stat(e)
+                if st is not None:
+                    if sources is None:
+                        sources = set()
+                    sources.add("jobs")
+                    best_t = max(best_t, st.st_mtime)
+        rs = run_sh_entries.get(ident)
+        if rs is not None:
+            st = _entry_stat(rs)
+            if st is not None:
+                if sources is None:
+                    sources = set()
+                sources.add("worker")
+                best_t = max(best_t, st.st_mtime)
+        wl = worker_log_entries.get(ident)
+        if wl is not None:
+            st = _entry_stat(wl)
+            if st is not None:
+                if sources is None:
+                    sources = set()
+                sources.add("worker")
+                best_t = max(best_t, st.st_mtime)
+        oe = outbox_entries.get(ident)
+        if oe is not None:
+            st = _entry_stat(oe)
+            if st is not None:
+                if sources is None:
+                    sources = set()
+                sources.add("out")
+                best_t = max(best_t, st.st_mtime)
+        we = worktree_entries.get(ident)
+        if we is not None:
+            st = _entry_stat(we)
+            if st is not None:
+                if sources is None:
+                    sources = set()
+                sources.add("worktree")
+                best_t = max(best_t, st.st_mtime)
+        val = (best_t, sources) if sources is not None else None
+        launches_cache[ident] = val
+        return val
+
+    src_get = src_entries.get
+    src_st_get = src_stats.get
+    brf_get = brief_dir_entries.get
+    run_get = run_sh_entries.get
+    auto_get = autoland_entries.get
+    wres_get = wres_e.get
+    cres_get = cres_e.get
+    wlog_get = worker_log_entries.get
+    clog_get = jobs_launch_entries.get
+    out_get = outbox_entries.get
+    wt_get = worktree_entries.get
+
+    def card_sig(ident, inc_launch, check_racy=False):
+        h = 0xCBF29CE484222325
+        mask = _M64
+        prime = _FNV_PRIME
+        se = src_get(ident)
+        if se is not None:
+            st = src_st_get(ident)
+            if st is None or (check_racy and now_real - st.st_mtime <= RACY_S):
+                return None
+            m = st.st_mtime_ns
+            h = (
+                (h * prime + 1)
+                ^ m
+                ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                ^ (st.st_size << 17)
+                ^ (st.st_ino << 33)
+            ) & mask
+        be = brf_get(ident)
+        if be is not None:
+            try:
+                st = be.stat()
+            except OSError:
+                return None
+            if check_racy and now_real - st.st_mtime <= RACY_S:
+                return None
+            m = st.st_mtime_ns
+            h = (
+                (h * prime + 2)
+                ^ m
+                ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                ^ (st.st_size << 17)
+                ^ (st.st_ino << 33)
+            ) & mask
+            rs = run_get(ident)
+            if rs is not None:
+                try:
+                    st = rs.stat()
+                except OSError:
+                    return None
+                if check_racy and now_real - st.st_mtime <= RACY_S:
+                    return None
+                m = st.st_mtime_ns
+                h = (
+                    (h * prime + 3)
+                    ^ m
+                    ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                    ^ (st.st_size << 17)
+                    ^ (st.st_ino << 33)
+                ) & mask
+        elif inc_launch:
+            rs = run_get(ident)
+            if rs is not None:
+                try:
+                    st = rs.stat()
+                except OSError:
+                    return None
+                if check_racy and now_real - st.st_mtime <= RACY_S:
+                    return None
+                m = st.st_mtime_ns
+                h = (
+                    (h * prime + 3)
+                    ^ m
+                    ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                    ^ (st.st_size << 17)
+                    ^ (st.st_ino << 33)
+                ) & mask
+        ae = auto_get(ident)
+        if ae is not None:
+            try:
+                st = ae.stat()
+            except OSError:
+                return None
+            if check_racy and now_real - st.st_mtime <= RACY_S:
+                return None
+            m = st.st_mtime_ns
+            h = (
+                (h * prime + 4)
+                ^ m
+                ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                ^ (st.st_size << 17)
+                ^ (st.st_ino << 33)
+            ) & mask
+        cr = cres_get(ident)
+        if cr is not None:
+            if type(cr) is list:
+                if len(cr) > 1:
+                    cr.sort(key=_NAME_KEY)
+                for e in cr:
+                    try:
+                        st = e.stat()
+                    except OSError:
+                        return None
+                    if check_racy and now_real - st.st_mtime <= RACY_S:
+                        return None
+                    m = st.st_mtime_ns
+                    h = (
+                        (h * prime + 5)
+                        ^ m
+                        ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                        ^ (st.st_size << 17)
+                        ^ (st.st_ino << 33)
+                    ) & mask
+            else:
+                try:
+                    st = cr.stat()
+                except OSError:
+                    return None
+                if check_racy and now_real - st.st_mtime <= RACY_S:
+                    return None
+                m = st.st_mtime_ns
+                h = (
+                    (h * prime + 5)
+                    ^ m
+                    ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                    ^ (st.st_size << 17)
+                    ^ (st.st_ino << 33)
+                ) & mask
+        wr = wres_get(ident)
+        if wr is not None:
+            if type(wr) is list:
+                if len(wr) > 1:
+                    wr.sort(key=_NAME_KEY)
+                for e in wr:
+                    try:
+                        st = e.stat()
+                    except OSError:
+                        return None
+                    if check_racy and now_real - st.st_mtime <= RACY_S:
+                        return None
+                    m = st.st_mtime_ns
+                    h = (
+                        (h * prime + 6)
+                        ^ m
+                        ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                        ^ (st.st_size << 17)
+                        ^ (st.st_ino << 33)
+                    ) & mask
+            else:
+                try:
+                    st = wr.stat()
+                except OSError:
+                    return None
+                if check_racy and now_real - st.st_mtime <= RACY_S:
+                    return None
+                m = st.st_mtime_ns
+                h = (
+                    (h * prime + 6)
+                    ^ m
+                    ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                    ^ (st.st_size << 17)
+                    ^ (st.st_ino << 33)
+                ) & mask
+        oe = out_get(ident)
+        if oe is not None:
+            p = f"{jobs_out}/{ident}/result"
+            try:
+                st = os.stat(p)
+            except OSError:
+                st = None
+            if st is not None:
+                if check_racy and now_real - st.st_mtime <= RACY_S:
+                    return None
+                m = st.st_mtime_ns
+                h = (
+                    (h * prime + 7)
+                    ^ m
+                    ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                    ^ (st.st_size << 17)
+                    ^ (st.st_ino << 33)
+                ) & mask
+        if inc_launch:
+            cl = clog_get(ident)
+            if cl is not None:
+                if type(cl) is list:
+                    if len(cl) > 1:
+                        cl.sort(key=_NAME_KEY)
+                    for e in cl:
+                        try:
+                            st = e.stat()
+                        except OSError:
+                            return None
+                        if check_racy and now_real - st.st_mtime <= RACY_S:
+                            return None
+                        m = st.st_mtime_ns
+                        h = (
+                            (h * prime + 8)
+                            ^ m
+                            ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                            ^ (st.st_size << 17)
+                            ^ (st.st_ino << 33)
+                        ) & mask
+                else:
+                    try:
+                        st = cl.stat()
+                    except OSError:
+                        return None
+                    if check_racy and now_real - st.st_mtime <= RACY_S:
+                        return None
+                    m = st.st_mtime_ns
+                    h = (
+                        (h * prime + 8)
+                        ^ m
+                        ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                        ^ (st.st_size << 17)
+                        ^ (st.st_ino << 33)
+                    ) & mask
+            wl = wlog_get(ident)
+            if wl is not None:
+                try:
+                    st = wl.stat()
+                except OSError:
+                    return None
+                if check_racy and now_real - st.st_mtime <= RACY_S:
+                    return None
+                m = st.st_mtime_ns
+                h = (
+                    (h * prime + 9)
+                    ^ m
+                    ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                    ^ (st.st_size << 17)
+                    ^ (st.st_ino << 33)
+                ) & mask
+            if oe is not None:
+                try:
+                    st = oe.stat()
+                except OSError:
+                    return None
+                if check_racy and now_real - st.st_mtime <= RACY_S:
+                    return None
+                m = st.st_mtime_ns
+                h = (
+                    (h * prime + 10)
+                    ^ m
+                    ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                    ^ (st.st_size << 17)
+                    ^ (st.st_ino << 33)
+                ) & mask
+            we = wt_get(ident)
+            if we is not None:
+                try:
+                    st = we.stat()
+                except OSError:
+                    return None
+                if check_racy and now_real - st.st_mtime <= RACY_S:
+                    return None
+                m = st.st_mtime_ns
+                h = (
+                    (h * prime + 11)
+                    ^ m
+                    ^ ((st.st_ctime_ns - m) * 2862933555777941757)
+                    ^ (st.st_size << 17)
+                    ^ (st.st_ino << 33)
+                ) & mask
+        return h
+
+    gone = abandoned_map()
+    feeder = None
+    mentioned_by = {}
+    for w in sorted(workers):
+        for tok in set(re.findall(r"[\w-]+", head(WORKERS / f"{w}.brief.md", 60000))):
+            if tok in ids and tok != w:
+                mentioned_by.setdefault(tok, []).append(w)
+
+    active_ids = set(running) | set(branches) | set(mentioned_by) | set(land_jobs)
+    rows = []
+    need_first_launch = set()
+    wait_states = ("CUT", "LOST", "DIDNT-STALE", "DID-UNLANDED")
+    old_states = ("CUT", "LOST", "DIDNT-STALE")
+    helper_search = HELPER.search
+    landed_via_match = LANDED_VIA.match
+    root_slash = ROOT_SLASH
+    rows_append = rows.append
+    old_cards_get = old_cards.get
+    gone_get = gone.get
+    landed_get = landed.get
+    live_rounds = {}
+    launched_by_id = {}
+
+    def autoland_live_job(ad):
+        if not ad:
+            return None
+        step = ad[0]
+        if not isinstance(step, str) or not step or step == "done":
+            return None
+        for j in (ad[3], ad[4]):
+            if not j or j in gone:
+                continue
+            if j in running:
+                return running[j][0], j
+            if j in bg:
+                return bg[j], j
+            if j in launched_by_id:
+                return launched_by_id[j], j
+        lu = ad[5]
+        if lu and lu in bg:
+            return bg[lu], lu
+        return None
+
+    for ident in sorted(ids, key=lambda x: (-len(x), x)):
+        cached = old_cards_get(ident)
+        if (
+            cached is not None
+            and ident not in active_ids
+            and gone_get(ident) == cached[7]
+            and landed_get(ident) == cached[8]
+        ):
+            if card_sig(ident, cached[10]) == cached[0]:
+                c_state = cached[1]
+                c_shas = cached[9]
+                sha_hit = False
+                if c_state == "DONE" and unmerged_shas and c_shas:
+                    if not is_autoland_helper(ident, landed, gone, branches, autoland_entries):
+                        if unmerged_card_sha(c_shas, unmerged_shas):
+                            sha_hit = True
+                if not sha_hit:
+                    new_cards[ident] = cached
+                    if not cached[10]:
+                        need_first_launch.add(ident)
+                    anchor = cached[2]
+                    secs = int(now - anchor)
+                    if secs < 0:
+                        secs = 0
+                    if secs >= 86400:
+                        age_s = f"{secs // 86400}d{secs % 86400 // 3600:02d}h"
+                    elif secs >= 3600:
+                        age_s = f"{secs // 3600}h{secs % 3600 // 60:02d}m"
+                    else:
+                        age_s = f"{secs // 60}m"
+                    c_ev = cached[6] or f"state/workers/{ident}.result (no card branch)"
+                    rows_append(
+                        {
+                            "id": ident,
+                            "state": c_state,
+                            "anchor": anchor,
+                            "first": cached[3],
+                            "age": age_s,
+                            "lane": cached[4],
+                            "owner": cached[5],
+                            "evidence": c_ev,
+                            "waiting": False,
+                            "deadline": None,
+                            "held": False,
+                        }
+                    )
+                    continue
+
+        se = src_get(ident)
+        in_srcs = se is not None
+        t_src = None
+        f = None
+        if in_srcs:
+            sst = src_st_get(ident)
+            t_src = sst.st_mtime if sst else 0
+            f = recent_srcs.get(ident)
+            if f is None:
+                STATS[se.path] = sst
+                f = fields_of("s/" + ident, se.path, kept, sst)
+
+        be = brf_get(ident)
+        in_briefs = be is not None
+        t_brf = None
+        bf = None
+        if in_briefs:
+            bst = _entry_stat(be)
+            t_brf = bst.st_mtime if bst else 0
+            if not in_srcs:
+                bf = fields_of("b/" + ident, be.path, kept, bst)
+                f = bf
+
+        tier = f.get("tier") if (in_srcs and f) else None
+        if tier:
+            lane = tier
+        elif in_briefs:
+            lane = model_of_entry(ident, run_get(ident), kept)
+            if lane == "?" and in_srcs:
+                lane = "jobs"
+        else:
+            lane = "jobs" if in_srcs else "?"
+        lander = f.get("lander") if (in_srcs and f) else None
+        owners = [lander] if lander else []
+        if not owners and in_briefs:
+            if bf is None:
+                bf = fields_of("b/" + ident, be.path, kept, _entry_stat(be))
+            bl = bf.get("lander")
+            if bl:
+                owners = [bl]
+        mb = mentioned_by.get(ident)
+        if mb:
+            if owners:
+                owners += [w for w in mb if w not in owners]
+            else:
+                owners = list(mb)
+        lj = land_jobs.get(ident)
+        if lj:
+            owners += sorted("bg:" + j for j in lj)
+        live_owner = (
+            any(o in workers or o.startswith("bg:") or o in bg_owners for o in owners)
+            if owners
+            else False
+        )
+        ad = autoland_read_entry(ident, autoland_entries, kept)
+        has_redirect = False
+        if ad:
+            al_step = str(ad[0] or "")
+            if al_step and al_step != "done":
+                owners.append("autoland:" + al_step)
+                live_owner = True
+            if ad[1] == "REDIRECT" and ad[2]:
+                has_redirect = True
+                pd = autoland_read_entry(ad[2], autoland_entries, kept)
+                if pd and (pd[0] != "done" or pd[1] == "LANDED"):
+                    owners.append("autoland:redirect>" + ad[2])
+                    live_owner = True
+
+        res = None
+        cr = cres_get(ident)
+        if cr is not None:
+            for e in cr if type(cr) is list else (cr,):
+                st = _entry_stat(e)
+                if st and st.st_size and (res is None or st.st_mtime > res[0]):
+                    res = (st.st_mtime, e.path, st, "rc/" + e.name)
+        wr = wres_get(ident)
+        if wr is not None:
+            for e in wr if type(wr) is list else (wr,):
+                st = _entry_stat(e)
+                if st and st.st_size and (res is None or st.st_mtime > res[0]):
+                    res = (st.st_mtime, e.path, st, "rw/" + e.name)
+        if ident in outbox_entries:
+            p = f"{jobs_out}/{ident}/result"
+            st = stat_of(p)
+            if st and st.st_size and (res is None or st.st_mtime > res[0]):
+                res = (st.st_mtime, p, st, "ro/" + ident)
+
+        br = branches.get(ident)
+        unmerged = [b for b in br if not b[1]] if br else None
+
+        t_res = res[0] if res else None
+        traces = [t for t in (t_src, t_brf, t_res) if t]
+        if br:
+            traces += [b[2] for b in br]
+
+        launch_loaded = False
+        launch = None
+        autoland_helper = None
+        state, anchor, evidence = None, None, ""
+        live_name = ident
+        deadline = None
+        done_shas = []
+
+        g_val = gone_get(ident)
+        l_val = landed_get(ident)
+        if g_val is not None:
+            launch_loaded = True
+            launch = launch_of(ident)
+            if launch and launch[0]:
+                traces.append(launch[0])
+            anchor = max(traces) if traces else now
+            if landed_via_match(g_val):
+                state, evidence = "LANDED", "abandoned.txt: " + g_val[:80]
+            elif unmerged:
+                state, evidence = (
+                    "ABANDONED-UNMERGED",
+                    f"abandoned.txt: {g_val[:60]}; card/{ident} has commits not in base",
+                )
+            else:
+                state, evidence = "ABANDONED", "abandoned.txt: " + g_val[:80]
+        elif ident in running:
+            state, anchor, evidence = "LAUNCHED", running[ident][0], running[ident][1]
+        else:
+            hold_short, hold_full = ("", "")
+            if f and ("hold" in f or "_hc" in f):
+                hold_short, hold_full = _resolve_hold(f)
+            if hold_short:
+                if t_src is not None:
+                    anchor = t_src
+                else:
+                    launch_loaded = True
+                    launch = launch_of(ident)
+                    if launch and launch[0]:
+                        traces.append(launch[0])
+                    anchor = max(traces) if traces else now
+                state, evidence = "HOLD", "HOLD: " + hold_short
+                deps = hold_deps(hold_full)
+                deadline = parse_hold_deadline(hold_full, now, anchor)
+                if deps and all(d in landed for d in deps):
+                    deadline = None
+                    state, evidence = (
+                        "CUT",
+                        "HOLD stale: deps landed (" + " ".join(deps) + "); launch or re-hold",
+                    )
+            elif l_val is not None:
+                launch_loaded = True
+                launch = launch_of(ident)
+                if launch and launch[0]:
+                    traces.append(launch[0])
+                anchor = max(traces) if traces else now
+                state, evidence = "LANDED", f"base history {l_val}"
+            elif res:
+                ri = result_info(res[3], res[1], res[2], kept)
+                anchor = res[0]
+                rpath = res[1].removeprefix(root_slash)
+                if ri[0] == "DID":
+                    if unmerged:
+                        state, evidence = (
+                            "DID-UNLANDED",
+                            f"card/{ident} not in base ({unmerged[0][0]}); {rpath}",
+                        )
+                    elif br:
+                        state, evidence = "LANDED", f"card/{ident} merged ({br[0][0]})"
+                    else:
+                        done_shas = ri[2]
+                        hit = None
+                        if unmerged_shas and done_shas:
+                            autoland_helper = is_autoland_helper(
+                                ident, landed, gone, branches, autoland_entries
+                            )
+                            if not autoland_helper:
+                                hit = unmerged_card_sha(done_shas, unmerged_shas)
+                        if hit:
+                            sha, rname, other = hit
+                            state, evidence = (
+                                "DID-UNLANDED",
+                                f"NOLANDER {sha} on card/{other} ({rname}), no card/{ident} branch; {rpath}",
+                            )
+                        else:
+                            state, evidence = "DONE", f"{rpath} (no card branch)"
+                else:
+                    state = "DIDNT" if now - res[0] < DIDNT_STALE_S else "DIDNT-STALE"
+                    evidence = f"{rpath} {ri[1]}".strip() if ri[1] else rpath
+            else:
+                launch_loaded = True
+                launch = launch_of(ident)
+                if launch and launch[0]:
+                    traces.append(launch[0])
+                if launch and now - launch[0] < LOST_GRACE_S:
+                    state, anchor, evidence = (
+                        "LAUNCHED",
+                        launch[0],
+                        f"launch trace {int(now - launch[0])}s old, unit not active yet (grace {LOST_GRACE_S}s)",
+                    )
+                elif launch:
+                    if launch[1] == {"worktree"} and not unmerged:
+                        state = "CUT"
+                        anchor = t_src or t_brf or launch[0]
+                        evidence = "worktree ready, not launched"
+                    else:
+                        lr = live_rounds.get(ident) or autoland_live_job(ad)
+                        if lr:
+                            state, anchor, evidence = "LAUNCHED", lr[0], f"round {lr[1]} runs"
+                            live_name = lr[1]
+                        else:
+                            state, anchor, evidence = (
+                                "LOST",
+                                launch[0],
+                                "launch trace, no result, not running",
+                            )
+                else:
+                    state = "CUT"
+                    anchor = t_src or t_brf or (max(traces) if traces else now)
+                    evidence = (
+                        "src " + f"{SRC_DIR}/{ident}.md".removeprefix(root_slash)
+                        if in_srcs
+                        else "brief only"
+                    )
+
+        refused_now = False
+        feed_hold = state == "HOLD" and hold_full.startswith("FEED ")
+        if feed_hold or state in ("CUT", "LOST"):
+            if feeder is None:
+                feeder = Feeder(bg, landed, gone)
+            kind, why = feeder.ask(ident, anchor)
+            if kind == "live" and (state != "LOST" or ident in feeder.waits):
+                state, evidence, deadline = "HOLD", holdlines.FEED_START + why, None
+            elif feed_hold or kind in ("refused", "dropped"):
+                refused_now = kind == "refused"
+                evidence = f"{why}; {evidence}"
+                if feed_hold:
+                    state, deadline = "CUT", None
+
+        if state in old_states:
+            if not launch_loaded:
+                launch_loaded = True
+                launch = launch_of(ident)
+                if launch and launch[0]:
+                    traces.append(launch[0])
+            if now - (max(traces) if traces else now) > HORIZON_S:
+                evidence = f"was {state}; {evidence}"
+                state = "OLD"
+
+        if state in wait_states:
+            if (
+                not live_owner
+                and (refused_now or now - anchor >= WAIT_S)
+                and not helper_search(ident)
+            ):
+                if autoland_helper is None:
+                    autoland_helper = is_autoland_helper(
+                        ident, landed, gone, branches, autoland_entries
+                    )
+                wait = not autoland_helper
+            else:
+                wait = False
+        elif state == "HOLD":
+            wait = deadline is not None and now >= deadline
+        else:
+            wait = False
+
+        if not launch_loaded:
+            need_first_launch.add(ident)
+        first_t = min(traces) if traces else now
+        owner_s = ",".join(owners) if owners else "-"
+        if (
+            "\n" in evidence
+            or "\t" in evidence
+            or "\r" in evidence
+            or "  " in evidence
+            or evidence[:1] == " "
+            or evidence[-1:] == " "
+        ):
+            evidence = " ".join(evidence.split())
+
+        if (
+            state in ("DONE", "LANDED", "ABANDONED")
+            and not live_owner
+            and not br
+            and not mb
+            and not lj
+            and not has_redirect
+            and not (f and "_hc" in f)
+            and not (in_srcs and now - t_src < HORIZON_S)
+        ):
+            csig = card_sig(ident, launch_loaded, check_racy=True)
+            if csig is not None:
+                ev_stored = (
+                    "" if evidence == f"state/workers/{ident}.result (no card branch)" else evidence
+                )
+                rec = [
+                    csig,
+                    state,
+                    anchor,
+                    first_t,
+                    lane,
+                    owner_s,
+                    ev_stored,
+                    g_val,
+                    l_val,
+                    done_shas if state == "DONE" else [],
+                    launch_loaded,
+                ]
+                new_cards[ident] = rec
+                if old_cards_get(ident) != rec:
+                    kept.dirty = True
+                kf = kept.f
+                kf.pop("s/" + ident, None)
+                kf.pop("b/" + ident, None)
+                kf.pop("m/" + ident, None)
+                kf.pop("a/" + ident, None)
+                if res is not None:
+                    kf.pop(res[3], None)
+
+        if state == "LAUNCHED":
+            launched_by_id[ident] = anchor
+            cur = ident
+            while m := CARD_ROUND.match(cur):
+                cur = m.group(1)
+                prev = live_rounds.get(cur)
+                if prev is None or (anchor, live_name) > prev:
+                    live_rounds[cur] = (anchor, live_name)
+
+        secs = int(now - anchor)
+        if secs < 0:
+            secs = 0
+        if secs >= 86400:
+            age_s = f"{secs // 86400}d{secs % 86400 // 3600:02d}h"
+        elif secs >= 3600:
+            age_s = f"{secs // 3600}h{secs % 3600 // 60:02d}m"
+        else:
+            age_s = f"{secs // 60}m"
+        rows_append(
+            {
+                "id": ident,
+                "state": state,
+                "anchor": anchor,
+                "first": first_t,
+                "age": age_s,
+                "lane": lane,
+                "owner": owner_s,
+                "evidence": evidence,
+                "waiting": wait,
+                "deadline": deadline if state == "HOLD" else None,
+                "held": live_owner,
+            }
+        )
+
+    rows.sort(key=itemgetter("id"))
+
+    def ensure_first(r):
+        ident = r["id"]
+        if ident in need_first_launch:
+            need_first_launch.discard(ident)
+            l = launch_of(ident)
+            if l and l[0] and l[0] < r["first"]:
+                r["first"] = l[0]
+
+    superseded(rows, src_entries, kept, ensure_first)
+    by_id = {r["id"]: r for r in rows}
+    last = {}
+    rounds = {}
+    unlanded = set()
+    for r in rows:
+        parent = r["id"]
+        while m := CARD_ROUND.match(parent):
+            parent = m.group(1)
+        p = by_id.get(parent)
+        if (
+            parent == r["id"]
+            or p is None
+            or parent in gone
+            or not (
+                src_get(parent) is not None
+                or brf_get(parent) is not None
+                or (STATE / f"autoland/{parent}.json").exists()
+            )
+            or p["state"] in ("LANDED", "ABANDONED", "ABANDONED-UNMERGED")
+        ):
+            continue
+        if r["state"] in ("DIDNT", "DIDNT-STALE", "DID-UNLANDED"):
+            if r["waiting"] and r["state"] == "DID-UNLANDED":
+                unlanded.add(r["id"])
+            r["waiting"] = False
+        rounds.setdefault(parent, []).append(r)
+        if parent not in last or r["anchor"] > last[parent]["anchor"]:
+            last[parent] = r
+
+    def covers(r):
+        if r["state"] in ("LAUNCHED", "HOLD") or r["id"] in unlanded:
+            return True
+        if r["state"] in ("CUT", "LOST"):
+            return r["waiting"] or r["held"] or now - r["anchor"] < WAIT_S
+        return r["state"] not in ("DONE", "LANDED") and r["held"]
+
+    for parent, r in last.items():
+        p = by_id[parent]
+        if p["state"] in ("LAUNCHED", "HOLD") or p.get("held") or helper_search(parent):
+            continue
+        open_rounds = [
+            u
+            for u in rounds[parent]
+            if u["id"] in unlanded
+            and not any(n["anchor"] > u["anchor"] and covers(n) for n in rounds[parent])
+        ]
+        if open_rounds:
+            u = max(open_rounds, key=lambda x: x["anchor"])
+            p["waiting"] = True
+            which = "last round" if u is r else "round"
+            p["evidence"] = f"{which} {u['id']} DID, not landed; {p['evidence']}"
+        elif (
+            r["state"] in ("DIDNT", "DIDNT-STALE")
+            and p["anchor"] <= r["anchor"]
+            and now - r["anchor"] >= WAIT_S
+        ):
+            p["waiting"] = True
+            p["evidence"] = f"last round {r['id']} ended DIDNT; {p['evidence']}"
+    kept.save()
+    return rows
+
+
+def rel(path):
+    return str(path).removeprefix(ROOT_SLASH)
+
+
+def counts(rows):
+    c = {k: 0 for k in ORDER}
+    for r in rows:
+        c[r["state"]] += 1
+    return c
+
+
+SWEEP_TERM = {"LANDED", "DONE", "ABANDONED", "SUPERSEDED"}
+SWEEP_LIVE = {"open", "running", "did-unlanded"}
+_AGE_D_RE = re.compile(r"(\d+)d(\d+)h\Z")
+_AGE_H_RE = re.compile(r"(\d+)h(\d+)m\Z")
+_AGE_M_RE = re.compile(r"(\d+)m\Z")
+
+
+def _parse_age_s(s):
+    m = _AGE_D_RE.match(s or "")
+    if m:
+        return int(m[1]) * 86400 + int(m[2]) * 3600
+    m = _AGE_H_RE.match(s or "")
+    if m:
+        return int(m[1]) * 3600 + int(m[2]) * 60
+    m = _AGE_M_RE.match(s or "")
+    if m:
+        return int(m[1]) * 60
+    return None
+
+
+def _claims_live(path):
+    live = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if not line or line[0] == "#":
+                    continue
+                if (
+                    "\topen" not in line
+                    and "\trunning" not in line
+                    and "\tdid-unlanded" not in line
+                ):
+                    continue
+                c = line.rstrip("\n").split("\t")
+                if len(c) < 5 or c[4] not in SWEEP_LIVE:
+                    continue
+                try:
+                    ct = time.mktime(time.strptime(c[3], "%Y-%m-%d %H:%M:%S"))
+                except (ValueError, IndexError):
+                    ct = None
+                live.setdefault(c[0], []).append(ct)
+    except OSError:
+        return None
+    return live
+
+
+def unreconciled_note(kept=None, fresh=False):
+    repo = os.environ.get("BRANCH_LEDGER_REPO", "/opt/mdaai/work/shopapp")
+    real_repo = os.path.realpath(repo)
+    bl_dir = Path(os.environ.get("BRANCH_LEDGER_DIR", str(STATE / "cards")))
+    bl_name = os.environ.get("BRANCH_LEDGER_FILE") or (
+        "BRANCHES-shopapp.tsv" if os.path.basename(real_repo) == "shopapp" else ""
+    )
+    if not bl_name:
+        return ""
+    bl_path = str(bl_dir / bl_name)
+    bl_st = stat_of(bl_path)
+    if bl_st is None:
+        return ""
+    kept = kept if kept is not None else _LAST_KEPT
+    ukey = None
+    if kept is not None and not fresh and time.time() - bl_st.st_mtime > RACY_S:
+        refs = run(
+            [
+                "git",
+                "-C",
+                repo,
+                "for-each-ref",
+                "--format=%(refname)%09%(objectname)",
+                "refs/heads/card",
+                "refs/heads/wip",
+                "refs/heads/develop",
+                "refs/heads/main",
+                "refs/heads/master",
+                "refs/remotes/origin/develop",
+                "refs/remotes/origin/main",
+                "refs/remotes/origin/master",
+            ]
+        )
+        if refs is not None:
+            ukey = (
+                "unrec|" + hashlib.sha256(f"{real_repo}|{_sig(bl_st)}\n{refs}".encode()).hexdigest()
+            )
+            cached_u = kept.meta.get("unrec")
+            if isinstance(cached_u, list) and len(cached_u) == 2 and cached_u[0] == ukey:
+                n = cached_u[1]
+                return f" UNRECONCILED {n}" if n else ""
+    try:
+        r = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "wtcap_lib.py"),
+                "unreconciled",
+                repo,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            return ""
+        n = int(r.stdout.split()[0]) if r.stdout.split() else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    if ukey is not None and kept is not None:
+        kept.meta["unrec"] = [ukey, n]
+        kept.dirty = True
+        kept.save()
+    return f" UNRECONCILED {n}" if n else ""
+
+
+def summary_line(rows, fresh=False):
+    c = counts(rows)
+    return (
+        f"CARDS cut={c['CUT']} launched={c['LAUNCHED']} did-unlanded={c['DID-UNLANDED']} "
+        f"didnt-stale={c['DIDNT-STALE']} landed={c['LANDED']} abandoned={c['ABANDONED']} lost={c['LOST']} "
+        f"didnt={c['DIDNT']} done={c['DONE']} hold={c['HOLD']} superseded={c['SUPERSEDED']} old={c['OLD']} waiting={sum(r['waiting'] for r in rows)}"
+        + (f" abandoned-unmerged={c['ABANDONED-UNMERGED']}" if c["ABANDONED-UNMERGED"] else "")
+        + unreconciled_note(_LAST_KEPT, fresh)
+    )
+
+
+def nonterminal(rows):
+    return [r for r in rows if r["state"] in NONTERMINAL]
+
+
+def id_lines(rows, width=None):
+    lines = []
+    for state in NONTERMINAL:
+        group = sorted((r for r in rows if r["state"] == state), key=lambda r: -r["anchor"])
+        if group:
+            ids = " ".join(r["id"] + ("!" if r["waiting"] else "") for r in group)
+            lines.append(f"{state} ({len(group)}): {ids}")
+    if width:
+        lines = [l if len(l) <= width else l[: width - 4] + " ..." for l in lines]
+    return lines
+
+
+def write_ledger(rows, kept=None, fresh=False):
+    if refused():
+        sys.stderr.write(
+            f"card-ledger: REFUSED write of {LEDGER} from a card worktree; "
+            "run /opt/mdaai/hq/bin/main-ops/card-ledger\n"
+        )
+        return False
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".LEDGER.", dir=LEDGER.parent)
+    buckets = {s: [] for s in ORDER}
+    for r in rows:
+        buckets[r["state"]].append(r)
+    anchor_key = itemgetter("anchor")
+    lines = [
+        "# card-ledger (bin/main-ops/card-ledger): id state age lane owner evidence; waiting=1 needs MAIN now",
+        "id\tstate\tage\tlane\towner\twaiting\tevidence",
+    ]
+    append_line = lines.append
+    for s in ORDER:
+        grp = buckets[s]
+        if len(grp) > 1:
+            grp.sort(key=anchor_key, reverse=True)
+        for r in grp:
+            ev = r["evidence"]
+            if "\t" in ev:
+                ev = ev.replace("\t", " ")
+            append_line(
+                f"{r['id']}\t{s}\t{r['age']}\t{r['lane']}\t{r['owner']}\t{'1' if r['waiting'] else '0'}\t{ev}"
+            )
+    with os.fdopen(fd, "w") as stream:
+        stream.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, LEDGER)
+    cg_env = os.environ.get("CARDGATE_ROOT")
+    if not cg_env and os.environ.get("MDAAI_ROOT"):
+        return True
+    cg_root = Path(cg_env or "/opt/mdaai/hq/state/cards")
+    claims_path = str(cg_root / "CLAIMS.tsv")
+    kept = kept if kept is not None else _LAST_KEPT
+    can_cache = kept is not None and cg_root.resolve() == LEDGER.parent.resolve()
+    need_sweep = True
+    if can_cache and not fresh:
+        try:
+            cst = os.stat(claims_path)
+        except OSError:
+            cst = None
+        if cst is None:
+            need_sweep = False
+        else:
+            csig = _sig(cst)
+            sw = kept.old_meta.get("sweep")
+            if sw and sw.get("sig") == csig and time.time() - cst.st_mtime > RACY_S:
+                try:
+                    lm = os.stat(LEDGER).st_mtime
+                except OSError:
+                    lm = None
+                if lm is not None:
+                    by_id = {r["id"]: r for r in rows}
+                    need_sweep = False
+                    for cid, cts in sw.get("live", {}).items():
+                        r = by_id.get(cid)
+                        if r and r["state"] in SWEEP_TERM:
+                            pa = _parse_age_s(r["age"])
+                            tterm = lm - pa if pa is not None else None
+                            if tterm is not None and all(
+                                ct is not None and ct <= tterm for ct in cts
+                            ):
+                                need_sweep = True
+                                break
+                    if not need_sweep:
+                        kept.meta["sweep"] = sw
+    if need_sweep:
+        try:
+            import subprocess as _sp
+
+            r = _sp.run(
+                [
+                    "python3",
+                    "-I",
+                    os.path.join(os.path.dirname(os.path.realpath(__file__)), "cardgate.py"),
+                    "sweep",
+                ],
+                capture_output=True,
+                timeout=60,
+            )
+            if r.returncode == 0 and can_cache:
+                try:
+                    cst2 = os.stat(claims_path)
+                except OSError:
+                    cst2 = None
+                if cst2 is not None and time.time() - cst2.st_mtime > RACY_S:
+                    live = _claims_live(claims_path)
+                    if live is not None:
+                        kept.meta["sweep"] = {"sig": _sig(cst2), "live": live}
+                        kept.dirty = True
+                        kept.save()
+        except Exception:
+            pass
+    return True
+
+
+def alarm(rows, do_mark):
+    ids = [r["id"] for r in rows if r["waiting"]]
+    hd = [h for h in hold_deadlines(rows) if h[2] in ("soon", "past")]
+    if do_mark:
+        try:
+            seen = json.loads(ALARM_STATE.read_text())
+        except (OSError, ValueError):
+            seen = {}
+        seen = {k: v for k, v in seen.items() if NOW - v < 24 * 3600}
+        ids = [i for i in ids if NOW - seen.get(i, 0) >= ALARM_EVERY]
+        for i in ids:
+            seen[i] = NOW
+        hd = [h for h in hd if NOW - seen.get("hd:" + h[0], 0) >= ALARM_EVERY]
+        for h in hd:
+            seen["hd:" + h[0]] = NOW
+        ALARM_STATE.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".alarm.", dir=ALARM_STATE.parent)
+        with os.fdopen(fd, "w") as stream:
+            json.dump(seen, stream)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, ALARM_STATE)
+    return ids, hd
+
+
+def hold_deadlines(rows, within=None):
+    import datetime as dt
+
+    out = []
+    for r in sorted(rows, key=lambda r: r["id"]):
+        dl = r.get("deadline")
+        if dl is None or (within is not None and dl - NOW > within):
+            continue
+        out.append(
+            (
+                r["id"],
+                dt.datetime.fromtimestamp(dl).strftime("%d.%m %H:%M"),
+                deadline_status(dl, NOW),
+            )
+        )
+    return out
+
+
+def parse_within(text):
+    m = re.fullmatch(r"(\d+)([hm]?)", text.strip())
+    if not m:
+        raise SystemExit("--within wants N, Nm or Nh")
+    return int(m.group(1)) * {"": 3600, "h": 3600, "m": 60}[m.group(2)]
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--summary", action="store_true")
+    ap.add_argument("--waiting", action="store_true")
+    ap.add_argument("--alarm", action="store_true")
+    ap.add_argument("--mark", action="store_true")
+    ap.add_argument("--id")
+    ap.add_argument("--hold-deadlines", action="store_true")
+    ap.add_argument("--within")
+    ap.add_argument("--fresh", action="store_true")
+    a = ap.parse_args()
+    rows = ledger(a.fresh)
+    wrote = True
+    try:
+        wrote = write_ledger(rows, _LAST_KEPT, a.fresh)
+    except OSError as error:
+        print(f"WARN cannot write {rel(LEDGER)}: {error.strerror}", file=sys.stderr)
+    if a.alarm:
+        ids, hd = alarm(rows, a.mark)
+        if ids:
+            print("CARDWAIT " + " ".join(ids))
+        for hid, when, st in hd:
+            print(f"HOLDDEADLINE {hid} {when} {st}")
+        return 0
+    if a.hold_deadlines:
+        for hid, when, st in hold_deadlines(rows, parse_within(a.within) if a.within else None):
+            print(f"{hid}\t{when}\t{st}")
+        return 0
+    if a.waiting:
+        wait = sorted((r for r in rows if r["waiting"]), key=lambda r: r["anchor"])
+        for r in wait:
+            print(f"{r['state']} {r['id']} {r['age']}")
+        return 1 if wait else 0
+    if a.id:
+        for r in rows:
+            if r["id"] == a.id:
+                print(
+                    "\t".join((r["id"], r["state"], r["age"], r["lane"], r["owner"], r["evidence"]))
+                )
+                return 0
+        print(f"UNKNOWN {a.id}: no src, brief, unit or card branch")
+        return 1
+    print(summary_line(rows, a.fresh))
+    for line in id_lines(rows):
+        print(line)
+    if not a.summary:
+        print(
+            f"('!' = waiting > 30 min: launch it, land it, or add '<ID> <reason>' to state/main/abandoned.txt; ABANDONED-UNMERGED: land it or remove its abandoned.txt line; "
+            f"a round needs no line; a rework redirected to its parent needs no line; a wait goes in the src as HOLD:, never in abandoned.txt; "
+            f"full table {rel(LEDGER)})"
+        )
+    return 0 if wrote else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

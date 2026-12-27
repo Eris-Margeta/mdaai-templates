@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+# mode: shows which work mode a project or card is in, and records changes to it.
+# With --model it checks whether that model is allowed. Run by hand or by shell helpers.
+# Without it, workers can use a costlier model than the current mode permits.
+"""Resolve project modes and record ordered changes. MDAAI_ROOT overrides state."""
+
+import argparse
+import fcntl
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+
+def project_for(projects, target, cards=True):
+    for project in projects:
+        if project["id"] == target:
+            return project
+    if cards:
+        matches = [
+            (len(prefix), project)
+            for project in projects
+            for prefix in project["prefix"]
+            if target.startswith(prefix)
+        ]
+        if matches:
+            return max(matches, key=lambda match: match[0])[1]
+    raise ValueError("unknown project or card id")
+
+
+def enabled_mode(modes, name):
+    if name.startswith("_") or name not in modes:
+        raise ValueError("unknown mode")
+    if not modes[name].get("enabled", True):
+        raise ValueError("mode is disabled")
+    return modes[name]
+
+
+def global_mode(path):
+    text = path.read_text()
+    lines = re.findall(r"^MODE=([^\r\n]+)$", text, re.MULTILINE)
+    if len(lines) != 1:
+        raise ValueError("expected exactly one global MODE line")
+    return text, lines[0]
+
+
+def atomic_write(path, content):
+    fd, name = tempfile.mkstemp(prefix="." + path.name + "-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def log_field(value):
+    if not value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("audit fields must be nonempty single-line values")
+    return value
+
+
+def model_table(modes, requested=None):
+    table = dict(modes["_providers"]["openlane"]["models"])
+    if requested is not None:
+        if not re.fullmatch(r"(?:openlane|openlane-go)/[A-Za-z0-9][A-Za-z0-9._-]*", requested):
+            raise ValueError("expected a full openlane or openlane-go model id")
+        table.setdefault(requested, {"status": "unknown", "paid": True, "sources": []})
+    return {
+        model: dict(entry, paid=not (entry.get("status") == "free" and entry.get("paid") is False))
+        for model, entry in table.items()
+    }
+
+
+def model_allowed(mode, entry):
+    return "openlane" in mode["providers"] and (mode["paid"] or not entry["paid"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["set"]:
+        parser.add_argument("action", choices=["set"])
+        parser.add_argument("target")
+        parser.add_argument("mode")
+        parser.add_argument("--order", required=True)
+    else:
+        parser.add_argument("target", metavar="project|card-id")
+        parser.add_argument("--model", help="check an exact model; audit allow/refuse")
+        output = parser.add_mutually_exclusive_group()
+        output.add_argument(
+            "--models", action="store_true", help="list eligible model IDs as JSON"
+        )
+        output.add_argument(
+            "--table", action="store_true", help="show model cost evidence, including unknowns"
+        )
+    args = parser.parse_args()
+    setting = hasattr(args, "action")
+    if not setting and args.models and args.model:
+        parser.error("--models cannot be combined with --model")
+    checking = not setting and args.model is not None and not args.table
+    root = Path(os.environ.get("MDAAI_ROOT", Path(__file__).resolve().parent.parent))
+    rules = root / "state/rules"
+    lock = os.open(rules, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX if setting or checking else fcntl.LOCK_SH)
+        modes = json.loads((rules / "MODES.json").read_text())
+        projects_path = root / "state/projects/PROJECTS.json"
+        projects = json.loads(projects_path.read_text())
+        if setting:
+            project = (
+                None if args.target == "GLOBAL" else project_for(projects, args.target, cards=False)
+            )
+            if args.mode != "INHERIT" or project is None:
+                enabled_mode(modes, args.mode)
+            who = log_field(getpass.getuser())
+            order = log_field(args.order)
+            if project is None:
+                path = rules / "MODE"
+                content, _ = global_mode(path)
+                content = re.sub(
+                    r"^MODE=[^\r\n]+$", "MODE=" + args.mode, content, flags=re.MULTILINE
+                )
+            else:
+                path = projects_path
+                project["mode"] = args.mode
+                content = json.dumps(projects, indent=2) + "\n"
+            with (rules / "MODE.log").open("a") as log:
+                atomic_write(path, content)
+                date = datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC")).isoformat(timespec="seconds")
+                log.write(f"{date}\t{who}\t{args.target}\t{args.mode}\t{order}\n")
+                log.flush()
+                os.fsync(log.fileno())
+        else:
+            project = project_for(projects, args.target)
+            name = project["mode"]
+            if name == "INHERIT":
+                _, name = global_mode(rules / "MODE")
+            mode = enabled_mode(modes, name)
+            if not isinstance(mode["paid"], bool):
+                raise ValueError("paid must be a boolean")
+            resolved = (
+                f"MODE={name} PROVIDERS={','.join(mode['providers'])} PAID={int(mode['paid'])}"
+            )
+            if args.table or args.models or checking:
+                table = model_table(modes, args.model)
+                if args.table:
+                    print(json.dumps(table, indent=2))
+                elif args.models:
+                    print(
+                        json.dumps(
+                            [model for model, entry in table.items() if model_allowed(mode, entry)]
+                        )
+                    )
+                else:
+                    entry = table[args.model]
+                    allowed = model_allowed(mode, entry)
+                    decision = (
+                        f"MODEL={args.model} STATUS={entry['status']} "
+                        f"MODEL_PAID={int(entry['paid'])} ALLOWED={int(allowed)}"
+                    )
+                    who = log_field(getpass.getuser())
+                    target = log_field(args.target)
+                    with (rules / "MODE.log").open("a") as log:
+                        date = datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC")).isoformat(timespec="seconds")
+                        log.write(f"{date}\t{who}\t{target}\t{name}\t{decision}\n")
+                        log.flush()
+                        os.fsync(log.fileno())
+                    print(f"{resolved} {decision}")
+                    return 0 if allowed else 1
+            else:
+                print(resolved)
+    finally:
+        os.close(lock)
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"mode: {error}", file=sys.stderr)
+        sys.exit(2)

@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+# timeout-lint: finds long fixed time limits in the gate programs.
+# Runs on commit and on landing, and from enforce-doctor.
+# Without it, a step that is still working can be killed just because a clock ran out.
+import fnmatch, os, re, sys
+from pathlib import Path
+
+ROOT = Path("/opt/mdaai/hq")
+GATES = [
+    "bin/main-ops/*gate*",
+    "bin/main-ops/land-card.sh",
+    "bin/main-ops/lander",
+    "bin/main-ops/autoland",
+    "bin/main-ops/ci-local",
+    "bin/main-ops/ci-local-card",
+    "bin/main-ops/ci_local_core.py",
+    "bin/gate/*",
+]
+SKIP = ("*.bak*", "*/test-*", "*.md", "*__pycache__*", "*.pyc")
+MIN_S = 300
+WRAP = re.compile(r"wait_active|wait-active")
+SH = re.compile(
+    r"(?:^|[;&|(`\s])timeout\s+(?:-[a-zA-Z]+\s+\S+\s+|--\S+\s+)*(\d+(?:\.\d+)?)([smhd]?)\b"
+)
+PY = re.compile(r"\btimeout\s*=\s*(\d+(?:\.\d+)?)\b")
+UNIT = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def is_gate(rel):
+    return any(fnmatch.fnmatch(rel, g) for g in GATES) and not any(
+        fnmatch.fnmatch(rel, s) for s in SKIP
+    )
+
+
+def lint_file(path, rel):
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except (OSError, UnicodeError):
+        return []
+    out = []
+    for i, l in enumerate(lines):
+        code = l.split("#", 1)[0] if not l.lstrip().startswith("#") else ""
+        if not code.strip() or "hard-cap" in l:
+            continue
+        secs = []
+        for m in SH.finditer(code):
+            secs.append(float(m.group(1)) * UNIT[m.group(2)])
+        if "urlopen" not in code:
+            secs += [float(m.group(1)) for m in PY.finditer(code)]
+        if not secs or max(secs) < MIN_S:
+            continue
+        ctx = "\n".join(lines[max(0, i - 15) : i + 16])
+        dm = re.match(r"(\s*)def ", l)
+        if dm:
+            j = i + 1
+            while (
+                j < len(lines)
+                and j < i + 300
+                and not re.match(r"%s(def |class )\S" % dm.group(1), lines[j])
+            ):
+                j += 1
+            ctx = "\n".join(lines[i:j])
+        if WRAP.search(ctx):
+            continue
+        out.append("FIXED-TIMEOUT %s:%d %s" % (rel, i + 1, l.strip()[:140]))
+    return out
+
+
+def main(argv):
+    root = ROOT
+    if argv[:1] == ["--root"]:
+        root, argv = Path(argv[1]).resolve(), argv[2:]
+    if argv:
+        files = []
+        for a in argv:
+            p = Path(a)
+            p = p if p.is_absolute() else Path.cwd() / p
+            try:
+                rel = str(p.resolve().relative_to(root))
+            except ValueError:
+                continue
+            files.append((p, rel))
+    else:
+        files = sorted(
+            {(p, str(p.relative_to(root))) for g in GATES for p in root.glob(g) if p.is_file()}
+        )
+    hits = []
+    for p, rel in files:
+        if p.is_file() and is_gate(rel):
+            hits += lint_file(p, rel)
+    for h in hits:
+        print(h)
+    if hits:
+        print(
+            "REFUSED WHY:FIXED-TIMEOUT %d fixed long timeout(s) in gates: run the step via lib/wait_active.py or "
+            "`htim wait-active --limit <dur> --`, or mark a deliberate cap `# hard-cap: <why>`"
+            % len(hits)
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+# pack-build: builds small topic files of rules and notes that a session can read in full.
+# Run by hand or by bin/state-now.py, which writes the start text for the main session.
+# Without it, rules get buried in long files and a new session misses them.
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(os.environ.get("MDAAI_ROOT", Path(__file__).resolve().parents[2]))
+MEMORY_DIR = Path(
+    os.environ.get(
+        "MEMORY_DIR",
+        str(
+            Path.home()
+            / ".claude/projects"
+            / re.sub(r"[^A-Za-z0-9]", "-", str(ROOT.resolve()))
+            / "memory"
+        ),
+    )
+)
+PACK_LIMIT = 8192
+INDEXES = ("MEMORY.md", "ORDERS-INDEX.md")
+TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+
+NEWER_WINS = {}
+WAITING = []
+
+
+def local_time(ts):
+    return datetime.fromtimestamp(ts, TZ)
+
+
+def atomic_write(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+
+
+def parse_index(text):
+    rows = []
+    for line in text.splitlines():
+        m = re.match(r"\s*-\s*\[([^\]]+)\]\(([^)\s]+\.md)\)\s*(?:[—-]+\s*)?(.*)$", line)
+        if m:
+            rows.append((m.group(1).strip(), m.group(2).strip(), m.group(3).strip()))
+    return rows
+
+
+def frontmatter(text):
+    out = {}
+    if text.startswith("---"):
+        for line in text.split("\n---", 1)[0].splitlines()[1:]:
+            m = re.match(r"\s*(name|description|type):\s*(.*)$", line)
+            if m:
+                out[m.group(1)] = m.group(2).strip().strip('"')
+    return out
+
+
+def mem_date(stem, text, mtime):
+    limit = local_time(mtime).strftime("%Y%m%d")
+    found = ["".join(m.groups()) for m in re.finditer(r"(20\d\d)(\d\d)(\d\d)", stem)]
+    found += ["".join(m.groups()) for m in re.finditer(r"\b(20\d\d)-(\d\d)-(\d\d)\b", text)]
+    found += [
+        f"{m.group(3)}{int(m.group(2)):02d}{int(m.group(1)):02d}"
+        for m in re.finditer(r"\b(\d{1,2})\.(\d{1,2})\.(20\d\d)\b", text)
+    ]
+    for date in found:
+        if "20000101" <= date <= limit and 1 <= int(date[4:6]) <= 12 and 1 <= int(date[6:8]) <= 31:
+            return date
+    return limit
+
+
+def mem_time(*texts):
+    for text in texts:
+        m = re.search(r"(?<![\d.:])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])", text or "")
+        if m:
+            return f"{int(m.group(1)):02d}{m.group(2)}"
+    return "0000"
+
+
+def one_line(text, limit=160):
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
+def memory_entries(memory_dir):
+    listed = {}
+    for index in INDEXES:
+        path = memory_dir / index
+        if not path.exists():
+            raise ValueError(f"{index} missing in {memory_dir}")
+        for pos, (title, name, hook) in enumerate(parse_index(path.read_text(encoding="utf-8"))):
+            listed.setdefault(name, (index, pos, title, hook))
+    entries = []
+    for path in sorted(memory_dir.glob("*.md")):
+        if path.name in INDEXES:
+            continue
+        raw = path.read_bytes()
+        text = raw.decode("utf-8", "replace")
+        meta = frontmatter(text)
+        index, pos, title, hook = listed.get(
+            path.name, ("", 999, path.stem, meta.get("description", ""))
+        )
+        stem = path.stem
+        private = "PRIVATE" in title or stem.endswith("-private")
+        kind = "private" if private else ("standing" if index == "MEMORY.md" else "order")
+        date = mem_date(stem, text, path.stat().st_mtime)
+        hhmm = mem_time(title, hook, text[:800])
+        entries.append(
+            {
+                "stem": stem,
+                "file": path.name,
+                "raw": raw,
+                "kind": kind,
+                "index": index,
+                "pos": pos,
+                "title": title,
+                "hook": hook or meta.get("description", ""),
+                "date": date,
+                "hhmm": hhmm,
+                "dest": f"private/orders/{date}-{stem}.md",
+                "verbatim": "VERBATIM" in (title + hook + meta.get("description", "")).upper(),
+            }
+        )
+    entries.sort(key=lambda e: (e["date"], e["hhmm"], -e["pos"]), reverse=True)
+    return entries
+
+
+def standing_text(entries):
+    waiting = {w[k] for w in WAITING for k in ("older", "newer")}
+    lines = [
+        "# STANDING rules (latest first; newer wins; generated once by `bin/main-ops/pack-build migrate` from",
+        "# the Claude memory dir, maintained by MAIN since). Each line points to its verbatim source in private/orders/.",
+        "# Unclear contradictions are NOT here: see state/owner/WAITING.md. New owner order: write it verbatim to",
+        "# private/orders/<date>-<slug>.md FIRST, then add one line here (top) and one in private/orders/INDEX.md.",
+    ]
+    for e in entries:
+        if e["kind"] == "order" or e["stem"] in waiting:
+            continue
+        if e["kind"] == "private":
+            lines.append(f"- private: see {e['dest']}, never mention")
+            continue
+        note = NEWER_WINS.get(e["stem"])
+        text = f"{e['title']}: {e['hook']}" + (f" | {note}" if note else "")
+        lines.append(f"- {e['date'][6:8]}.{e['date'][4:6]} {one_line(text, 400)} -> {e['dest']}")
+    return "\n".join(lines) + "\n"
+
+
+def waiting_text(entries):
+    dest = {e["stem"]: e["dest"] for e in entries}
+    lines = [
+        "# WAITING for owner (contradicting orders where it is unclear which wins; both stay out of STANDING)",
+        "# Owner answers -> MAIN moves the winner into state/rules/STANDING.md and deletes the item here.",
+        "",
+    ]
+    for w in WAITING:
+        lines += [
+            f"## {w['id']}",
+            f"- older: {w['older_quote']} -> {dest.get(w['older'], w['older'])}",
+            f"- newer: {w['newer_quote']} -> {dest.get(w['newer'], w['newer'])}",
+            f"- question: {w['question']}",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def orders_index_text(entries, extra):
+    lines = [
+        "# private/orders INDEX (newest first). kind: order = dated verbatim order/history, standing = rule in",
+        "# state/rules/STANDING.md, private = never mention. Generated by pack-build migrate, then kept by MAIN.",
+    ]
+    rows = [
+        (e["date"], e["hhmm"], e["kind"], e["dest"], f"{e['title']}: {e['hook']}") for e in entries
+    ] + extra
+    rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    for date, hhmm, kind, dest, text in rows:
+        shown = "private item, never mention" if kind == "private" else one_line(text, 300)
+        lines.append(f"- {date} {hhmm} {kind} {Path(dest).name} | {shown}")
+    return "\n".join(lines) + "\n"
+
+
+def extra_orders(memory_dests):
+    rows = []
+    for path in sorted((ROOT / "private/orders").glob("*.md")):
+        rel = f"private/orders/{path.name}"
+        if rel in memory_dests or path.name == "INDEX.md":
+            continue
+        m = re.match(r"(\d{8})-(\d{4})?", path.name)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        title = next((l.lstrip("# ").strip() for l in text.splitlines() if l.strip()), path.stem)
+        date = m.group(1) if m else local_time(path.stat().st_mtime).strftime("%Y%m%d")
+        rows.append(
+            (date, (m.group(2) if m and m.group(2) else mem_time(title)), "order", rel, title)
+        )
+    return rows
+
+
+def migrate(force):
+    entries = memory_entries(MEMORY_DIR)
+    standing = ROOT / "state/rules/STANDING.md"
+    if standing.exists() and not force:
+        raise ValueError(
+            "state/rules/STANDING.md exists (MAIN maintains it now); use --force to regenerate"
+        )
+    for e in entries:
+        target = ROOT / e["dest"]
+        if not target.exists() or target.read_bytes() != e["raw"]:
+            atomic_write(target, e["raw"])
+    dests = {e["dest"] for e in entries}
+    atomic_write(ROOT / "private/orders/INDEX.md", orders_index_text(entries, extra_orders(dests)))
+    atomic_write(standing, standing_text(entries))
+    atomic_write(ROOT / "state/owner/WAITING.md", waiting_text(entries))
+    missing = [e["stem"] for e in entries if not (ROOT / e["dest"]).read_bytes() == e["raw"]]
+    if missing:
+        raise ValueError(f"copy mismatch: {missing[:5]}")
+    n_standing = sum(1 for l in standing.read_text().splitlines() if l.startswith("- "))
+    return f"PASS migrate files={len(entries)} standing={n_standing} waiting={len(WAITING)}"
+
+
+
+
+def load_config():
+    return json.loads((ROOT / "ops/packs.json").read_text(encoding="utf-8"))
+
+
+def sources(spec):
+    files = []
+    for pattern in spec.get("globs", []):
+        for path in sorted(glob.glob(str(ROOT / pattern), recursive=True)):
+            p = Path(path)
+            if p.is_file():
+                rel = p.relative_to(ROOT).as_posix()
+                if rel not in files:
+                    files.append(rel)
+    return files
+
+
+def py_outline(rel):
+    out = []
+    try:
+        lines = (ROOT / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return out
+    heads = [
+        (i + 1, l.lstrip("#").strip()) for i, l in enumerate(lines) if re.match(r"#{1,3} \S", l)
+    ]
+    for k, (start, title) in enumerate(heads):
+        out.append((title, start))
+    return out
+
+
+def outline(rel):
+    if not rel.endswith(".md"):
+        return []
+    if os.environ.get("PACK_BUILD_NO_EXAMPLETOOL") != "1" and shutil.which("exampletool"):
+        try:
+            r = subprocess.run(
+                ["exampletool", "map", "skeleton", rel, "--json"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                env=dict(os.environ, EXAMPLETOOL_AUTO_CLEAN="0"),
+            )
+            if r.returncode == 0:
+                recs = json.loads(r.stdout).get("records", [])
+                heads = [
+                    (rec["id"].split("#", 1)[1], rec["lines"][0])
+                    for rec in recs
+                    if rec.get("kind") == "heading" and "#" in rec.get("id", "")
+                ]
+                if heads:
+                    return heads
+        except (OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired):
+            pass
+    return py_outline(rel)
+
+
+def matching(lines, words):
+    if not words:
+        return []
+    rx = re.compile("|".join(re.escape(w) for w in words), re.I)
+    return [l for l in lines if rx.search(l)]
+
+
+def file_line(rel, heads, max_heads):
+    size = (ROOT / rel).stat().st_size
+    shown = [f"{one_line(h, 60)} L{n}" for h, n in heads[:max_heads]]
+    more = f" +{len(heads) - max_heads}" if len(heads) > max_heads else ""
+    return f"- {rel} ({size} B)" + (": " + " | ".join(shown) + more if shown else "")
+
+
+def render(topic, spec, standing, orders, max_heads, max_rules, max_files):
+    files = sources(spec)
+    lines = [
+        f"# pack {topic} (generated by bin/main-ops/pack-build from ops/packs.json; do not edit)",
+        f"pull when: {spec.get('pull_when', '')}",
+    ]
+    lines.append("")
+    rules = matching(standing, spec.get("match", []))
+    lines.append(f"## standing rules ({len(rules)}, latest first; full text in the pointed file)")
+    lines += rules[:max_rules] + (
+        [f"- +{len(rules) - max_rules} more: grep state/rules/STANDING.md"]
+        if len(rules) > max_rules
+        else []
+    )
+    ords = matching(orders, spec.get("match", []))
+    lines += ["", f"## owner orders ({len(ords)}, newest first; verbatim in private/orders/)"]
+    lines += ords[:max_rules] + (
+        [f"- +{len(ords) - max_rules} more: grep private/orders/INDEX.md"]
+        if len(ords) > max_rules
+        else []
+    )
+    lines += ["", f"## deeper files ({len(files)}; Read with offset/limit at the listed line)"]
+    for rel in files[:max_files]:
+        lines.append(file_line(rel, outline(rel), max_heads))
+    if len(files) > max_files:
+        lines.append(f"- +{len(files) - max_files} more files: {', '.join(spec.get('globs', []))}")
+    return "\n".join(lines) + "\n"
+
+
+def build_pack(topic, spec, standing, orders):
+    for max_heads, max_rules, max_files in (
+        (12, 25, 40),
+        (8, 20, 30),
+        (5, 15, 25),
+        (3, 12, 20),
+        (2, 10, 15),
+        (1, 8, 12),
+        (0, 6, 10),
+        (0, 4, 8),
+    ):
+        text = render(topic, spec, standing, orders, max_heads, max_rules, max_files)
+        if len(text.encode()) <= PACK_LIMIT:
+            return text
+    raise ValueError(f"pack {topic} > {PACK_LIMIT} B even at minimum detail")
+
+
+def standing_and_orders():
+    def body(rel):
+        p = ROOT / rel
+        return (
+            [l for l in p.read_text(encoding="utf-8").splitlines() if l.startswith("- ")]
+            if p.exists()
+            else []
+        )
+
+    orders = [l for l in body("private/orders/INDEX.md") if " private " not in l]
+    return [l for l in body("state/rules/STANDING.md") if not l.startswith("- private:")], orders
+
+
+def packs():
+    config = load_config()
+    standing, orders = standing_and_orders()
+    out = {}
+    for topic, spec in config["topics"].items():
+        out[topic] = build_pack(topic, spec, standing, orders)
+    return config, out
+
+
+def index_tsv(config, texts):
+    rows = ["topic\tsha256\tbytes\tfile\tpull_when"]
+    for topic, text in texts.items():
+        data = text.encode()
+        rows.append(
+            f"{topic}\t{hashlib.sha256(data).hexdigest()}\t{len(data)}\tstate/packs/{topic}.md\t"
+            f"{config['topics'][topic].get('pull_when', '')}"
+        )
+    return "\n".join(rows) + "\n"
+
+
+def build():
+    config, texts = packs()
+    changed = 0
+    for topic, text in texts.items():
+        path = ROOT / f"state/packs/{topic}.md"
+        if not path.exists() or path.read_text(encoding="utf-8") != text:
+            atomic_write(path, text)
+            changed += 1
+    index = index_tsv(config, texts)
+    path = ROOT / "state/packs/INDEX.tsv"
+    if not path.exists() or path.read_text(encoding="utf-8") != index:
+        atomic_write(path, index)
+    biggest = max(len(t.encode()) for t in texts.values())
+    return f"PASS packs={len(texts)} changed={changed} max={biggest}B"
+
+
+def check():
+    config, texts = packs()
+    bad = [
+        t
+        for t, text in texts.items()
+        if not (ROOT / f"state/packs/{t}.md").exists()
+        or (ROOT / f"state/packs/{t}.md").read_text(encoding="utf-8") != text
+    ]
+    if (ROOT / "state/packs/INDEX.tsv").exists() is False or (
+        ROOT / "state/packs/INDEX.tsv"
+    ).read_text(encoding="utf-8") != index_tsv(config, texts):
+        bad.append("INDEX.tsv")
+    if bad:
+        raise ValueError(f"stale or missing: {', '.join(bad)} (run bin/main-ops/pack-build)")
+    return f"PASS check packs={len(texts)}"
+
+
+def main(argv):
+    command = argv[0] if argv and not argv[0].startswith("-") else "build"
+    try:
+        if command == "migrate":
+            print(migrate("--force" in argv))
+        elif command == "check":
+            print(check())
+        elif command == "build":
+            print(build())
+        else:
+            raise ValueError(f"unknown command {command}")
+    except (OSError, ValueError, KeyError) as error:
+        print("FAIL pack-build: " + " ".join(str(error).splitlines()))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

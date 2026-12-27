@@ -1,0 +1,38 @@
+#!/bin/bash
+# artifact-sweep: lists build output folders in idle worktrees, and deletes them with --do.
+# Run by hand when a stretch of work is over. Worktrees in use are skipped.
+# Without it, old build output can fill the disk.
+main() {
+  set -u
+  cd /opt/mdaai/hq || exit 1
+  do=0
+  [ "${1:-}" = --do ] && do=1
+  run=" $(/opt/mdaai/hq/bin/main-ops/cards-running | tr -d '()') "
+  for p in /proc/[0-9]*; do
+    c=$({ tr "\0" " " <$p/cmdline; } 2>/dev/null) || continue
+    case "$c" in *claude-worker.sh* | *mac-ios-build.sh* | *mac-run.sh* | *card-continue.sh* | *card-launch.sh* | *judge-brief* | *cargo* | *rustc* | *gradle* | *xcodebuild* | *vitest* | *playwright*) run+=" $(echo "$c" | grep -oE '[A-Z][0-9]{4}[A-Z]?-[A-Z0-9-]+' | tr '\n' ' ')" ;; esac
+  done
+  for u in $(systemctl --user list-units "mdaai-bg-*" "mdaai-w-*" --state=active --no-legend --plain 2>/dev/null | awk '{print $1}'); do
+    u2=${u#mdaai-bg-}
+    run+=" ${u2#mdaai-w-} ${u%.service}"
+  done
+  run=" $(echo $run | sed 's/\.service//g') "
+  for wt in "${ARTIFACT_SWEEP_BASE:-/opt/mdaai/work/worktrees}"/*/; do
+    id=$(basename "$wt")
+    [ "$id" = _out ] && continue
+    case "$run" in *" $id "* | *"$id-"*) continue ;; esac
+    for p in /proc/[0-9]*; do case "$(readlink $p/cwd 2>/dev/null)" in "${wt%/}"*) continue 2 ;; esac; done
+    [ -n "$(find "$wt" -maxdepth 2 -not -path '*/node_modules*' -not -path '*/target*' -newermt "-3 hours" -print -quit 2>/dev/null)" ] && continue
+    while IFS= read -r -d '' d; do
+      case "$d" in */node_modules/* | */target/*) continue ;; esac
+      [ -z "$(git -C "$wt" ls-files -- "$d" 2>/dev/null | head -1)" ] || continue
+      s=$(du -sm "$d" 2>/dev/null | cut -f1)
+      echo "$s $d"
+      [ $do = 1 ] && {
+        chmod -R u+w "$d" 2>/dev/null
+        rm -rf -- "$d"
+      }
+    done < <(find "$wt" -maxdepth 4 -type d \( -name target -o -name node_modules -o -name .build -o -name DerivedData -o -name .gradle -o -name playwright-report -o -name test-results \) -prune -print0 2>/dev/null)
+  done
+}
+main "$@"; exit $?

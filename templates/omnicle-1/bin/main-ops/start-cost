@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# start-cost: Shows where the weight of a session start comes from.
+"""start-cost: where the weight of a MAIN start comes from, read from the session's own transcript.
+
+  start-cost <vN | session id | transcript.jsonl>... [--until ISO-TIME] [--out FILE | --print]
+
+The start = everything sent to the model until the handover was confirmed (state/main/restarts.log; else until the pack was proven
+read, else --until, else the whole transcript). One row per part goes into state/out/start-cost.tsv; the rows of a session
+measured again are replaced.
+
+  bytes    counted in what the program really sent (the transcript's api-request records), the text of each part, UTF-8
+  tokens   ESTIMATE per part: the context the API reported for each request grew by a known number of tokens; that growth is
+           shared among the parts that were new in that request, by their bytes (an image: what the text beside it leaves). The row TOTAL is the API's own number.
+A part that could not be measured gets a row with '-' and the reason; nothing is left out silently. Read-only except the table."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(os.environ.get("MDAAI_ROOT") or Path(os.path.realpath(__file__)).parents[2])
+TRANS = Path(
+    os.environ.get("MDAAI_TRANSCRIPTS")
+    or Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(ROOT.resolve()))
+)
+OUT = ROOT / "state/out/start-cost.tsv"
+HEAD = "session\tid\tuntil\tpart\tbytes\ttokens\tshare\thow"
+PARTS = (
+    "system prompt",
+    "tool descriptions",
+    "skill descriptions",
+    "start prompt (CORE)",
+    "hook and program notes",
+    "pack",
+    "tool results: start checks",
+    "tool results: other",
+    "images",
+    "messages to the session",
+    "own output",
+)
+CHECKS = re.compile(r"enforce-doctor|handover-(?:gate|pack|confirm|verify|doctor)")
+PACK = re.compile(r"private/main/pack/(?:current|v\d+)/")
+SKILLS = re.compile(r"skills are available|<available_skills>|user-invocable skills", re.IGNORECASE)
+
+
+def size(x):
+    return len((x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)).encode())
+
+
+def epoch(iso):
+    return datetime.fromisoformat(iso).timestamp()
+
+
+def find(name):
+    log = ROOT / "state/main/restarts.log"
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.is_file() else []
+    starts = [m for l in lines if (m := re.search(r"start fresh (v\d+) ([0-9a-f-]{36})", l))]
+    path = Path(name)
+    if re.fullmatch(r"v\d+", name):
+        ids = [m[2] for m in starts if m[1] == name]
+        if not ids:
+            raise ValueError(f"{name}: no 'start fresh {name}' in {log}")
+        label, sid, path = name, ids[-1], TRANS / f"{ids[-1]}.jsonl"
+    else:
+        sid = path.stem if name.endswith(".jsonl") else name
+        label = next((m[1] for m in reversed(starts) if m[2] == sid), "-")
+        if not name.endswith(".jsonl"):
+            path = TRANS / f"{sid}.jsonl"
+    if not path.is_file():
+        raise ValueError(f"{name}: no transcript {path}")
+    return label, sid, path, [l for l in lines if re.search(rf"\bhandover {label}\b", l)]
+
+
+def end_of(lines, until):
+    if until:
+        return epoch(until), "--until"
+    for mark, why in (("CONFIRMED", "handover confirmed"), ("READ-IN-FULL proven", "pack read")):
+        for l in reversed(lines):
+            if mark in l:
+                return epoch(l.split()[0]), why
+    return None, "end of the transcript"
+
+
+def load(path, end):
+    shape, blobs, reqs, tools, replies, seen, said = None, {}, [], {}, [], set(), []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            kind, stamp = d.get("type"), d.get("timestamp")
+            if end and stamp and epoch(stamp) > end:
+                if kind in ("assistant", "api-request"):
+                    break
+                continue
+            if d.get("isSidechain"):
+                continue
+            if kind == "api-request-shape":
+                shape = shape or d.get("shape")
+            elif kind == "api-request-blob":
+                blobs[d["hash"]] = d.get("message") or {}
+            elif kind == "api-request" and d.get("querySource") == "repl_main_thread":
+                reqs.append({**d, "said": len(said)})
+            elif kind == "user":
+                said.append(d.get("message") or {})
+            elif kind == "assistant":
+                m = d.get("message") or {}
+                said.append(m)
+                for c in m.get("content") or ():
+                    if isinstance(c, dict) and c.get("type") == "tool_use":
+                        i = c.get("input") or {}
+                        tools[c["id"]] = str(i.get("command") or i.get("file_path") or c["name"])
+                if m.get("usage") and m.get("id") not in seen and reqs:
+                    seen.add(m["id"])
+                    replies.append((reqs[-1]["id"], m["usage"], epoch(stamp)))
+    return shape, blobs, reqs, tools, replies, said
+
+
+def blocks(msg):
+    c = msg.get("content")
+    return (
+        [{"type": "text", "text": c}]
+        if isinstance(c, str)
+        else [x for x in c or () if isinstance(x, dict)]
+    )
+
+
+def marks(msg):
+    return {
+        (c.get("type"), c.get("tool_use_id") or c.get("id") or c.get("text") or "")
+        for c in blocks(msg)
+    }
+
+
+def parts_of(msg, tools, first):
+    out = []
+    for c in blocks(msg):
+        kind = c.get("type")
+        if msg.get("role") == "assistant":
+            body = c.get("text") or c.get("thinking") or c.get("input") or ""
+            out.append(("own output", size(body)))
+        elif kind == "tool_result":
+            what = tools.get(c.get("tool_use_id"), "")
+            body = c.get("content") or ""
+            if isinstance(body, list):
+                pics = [x for x in body if x.get("type") == "image"]
+                body = [x for x in body if x not in pics]
+                if pics:
+                    out.append(("images", sum(size(x) for x in pics)))
+                body = "\n".join(x.get("text") or json.dumps(x) for x in body)
+            part = (
+                "pack"
+                if PACK.search(what) and not CHECKS.search(what)
+                else "tool results: start checks"
+                if CHECKS.search(what)
+                else "tool results: other"
+            )
+            out.append((part, size(body)))
+        else:
+            body = c.get("text")
+            body = body if isinstance(body, str) else json.dumps(c, ensure_ascii=False)
+            if SKILLS.search(body[:4000]) and "# MAIN CORE" not in body:
+                part = "skill descriptions"
+            elif c.get("type") == "image":
+                part = "images"
+            elif msg.get("role") == "system" or (first and body.startswith("<system-reminder>")):
+                part = "hook and program notes"
+            else:
+                part = "start prompt (CORE)" if first else "messages to the session"
+            out.append((part, size(body)))
+    return out
+
+
+def context(u):
+    return sum(
+        u.get(k) or 0
+        for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    )
+
+
+def measure(name, until=None):
+    label, sid, path, lines = find(name)
+    end, why = end_of(lines, until)
+    shape, blobs, reqs, tools, replies, said = load(path, end)
+    stamp = time.strftime("%FT%TZ", time.gmtime(end)) if end else "end"
+    row = lambda part, b, t, share, how: "\t".join(
+        map(str, (label, sid[:8], stamp, part, b, t, share, how))
+    )
+    if not replies:
+        raise ValueError(
+            f"{name}: the transcript has no main request with an answer before {stamp} (records api-request + usage)"
+        )
+    usage = {r: (context(u), u.get("output_tokens") or 0) for r, u, _ in replies}
+    total, tok = dict.fromkeys(PARTS, 0), dict.fromkeys(PARTS, 0.0)
+    missing, by_id, known = [], {}, set()
+    per_token = 0
+    counted, read = set(), 0
+    before, spent, unknown, lost, pack_at = 0, 0, 0, 0, None
+    for r in reqs:
+        base = by_id.get(r.get("base"), []) if r.get("base") else []
+        by_id[r["id"]] = msgs = base[: r.get("keep") or 0] + list(r.get("tail") or ())
+        if r["id"] not in usage:
+            continue
+        new = []
+        if before == 0 and shape:
+            new.append(("system prompt", sum(size(x.get("text") or "") for x in shape["system"])))
+            new.append(("tool descriptions", sum(size(t) for t in shape.get("tools") or ())))
+        first, gaps = before == 0, 0
+        for h in msgs:
+            if h in known:
+                continue
+            known.add(h)
+            if h in blobs:
+                new += parts_of(blobs[h], tools, first)
+                counted |= marks(blobs[h])
+            else:
+                gaps += 1
+        if gaps:
+            plain = [m for m in said[read : r["said"]] if marks(m) - counted]
+            for m in plain:
+                new += parts_of(m, tools, first)
+                counted |= marks(m)
+            unknown += 0 if plain else gaps
+        read = r["said"]
+        ctx, out = usage[r["id"]]
+        growth = ctx - before
+        own = min(max(growth, 0), spent)
+        came = max(growth - own, 0)
+        rest = sum(b for p, b in new if p not in ("own output", "images"))
+        pics = sum(b for p, b in new if p == "images")
+        for_text = min(came, rest / per_token) if pics and per_token else came
+        for p, b in new:
+            total[p] += b
+            if p == "images":
+                tok[p] += (came - for_text) * b / pics
+            elif p != "own output" and rest:
+                tok[p] += for_text * b / rest
+        rest += pics
+        tok["own output"] += own
+        if not rest:
+            lost += growth - own
+        elif growth < 0:
+            lost += growth
+        if any(p == "pack" for p, _ in new):
+            pack_at = ctx
+        before, spent = ctx, out
+        sure = [p for p in PARTS if p not in ("own output", "images")]
+        per_token = sum(total[p] for p in sure) / (sum(tok[p] for p in sure) or 1)
+    if not shape:
+        missing += ["system prompt", "tool descriptions"]
+    rows = []
+    for p in PARTS:
+        if p in missing:
+            rows.append(
+                row(
+                    p,
+                    "-",
+                    "-",
+                    "-",
+                    "NOT MEASURED: no api-request-shape in the transcript; its tokens are in the other parts",
+                )
+            )
+        elif p == "skill descriptions" and not total[p]:
+            rows.append(
+                row(
+                    p,
+                    0,
+                    0,
+                    "0%",
+                    "no list of skills was sent as a message; the Skill tool itself is in tool descriptions",
+                )
+            )
+        else:
+            how = "tokens estimated by share of the measured growth"
+            if p == "own output":
+                how = "tokens from the API; bytes without the thinking, whose text is not in the transcript"
+            rows.append(row(p, total[p], round(tok[p]), f"{100 * tok[p] / before:.0f}%", how))
+    if unknown:
+        rows.append(
+            row(
+                "messages without a record",
+                "-",
+                "-",
+                "-",
+                f"NOT MEASURED: {unknown} messages (tool results or notices) have no text in the transcript; their tokens are in the other parts",
+            )
+        )
+    if round(lost):
+        rows.append(
+            row(
+                "not attributed",
+                "-",
+                round(lost),
+                f"{100 * lost / before:.0f}%",
+                "growth without a new part, or context dropped",
+            )
+        )
+    rows.append(
+        row(
+            "TOTAL",
+            sum(total.values()),
+            before,
+            "100%",
+            f"context of the last request before: {why}",
+        )
+    )
+    top = sorted(PARTS, key=lambda p: -tok[p])[:3]
+    return rows, (
+        f"{label} {sid[:8]}: {before / 1000:.0f}k tokens at the end of the start ({why})"
+        + (f", {pack_at / 1000:.0f}k when the pack had been read" if pack_at else ", no pack read")
+        + "; heaviest: "
+        + ", ".join(f"{p} {tok[p] / 1000:.0f}k ({100 * tok[p] / before:.0f}%)" for p in top)
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("session", nargs="+")
+    ap.add_argument("--until")
+    ap.add_argument("--out", type=Path, default=OUT)
+    ap.add_argument("--print", action="store_true")
+    a = ap.parse_args()
+    rc, rows = 0, []
+    for name in a.session:
+        try:
+            got, line = measure(name, a.until)
+        except (OSError, ValueError) as e:
+            print(f"NOT MEASURED {e}", file=sys.stderr)
+            rc = 1
+            continue
+        rows += got
+        print(line)
+    if a.print:
+        print("\n".join([HEAD] + rows))
+    elif rows:
+        ids = {r.split("\t")[1] for r in rows}
+        old = a.out.read_text(encoding="utf-8").splitlines()[1:] if a.out.is_file() else []
+        keep = [l for l in old if l.split("\t")[1:2] and l.split("\t")[1] not in ids]
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = a.out.with_name(f".{a.out.name}.{os.getpid()}")
+        tmp.write_text("\n".join([HEAD] + keep + rows) + "\n", encoding="utf-8")
+        os.replace(tmp, a.out)
+        print(f"wrote {len(rows)} rows to {a.out}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

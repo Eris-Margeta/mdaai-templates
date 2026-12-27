@@ -1,0 +1,24 @@
+# ANALYST: limits of bin/main-ops/analyst, the session that reads the numbers of the setup and proposes faster ways.
+# One NAME and its value per line, with = between; " #" starts a comment. Read at every start; no other place holds these values.
+SWITCH=off                       # on = the timer may start runs; every run uses your model quota, so you turn it on
+ORDER=state/rules/ANALYST        # the document that allows the runs; the cards it proposes name it as their ORDER
+GRANT_ID=ANALYST                 # card id in state/main/FABLE-GRANT, asked only when MODEL is the most expensive one
+MODEL=opus                       # name of a model class, never a version number
+EFFORT_NORMAL=medium
+EFFORT_DEEP=high
+DENSE_UNTIL=2000-01-01 00:00     # until this local time the DENSE hours count, after it the LATER hours
+DENSE_NORMAL_H=6
+DENSE_DEEP_H=24
+LATER_NORMAL_H=24
+LATER_DEEP_H=168
+MAX_RUNS_DAY=2                   # starts in any 24 hours; failed runs and runs by hand count too
+TOKENS_NORMAL=400000             # ceiling of one run: input + cache write + output + a tenth of cache read
+TOKENS_DEEP=1000000
+SILENT_MIN=20                    # a run without a sign of life for this many minutes is stopped
+NEWS_CARDS=5                     # a run is worth it after this many landings, refused rounds or changes of open cards
+NEWS_PCT=25                      # or when a time or a machine value moved by this many percent
+MACHINES=                        # SSH names of more machines to read; this machine is always read
+LIVE_LOGS=                       # <folder of a repository>:<log with PROMOTED lines>; empty = the first push after a merge counts
+SPEED_CARDS=-(SPEED|FLOW)\d      # pattern for the ids of cards that make something faster; their effect is measured
+SPEED_IDS=                       # more such cards by id
+SPEED_TITLE=\b(speed|speedup|faster|slow)\b   # words in the first line of a brief that mark such a card

@@ -1,0 +1,25 @@
+#!/bin/bash
+# unjudged: lists finished job cards that still have no review, and tidies review verdict lines.
+# Called by judge-unjudged to find what to review next.
+# Without it, a finished card can be skipped and never checked.
+cd /opt/mdaai/hq || exit 1
+P=${1:?prefix}
+for f in state/jobs/$P*.review.md; do
+  [ -e "$f" ] || continue
+  id=$(basename "$f" .review.md)
+  grep -q -m1 -E "^\**$id (GOOD|BAD)" "$f" && continue
+  tmux list-windows -t jobs -F "#W" 2>/dev/null | grep -qx "J${id#?}" && continue
+  v=$(grep -o -m1 -E '\b(GOOD|BAD)\b' "$f") || continue
+  sed -i "1i $id $v: (normalized from judge header)" "$f"
+done
+for r in state/jobs/$P*.r2.result; do [ -e "$r" ] && [ ! -e "${r%.r2.result}.result" ] && cp "$r" "${r%.r2.result}.result"; done
+for r in state/jobs/$P*.result; do
+  id=$(basename "$r" .result)
+  case $id in *.r2) continue ;; esac
+  grep -q '^DID ' "$r" || continue
+  [ -e "state/jobs/$id.review.md" ] && continue
+  grep -qx "$id" state/jobs/LANDED.txt && continue
+  tmux list-windows -t jobs -F "#W" 2>/dev/null | grep -qx "J${id#?}" && continue
+  grep -q "^$id\$" state/jobs/SUPERSEDED.txt 2>/dev/null && continue
+  echo "$id"
+done

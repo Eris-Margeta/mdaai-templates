@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# autoland-nudge: Starts the landing program the moment a step ends, without waiting for its timer.
+set -u
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+SVC=${NUDGE_SERVICE:-mdaai-autoland.service}
+SYSTEMCTL=${NUDGE_SYSTEMCTL:-systemctl}
+LAUNCH=${NUDGE_LAUNCH:-systemd-run --user --collect --quiet --no-block}
+WINDOW=${NUDGE_WINDOW:-5}
+INBOX=${AUTOLAND_INBOX:-${SELF%/bin/main-ops/*}/state/inbox/inbox.tsv}
+DIR=${NUDGE_DIR:-$XDG_RUNTIME_DIR}
+MARK=$DIR/autoland-nudge.pending
+LOCK=$DIR/autoland-nudge.lock
+
+alarm() {
+  local text=${1//[$'\t\n']/ }
+  echo "autoland-nudge: $text" >&2
+  printf '%s\tautoland\tautoland-nudge\tALARM\t1\t%s\t-\n' \
+    "$(TZ=${TZ:-UTC} date '+%F %T')" "${text:0:300}" >>"$INBOX" || echo "autoland-nudge: inbox not writable: $INBOX" >&2
+}
+
+start() {
+  local err
+  err=$("$SYSTEMCTL" --user start --no-block "$SVC" 2>&1) || alarm "start of $SVC failed rc=$?: $err"
+}
+
+busy() {
+  case $("$SYSTEMCTL" --user show -p ActiveState --value "$SVC" 2>/dev/null) in
+  activating | deactivating | reloading) return 0 ;;
+  esac
+  return 1
+}
+
+follow() {
+  exec 9>"$LOCK" || {
+    alarm "no lock $LOCK"
+    start; return
+  }
+  while flock -n 9; do
+    while [ -e "$MARK" ]; do
+      sleep "$WINDOW"
+      while
+        rm -f "$MARK"
+        busy
+      do
+        : >"$MARK"
+        sleep 1
+      done
+      start
+    done
+    flock -u 9
+    [ -e "$MARK" ] || break
+  done
+}
+
+if [ "${1:-}" = --run ]; then
+  follow
+else
+  : >"$MARK" || alarm "no mark $MARK"
+  err=$($LAUNCH "$SELF" --run 2>&1) || {
+    alarm "no follower unit: $err"
+    start
+  }
+fi
+exit 0

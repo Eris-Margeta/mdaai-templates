@@ -1,0 +1,32 @@
+# Rules boot
+The shortest form of the rules: one key, one line. Read first after a start; the full text is in `state/rules/STANDING.md`, subjects are in `state/packs/INDEX.tsv`. Values marked (setup) come from `setup.toml`; change them there, not here.
+- advisor: a second session that only talks: `claude --permission-mode plan "$(cat state/rules/ADVISOR.md)"`.
+- approvals: (setup) `[approve]`; no entry = the owner approves push, deploy, public release, spending, deleting.
+- authority: MAIN plans and integrates; workers do; a judge refutes; one path lands.
+- budgets: (setup) `[budget]`: workers by day and by night, heavy jobs, money.
+- card_scope: a worker writes only inside FILES, in its own worktree.
+- chat_language: (setup) `[language]`.
+- commit_author: (setup) the owner's git identity only; no co-author lines.
+- context: small; unknown-size output through `bin/q`; hand over before full.
+- data: uncommitted work is committed, never moved or cleaned away.
+- evidence: every "done" names a file or a command.
+- foreground: MAIN waits for nothing longer than 60 seconds; `state/rules/MAIN-FG-60S.md`.
+- git: local git is free; force pushes and history rewrites on shared branches are refused.
+- kill_safety: only process ids you started or checked; never by name.
+- lessons: `state/rules/LESSONS.md`; a card gets the ones that fit.
+- machines: (setup) `[machines]`; heavy work off the machine MAIN runs on when another exists.
+- models: (setup) `[models]`; cheapest that can do it, reason when higher.
+- night: `state/rules/NIGHT-MODE.md`; quiet hours (setup) `[quiet]`.
+- orders: stored word for word; newest wins; limits hold until taken back.
+- permissions: a guard's refusal names its rule; follow it, fix a wrong guard with a card.
+- project_facts: in the project's own folder; they win over a brief.
+- questions: once, plain words, choices with a recommendation, no internal ids.
+- scratch: only under the scratch root; the maker removes it.
+- secrets: only in the secrets folder (setup) `[paths]`.
+- sessions: one MAIN, pinned; hand over only with `bin/main-handover.sh`.
+- stand_ins: none; a missing tool or device is reported as missing.
+- time: slow steps in the background; no blind sleeps; report `SPEEDUP:` lines.
+- time_zone: (setup) `[language]`; copy times from the system clock.
+- tool_repos: a tool goes public by `state/rules/TOOL-REPO-STANDARD.md`.
+- truth: check before you claim; say what was not tried.
+- workers: results are one line, done with evidence or not done with a reason class.

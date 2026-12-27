@@ -1,0 +1,182 @@
+#!/bin/bash
+# abandon: marks a card as dropped for good, with a reason, or takes that mark back.
+# Run by hand by whoever manages the cards.
+# It refuses risky cases, so that running or unmerged work is not thrown away by mistake.
+_g=$(readlink -f "$0") && . "${_g%/*}/lib/argguard.sh" && argguard '2+... --unabandon --force-live --force-parent --force-unmerged --stop-parent' "$@" || exit 2
+ROOT=${ABANDON_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
+if [ "${1:-}" = "--unabandon" ]; then
+  uid=${2:-}
+  [ -n "$uid" ] && [ $# -ge 3 ] || {
+    echo "usage: abandon --unabandon <ID> <reason...>" >&2; exit 64
+  }
+  shift 2
+  f=$ROOT/state/main/abandoned.txt
+  n=0
+  if [ -f "$f" ]; then
+    tmp=$(mktemp "$f.XXXXXX") || exit 1
+    rm_txt=$(mktemp "$f.XXXXXX") || {
+      rm -f "$tmp"; exit 1
+    }
+    awk -v id="$uid" -v rm="$rm_txt" '{ if ($1 == id && substr($0,1,1) != "#") print $0 >> rm; else print $0 }' "$f" >"$tmp" || {
+      rm -f "$tmp" "$rm_txt"; exit 1
+    }
+    n=$(wc -l <"$rm_txt")
+    if [ "$n" -gt 0 ]; then
+      chmod --reference="$f" "$tmp" 2>/dev/null
+      mv -f "$tmp" "$f" || {
+        rm -f "$tmp" "$rm_txt"; exit 1
+      }
+      mkdir -p "$ROOT/state/out"
+      now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      while IFS= read -r line; do printf '%s\t%s\t%s\t%s\n' "$now" "$uid" "$*" "$line"; done <"$rm_txt" >>"$ROOT/state/out/unabandon.log"
+    else
+      rm -f "$tmp"
+    fi
+    rm -f "$rm_txt"
+  fi
+  echo "UNABANDONED $uid lines=$n"
+  exit 0
+fi
+force=0 force_parent=0 force_unmerged=0 stop_parent=0
+while :; do
+  case "${1:-}" in
+  --force-live) force=1 ;;
+  --force-parent) force_parent=1 ;;
+  --force-unmerged) force_unmerged=1 ;;
+  --stop-parent) stop_parent=1 ;;
+  --unabandon)
+    echo "abandon: --unabandon stands first and alone; see abandon --help" >&2; exit 2
+    ;;
+  *) break ;;
+  esac
+  shift
+done
+id=${1:-}
+[[ $id != -* && ${2:-} != --@(force-live|force-parent|force-unmerged|stop-parent|unabandon) ]] || {
+  echo "abandon: options stand before the id; see abandon --help" >&2; exit 2
+}
+[ -n "$id" ] && [ $# -ge 2 ] || {
+  echo "usage: abandon [--force-live] [--force-parent] [--force-unmerged] [--stop-parent] <ID> <reason...>" >&2; exit 64
+}
+shift
+j=$ROOT/state/autoland/$id.json
+if [ -f "$j" ] && [ "$force" = 0 ]; then
+  step=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("step",""))' "$j" 2>/dev/null)
+  if [ "$step" != "done" ]; then
+    echo "REFUSED live autoland card $id (step=${step:-?}): autoland would stop it for good. Use --force-live if that is really meant." >&2
+    exit 2
+  fi
+fi
+active_units() {
+  if [ -n "${ABANDON_ACTIVE:-}" ]; then
+    cat "$ABANDON_ACTIVE" 2>/dev/null
+  else
+    systemctl --user list-units --all --plain --no-legend --state=active 'mdaai-*' 2>/dev/null | awk '{print $1}'
+  fi
+}
+round_problem() {
+  local p=$1 units r f res suffix
+  units=$(active_units)
+  for r in $( (
+    printf '%s\n' "$units" | sed -n "s/^mdaai-\(w\|bg\)-\(.*\)\.service$/\2/p"
+    for f in "$ROOT"/state/workers/"$p"-*.brief.md; do [ -e "$f" ] && basename "$f" .brief.md; done
+  ) | sort -u); do
+    suffix=${r#"$p"-}
+    [ "$r" != "$suffix" ] || continue
+    printf '%s\n' "$suffix" | grep -Eq '^(R|AF|ACI|AC)[0-9]+$' || continue
+    if printf '%s\n' "$units" | grep -Fxq -e "mdaai-w-$r.service" -e "mdaai-bg-$r.service"; then
+      echo "live $r"; return 0
+    fi
+    grep -q "^$r " "$ROOT/state/main/abandoned.txt" 2>/dev/null && continue
+    res="$ROOT/state/workers/$r.result"
+    [ -f "$res" ] || res="$ROOT/state/jobs/$r.result"
+    if ! grep -Eq '^DID(NT)? ' "$res" 2>/dev/null; then
+      echo "unfinished $r"; return 0
+    fi
+  done
+  return 1
+}
+if [ "$force_parent" = 0 ] && rp=$(round_problem "$id"); then
+  echo "REFUSED parent $id: round ${rp#* } is ${rp%% *}; rounds land via $id, so abandoning $id stalls it. Finish or abandon the round first, or use --force-parent if that is really meant." >&2
+  exit 2
+fi
+if [ "$force_unmerged" = 0 ]; then
+  if [ -n "${ABANDON_REPO:-}" ]; then
+    n=$(git -C "$ABANDON_REPO" rev-list --count "HEAD..refs/heads/card/$id" 2>/dev/null)
+    [ "${n:-0}" -gt 0 ] 2>/dev/null && um="$n $(git -C "$ABANDON_REPO" rev-parse --short=8 "refs/heads/card/$id")" || um=
+  else
+    um=$("$ROOT/bin/main-ops/autoland" --unmerged "$id" 2>/dev/null | tail -1)
+  fi
+  if [ -n "$um" ]; then
+    echo "REFUSED $id: card/$id has ${um% *} commit(s) not in base (${um#* }); abandoning drops them. Land it, or use --force-unmerged if that is really meant." >&2
+    exit 2
+  fi
+fi
+card_repo() {
+  if [ -n "${ABANDON_REPO:-}" ]; then printf '%s\n' "$ABANDON_REPO"; else
+    "$ROOT/bin/main-ops/autoland" --repo-of "$1" 2>/dev/null | tail -1
+  fi
+}
+living_parent() {
+  local re='^(.+)-(R|AF|ACI|AC)[0-9]+$' p repo known=0 end ab=$ROOT/state/main/abandoned.txt
+  [[ $1 =~ $re ]] || return 1
+  p=${BASH_REMATCH[1]}
+  while [[ $p =~ $re ]]; do
+    repo=$(card_repo "$p")
+    [ -n "$repo" ] && git -C "$repo" rev-parse -q --verify "refs/heads/card/$p" >/dev/null 2>&1 && break
+    p=${BASH_REMATCH[1]}
+  done
+  if [ -e "$ab" ]; then
+    [ -r "$ab" ] || return 1
+    awk -v id="$p" '$1 == id { f = 1 } END { exit !f }' "$ab" && return 1
+  fi
+  if [ -e "$ROOT/state/autoland/$p.json" ]; then
+    end=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("end") or "")' "$ROOT/state/autoland/$p.json" 2>/dev/null) || return 1
+    [ "$end" != LANDED ] || return 1
+    known=1
+  fi
+  [ -e "$ROOT/state/workers/$p.brief.md" ] || [ -e "$ROOT/state/jobs/prompts/src/$p.md" ] && known=1
+  awk -F'\t' -v id="$p" '$1 == id && $2 == "LANDED" { f = 1 } END { exit !f }' "$ROOT/state/cards/LEDGER.tsv" 2>/dev/null && return 1
+  repo=$(card_repo "$p")
+  if [ -n "$repo" ]; then
+    local ahead
+    ahead=$(git -C "$repo" rev-list --count "HEAD..refs/heads/card/$p" 2>/dev/null) && known=1
+    if [ "${ahead:-0}" = 0 ] && [ -n "$(git -C "$repo" log -1 --format=%h -E --grep="^$p:" --grep="^Merge .*card/$p('| |\$)" HEAD 2>/dev/null)" ]; then
+      return 1
+    fi
+  fi
+  [ "$known" = 1 ] && printf '%s\n' "$p"
+}
+reason="$*"
+case "$reason" in
+[Ww]"aits for"* | [Ww]"ait for"* | [Ww]"aiting for"*)
+  echo "REFUSED: a wait is not an abandon (autoland would stop $id for good). Put 'HOLD: <reason>' in the card src." >&2; exit 64
+  ;;
+"lands via parent "*)
+  par=${reason#lands via parent }
+  par=${par%%[[:space:]]*}
+  par=${par%%[,;:.)]*}
+  ok=$(python3 -I -c 'import json,sys
+try:
+    d=json.load(open(sys.argv[1]))
+    print(1 if d.get("end")=="REDIRECT" and "redirect>"+sys.argv[2] in (d.get("path") or []) else 0)
+except Exception:
+    print(0)' "$j" "$par" 2>/dev/null)
+  [ "$ok" = 1 ] || {
+    echo "REFUSED: '$reason': state/autoland/$id.json is not end=REDIRECT to $par (a redirected rework needs no line)." >&2; exit 64
+  }
+  ;;
+*)
+  if par=$(living_parent "$id") && [ "$stop_parent" = 1 ]; then
+    mkdir -p "$ROOT/state/main"
+    printf '%s stopped by --stop-parent: %s\n' "$par" "$reason" >>"$ROOT/state/main/abandoned.txt"
+    note=" and its card $par"
+  elif [ -n "$par" ]; then
+    reason="lands via parent $par: $reason"
+    note=" (round only: written as 'lands via parent $par', card $par goes on; --stop-parent stops it)"
+  fi
+  ;;
+esac
+mkdir -p "$ROOT/state/main"
+printf '%s %s\n' "$id" "$reason" >>"$ROOT/state/main/abandoned.txt"
+echo "abandoned $id${note:-}"

@@ -1,0 +1,7 @@
+# Commands that run a whole test suite. A worker is refused such a TEST line (WHY:SUITE) when its repository has a check in
+# FLOW.tsv, because that check runs the suite once for several cards. `SUITE: <reason>` in the brief allows it.
+# repository path as in FLOW.tsv<TAB>regular expression, searched in each single command
+# Read by bin/main-ops/cutgate.py. A run of one file or one package must not match. Examples:
+# /opt/mdaai/work/my-app	\bnpm\s+(run\s+)?test\s*($|['")>,#]|\d+>)
+# /opt/mdaai/work/my-app	\bcargo\s+test(\s+--(workspace|all|locked|release))*\s*($|['")>,#]|\d+>)
+# /opt/mdaai/work/my-app	\bpytest(\s+-[qvx]+)*\s*($|['")>,#]|\d+>)

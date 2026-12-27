@@ -1,0 +1,38 @@
+#!/bin/bash
+# lesson-add: adds one lesson with its tags to state/rules/LESSONS.md and a pointer to STANDING.md.
+# Run by hand after a mistake.
+# Without it, numbers and tags of the lessons drift apart.
+F=${LESSONS_FILE:-/opt/mdaai/hq/state/rules/LESSONS.md}
+S=${STANDING_FILE:-/opt/mdaai/hq/state/rules/STANDING.md}
+[ $# -eq 2 ] || {
+  echo "usage: lesson-add \"<tags>\" \"<text>\"" >&2; exit 2
+}
+exec python3 -I - "$F" "$S" "$1" "$2" <<'PY'
+import os, re, subprocess, sys
+f, s, tags, text = sys.argv[1:5]
+tags = [t.strip() for t in tags.split(",") if t.strip()]
+src = open(f, encoding="utf-8").read()
+voc = re.search(r"^# Tags[^:]*:(.*)$", src, re.M)
+ok = set(voc.group(1).split()) if voc else set()
+bad = [t for t in tags if ok and t not in ok]
+if bad or not tags:
+    sys.exit("lesson-add: tags must come from the vocabulary in LESSONS.md header: %s" % " ".join(sorted(ok)))
+ids = [int(x) for x in re.findall(r"^- L(\d+) ", src, re.M)]
+n = max(ids or [0]) + 1
+v = os.environ.get("LESSON_V") or (re.findall(r"\b(v\d+):", src) or ["v0"])[-1]
+env = dict(os.environ, TZ=os.environ.get("TZ") or "UTC")
+stamp = subprocess.check_output(["date", "+%d.%m %H:%M"], env=env, text=True).strip()
+text = " ".join(text.split())
+line = "- L%d [%s] %s %s: %s\n" % (n, ",".join(tags), stamp, v, text)
+def app(path, add):
+    d = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    if d and not d.endswith("\n"):
+        d += "\n"
+    open(path + ".new", "w", encoding="utf-8").write(d + add)
+    os.replace(path + ".new", path)
+app(f, line)
+if os.path.exists(s):
+    p = text if len(text) <= 160 else text[:157] + "..."
+    app(s, "- %s L%d %s -> state/rules/LESSONS.md\n" % (stamp, n, p))
+print("L%d" % n)
+PY

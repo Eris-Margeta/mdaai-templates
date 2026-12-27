@@ -1,0 +1,940 @@
+#!/usr/bin/env python3
+# place-run: runs a heavy command on a machine that has room for it.
+# Run by hand or by other tools; its hook mode checks shell commands of the AI session and
+# refuses a heavy one typed directly on the main machine.
+# Without it, builds and tests pile up on one machine until everything on it stalls.
+"""place-run -- the ONE door for heavy commands (rules: state/rules/MACHINES.md).
+
+  place-run [--local] [--wt DIR] [--out REL]... -- <cmd...>   run a heavy command where there is room (never host-main
+                                               without --local)
+  place-run pick                               print the best host now (host-b|host-c), or host-main + reason (rc 1)
+  place-run status                             per machine: load, disk wait, memory; threads used of budget, jobs waiting, processor wait
+  place-run guard [--wait SECONDS]             rc 0 host-main below its limit; rc 75 + reason above (launch/worktree guard)
+  place-run hook                               PreToolUse Bash hook: a heavy command typed directly on host-main is
+                                               refused (WHY:PLACE) with the right command
+  place-run host-c [--proof] [--wait S] [--script FILE|-] [--stdin] <id> -- [cmd...]
+                                               the ONE way to start work on host-c: inside its memory limit
+                                               (~/shopapp-host-c/host-c-run; --proof = TLC, Lean, mutants). FILE = a bash script.
+                                               Stopped or not started for memory: one line WHY:MEM with limit and peak, waits
+                                               for memory (S, default HOST_C_MEM_WAIT or 900), starts once more; then rc 75 =
+                                               no test result, run it elsewhere. Otherwise rc = the command's.
+  place-run host-c-free [S] | host-c-peak <id>         wait until host-c takes a card run (rc 75: not in time) | end and peak of a finished run
+  place-run host-c-cpu <id>                        processor seconds of a finished run on host-c (empty: unknown)
+--local: output must land in the local tree (sqlx prepare, generators); the run waits while host-main is above the limit.
+Server tests of the project go to the less loaded of the HOST lines via shopapp-remote-test. Web tests, type
+checks and bundles of the project go to host-c, else host-b, via shopapp-remote-web (only --out paths come back).
+When no machine takes the run it waits for one of them (up to PLACE_WAIT_MAX, default 900 s), says every 60 s why each one
+refuses, and ends with rc 75 = not started, no test result. It never falls back to host-main. What no other
+machine runs (playwright, pnpm, yarn, a tree outside Shopapp) ends with rc 75 at once: --local. Before a heavy command
+starts it gets its threads from the one door (fair-yield) on the machine it goes to. rc 75 from the remote
+part (no memory, host not usable) = the next machine, never a red test.
+Test hooks: PLACE_MAIN_HOST, PLACE_RULES, PLACE_FAKE_LOCAL / PLACE_FAKE_<HOST> ("load_pct=3 io_psi=1 mem_gb=50 disk_gb=40"
+or "down"), PLACE_DRY=1 (print the chosen command, do not run), PLACE_WAIT_MAX, PLACE_POLL,
+PLACE_SAY (seconds between two lines of a waiting run, and before a machine that refused is asked again).
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+RULES = os.environ.get("PLACE_RULES") or os.path.join(
+    os.path.dirname(os.path.dirname(HERE)), "state/rules/MACHINES.md"
+)
+MAIN_HOST = os.environ.get("PLACE_MAIN_HOST", "host-main")
+LIVE = "/opt/mdaai/hq/bin/main-ops/place-run"
+DEFAULTS = {
+    ("host-main", "load_pct"): 150.0,
+    ("host-main", "io_psi"): 50.0,
+    ("host-main", "mem_gb"): 8.0,
+    ("remote", "load_pct"): 85.0,
+    ("remote", "mem_gb"): 8.0,
+    ("remote", "disk_gb"): 12.0,
+}
+_W = r"[^\s;&|]+"
+_V = r"[^-\s;&|][^\s;&|]*"
+_N = r"[^-=\s;&|][^=\s;&|]*"
+HEAVY = re.compile(
+    r"(?:^|[;&|(){`\n]|--\s|(?<![\w./-])(?:then|do|else|elif|if|while|until|!)\s"
+    r"|\b(?:env|nice|time|exec|ionice|timeout[ \t]+(?:-\S+[ \t]+(?:\d\S*[ \t]+)?)*\S+)\s)"
+    r"\s*(?:-\S+[ \t]+(?:\d\S*[ \t]+)?)*(?:\w+=\S*[ \t]+)*"
+    r"((?:\S*/)?cargo[ \t]+(?:\+\S+[ \t]+)?"
+    r"(?:(?:--manifest-path|--config|--color|--target-dir|-C|-Z)[ \t]+"
+    + _V
+    + r"[ \t]+|-"
+    + _W
+    + r"[ \t]+)*"
+    r"(?:test|nextest|clippy|check|build)\b"
+    r"|(?:pnpm|npm|npx|yarn|bunx?)[ \t]+"
+    r"(?:(?:-C|--dir|--cwd|--prefix|--filter|-F|-w|--workspace|-p|--package)[ \t]+" + _N + r"[ \t]+"
+    r"|-" + _W + r"[ \t]+|[^-\s;&|=]+=" + _W + r"[ \t]+|run[ \t]+|exec[ \t]+)*"
+    r"(?:vitest|tsc|test|typecheck|type-check|build|expo[ \t]+export|playwright)\b"
+    r"|(?:\S*/)?(?:vitest|tsc)\b|(?:\S*/)?expo[ \t]+export\b)"
+)
+ROUTED = re.compile(
+    r"place-run|shopapp-pgtest|shopapp-remote-test|shopapp-remote-web|ci-local|heavy-lock|\bssh\s|mac-run|mac-ios|cardgate"
+    r"|(?<![\w-])remote-run(?![\w-])"
+)
+
+SHELL = r"(?:^|[\s;&|(){`/])(?:ba|da|z)?sh(?:[ \t]+[-+]\S+(?:[ \t]+\w+)?)*?"
+SHELL_ARG = re.compile(
+    r"(?:" + SHELL + r"[ \t]+-\w*c[ \t]+(?:--[ \t]+)?|(?:^|[\s;&|(){`])eval[ \t]+)\$?$"
+)
+SHELL_STDIN = re.compile(SHELL + r"[ \t]*$")
+TOKEN = re.compile(
+    r"(?P<cont>\\\n)|(?P<esc>\\.)|(?P<comment>(?:(?<=[\s;])|^)#[^\n]*)|(?P<sq>'[^']*')"
+    r"|(?P<dq>\"(?:\\.|[^\"\\])*\")|(?P<here><<<|<<-?[ \t]*(?P<q>['\"\\]?)(?P<tag>\w+)['\"]?)|(?P<nl>\n)",
+    re.S,
+)
+
+
+def segment(text):
+    return text[max(text.rfind(c) for c in ";&|(\n") + 1 :]
+
+
+def bare_text(cmd):
+    out, pos, docs = "", 0, []
+    while True:
+        m = TOKEN.search(cmd, pos)
+        if not m:
+            return out + cmd[pos:]
+        out += cmd[pos : m.start()]
+        t, pos = m.group(0), m.end()
+        if m.group("sq") or m.group("dq"):
+            if SHELL_ARG.search(out) and not ROUTED.search(segment(out)):
+                body = t[1:-1].replace('\\"', ' "') if m.group("dq") else t[1:-1]
+                out += ";" + bare_text(body) + ";"
+            else:
+                out += "_" * len(t)
+        elif m.group("cont") or m.group("comment"):
+            out += " " * len(t)
+        elif m.group("tag"):
+            docs.append(
+                (m.group("tag"), SHELL_STDIN.search(out) and not ROUTED.search(segment(out)))
+            )
+            out += " " * len(t)
+        elif m.group("nl"):
+            out += t
+            for tag, is_script in docs:
+                e = re.compile(r"^[ \t]*%s[ \t]*$" % tag, re.M).search(cmd, pos)
+                end, stop = (e.start(), e.end()) if e else (len(cmd), len(cmd))
+                out += bare_text(cmd[pos:end]) if is_script else " " * (end - pos)
+                out += " " * (stop - end)
+                pos = stop
+            docs = []
+        else:
+            out += t
+
+
+def limits():
+    lim, hosts = dict(DEFAULTS), []
+    try:
+        for ln in open(RULES, encoding="utf-8"):
+            p = ln.split()
+            if len(p) >= 4 and p[0] == "LIMIT":
+                try:
+                    lim[(p[1], p[2])] = float(p[3])
+                except ValueError:
+                    pass
+            elif len(p) >= 3 and p[0] == "HOST":
+                hosts.append((p[1], p[2]))
+    except OSError:
+        pass
+    return lim, hosts
+
+
+def threads():
+    out = {"THREADS": {}, "CLASS-THREADS": {}}
+    try:
+        with open(RULES, encoding="utf-8") as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) >= 3 and p[0] in out and p[2].isdigit() and int(p[2]) > 0:
+                    out[p[0]][p[1]] = int(p[2])
+    except OSError:
+        pass
+    return out["THREADS"], out["CLASS-THREADS"]
+
+
+def door():
+    try:
+        loader = importlib.machinery.SourceFileLoader(
+            "fair_yield", os.path.join(HERE, "fair-yield")
+        )
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("fair_yield", loader))
+        old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        loader.exec_module(mod)
+        sys.dont_write_bytecode = old
+        return mod if mod.door_here(sys.modules[__name__]) else None
+    except Exception as e:
+        print("place-run: no door (%r), runs without asking" % e, file=sys.stderr, flush=True)
+        return None
+
+
+def parse_fake(s):
+    if s.strip() == "down":
+        return None
+    d = {}
+    for kv in s.split():
+        k, _, v = kv.partition("=")
+        d[k] = float(v)
+    return d
+
+
+def local_state():
+    f = os.environ.get("PLACE_FAKE_LOCAL")
+    if f:
+        return parse_fake(f)
+    st = {"load_pct": 0.0, "io_psi": 0.0, "mem_gb": 999.0}
+    try:
+        st["load_pct"] = (
+            float(open("/proc/loadavg").read().split()[0]) * 100 / (os.cpu_count() or 1)
+        )
+        m = re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())
+        st["mem_gb"] = int(m.group(1)) / 1048576 if m else 999.0
+        m = re.search(r"some avg10=([\d.]+)", open("/proc/pressure/io").read())
+        st["io_psi"] = float(m.group(1)) if m else 0.0
+        m = re.search(r"some .*avg60=([\d.]+)", open("/proc/pressure/cpu").read())
+        st["cpu_psi"] = float(m.group(1)) if m else 0.0
+    except (OSError, ValueError):
+        pass
+    return st
+
+
+SMPL = (
+    "; for f in /opt/mdaai/work/eph/_smpl/run-* /dev/shm/eph/_smpl/run-*; do [ -f $f ] || continue; u=${f%/*}/use-${f##*/run-}; "
+    'if [ ! -e $u ]; then echo 1; elif [ -n "$(find $u -mmin -2)" ]; then cat $u; fi; done | awk \'{s+=$1} END{print "smpl=" s+0}\''
+)
+
+
+DOWN_S = 60
+
+
+def remote_state(host, root):
+    f = os.environ.get("PLACE_FAKE_" + host.upper())
+    if f:
+        return parse_fake(f)
+    d = os.environ.get("PLACE_DOWN_DIR") or "/tmp/place-run-down.%d" % os.getuid()
+    kept = os.path.join(d, host)
+    asker = (
+        shutil.which("ssh") or "ssh"
+    )
+    try:
+        with open(kept, encoding="utf-8") as k:
+            if k.read() == asker and 0 <= time.time() - os.fstat(k.fileno()).st_mtime < DOWN_S:
+                return None
+    except (OSError, ValueError):
+        pass
+    st = ask_state(host, root)
+    try:
+        if st is None:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=".")
+            with os.fdopen(fd, "w", encoding="utf-8") as k:
+                k.write(asker)
+            os.replace(tmp, kept)
+        else:
+            os.unlink(kept)
+    except OSError:
+        pass
+    return st
+
+
+def remote_states(hosts):
+    if not hosts:
+        return []
+    with ThreadPoolExecutor(len(hosts)) as pool:
+        return list(zip((h for h, _ in hosts), pool.map(lambda x: remote_state(*x), hosts)))
+
+
+def ask_state(host, root):
+    sh = (
+        "echo $(cut -d' ' -f1 /proc/loadavg) $(nproc) $(awk '/MemAvailable/{print $2}' /proc/meminfo) "
+        "$(d=%s; while [ ! -d $d ]; do d=$(dirname $d); done; df -BG --output=avail $d | tail -1 | tr -dc 0-9) "
+        '$(awk \'/some/{sub("avg10=","",$2);print $2}\' /proc/pressure/io 2>/dev/null)'
+        " \"cpu=$(sed -n 's/^some.*avg60=\\([0-9.]*\\).*/\\1/p' /proc/pressure/cpu 2>/dev/null)\""
+        % shlex.quote(root)
+    ) + SMPL
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host, sh],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        p = [w for w in r.stdout.split() if "=" not in w]
+        named = dict(w.split("=", 1) for w in r.stdout.split() if "=" in w)
+        if r.returncode or len(p) < 4:
+            return None
+        return {
+            "cpu_psi": float(named.get("cpu") or 0),
+            "smpl": float(named.get("smpl") or 0),
+            "load_pct": float(p[0]) * 100 / max(1, int(p[1])),
+            "mem_gb": int(p[2]) / 1048576,
+            "disk_gb": float(p[3]),
+            "io_psi": float(p[4]) if len(p) > 4 else 0.0,
+        }
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+
+
+def over(st, lim, who="host-main"):
+
+    def cap(k):
+        return lim.get((who, k), lim.get(("remote", k)))
+
+    why = []
+    if st.get("load_pct", 0) > cap("load_pct"):
+        why.append("load %.0f %% of its cores (limit %.0f)" % (st["load_pct"], cap("load_pct")))
+    if who == "host-main" and st.get("io_psi", 0) > lim[(who, "io_psi")]:
+        why.append("disk wait %.0f %% (limit %.0f)" % (st["io_psi"], lim[(who, "io_psi")]))
+    if st.get("mem_gb", 999) < cap("mem_gb"):
+        why.append("memory %.0f GB free (limit %.0f)" % (st["mem_gb"], cap("mem_gb")))
+    if who != "host-main" and st.get("disk_gb", 999) < cap("disk_gb"):
+        why.append("disk %.0f GB free (limit %.0f)" % (st["disk_gb"], cap("disk_gb")))
+    return ", ".join(why)
+
+
+def pick(order=()):
+    ok, notes = usable(order)
+    return (ok[0][1], ok[0][0], notes) if ok else (None, 0, notes)
+
+
+def usable(order=(), every=False):
+    lim, hosts = limits()
+    ok, notes = [], []
+    if order:
+        roots = dict(hosts)
+        hosts = [(h, roots[h]) for h in order if h in roots]
+    for h, st in remote_states(hosts):
+        if st is None:
+            notes.append("%s not reachable" % h)
+            continue
+        w = over(st, lim, h)
+        if w:
+            notes.append("%s: %s" % (h, w))
+        else:
+            ok.append((st["load_pct"], h))
+            if order and not every:
+                break
+    return ok if order else sorted(ok), notes
+
+
+def seat(d, hosts, cls, what, longest=None):
+    return d.obtain(
+        sys.modules[__name__],
+        hosts,
+        os.environ.get("BG_ID") or "place-run:" + what[:60],
+        cls,
+        wait_max() if longest is None else longest,
+        float(os.environ.get("PLACE_POLL", "15")),
+    )
+
+
+def wait_max():
+    return float(os.environ.get("PLACE_WAIT_MAX", "900"))
+
+
+def class_of(d, cmd, cwd=None):
+    return d.Job([], cwd or os.getcwd(), sys.modules[__name__]).class_of(cmd)
+
+
+def go_to(d, hosts, cls, what, longest):
+    if not d:
+        return hosts[0]
+    g = d.held()
+    if g and g["host"] in hosts:
+        hosts = [g["host"], *[h for h in hosts if h != g["host"]]]
+    return seat(d, hosts, cls, what, longest)
+
+
+def give_back(d):
+    if d:
+        with d.locked():
+            g = d.held()
+            if g:
+                d.give(g)
+
+
+HOST_C_SSH = (
+    (
+        "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 "
+        "-o ControlMaster=no -o ControlPath=none host-c"
+    ).split()
+)
+HOST_C_RUN = '"$HOME/shopapp-host-c/host-c-run"'
+HOST_C_USER = "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}; "
+HOST_C_MEM = re.compile(
+    r"^WHY:MEM host-c \w+: (.*)$", re.M
+)
+
+
+def host_c_ssh(cmd, timeout=30):
+    try:
+        r = subprocess.run(
+            HOST_C_SSH + [cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout
+    except (subprocess.SubprocessError, OSError):
+        return 255, ""
+
+
+def host_c_peak(uid, kind="cards"):
+    _, out = host_c_ssh(
+        HOST_C_USER
+        + "systemctl --user stop '%s-%s-*.scope' 2>/dev/null; for i in 1 2 3 4; do x=$(journalctl -q --no-pager -o cat --user-unit '%s-%s-*.scope' -n 20 2>/dev/null |"
+        ' sed -n \'s/.* \\([0-9.]*[BKMGT]\\) memory peak.*/\\1/p\' | tail -n 1); [ -z "$x" ] || break; sleep 0.5; done; echo "$x"'
+        % (kind, uid, kind, uid)
+    )
+    return out.strip() or "unknown"
+
+
+def host_c_cpu(uid, kind="cards"):
+    _, out = host_c_ssh(
+        HOST_C_USER
+        + "journalctl -q --no-pager -o cat --user-unit '%s-%s-*.scope' -n 20 2>/dev/null | grep -o 'Consumed .* CPU time' | tail -n 1"
+        % (kind, uid)
+    )
+    unit = {"d": 86400, "h": 3600, "min": 60, "s": 1, "ms": 0.001, "us": 0.000001}
+    t = re.findall(r"([\d.]+)(min|ms|us|d|h|s)\b", out)
+    return "%.1f" % sum(float(n) * unit[u] for n, u in t) if t else ""
+
+
+def host_c_free(wait, kind="cards"):
+    end, parent = time.time() + wait, os.getppid()
+    while True:
+        rc, _ = host_c_ssh("%s %s probe-%d -- true" % (HOST_C_RUN, kind, os.getpid()), 300)
+        if os.getppid() != parent:
+            return False
+        if rc == 0:
+            return True
+        left = end - time.time()
+        if left <= 0:
+            return False
+        time.sleep(min(float(os.environ.get("HOST_C_MEM_POLL", "20")), left))
+
+
+def host_c_start(uid, kind, tail, stdin):
+    p = subprocess.Popen(
+        HOST_C_SSH + ["exec %s %s %s -- %s 2>&1" % (HOST_C_RUN, kind, uid, tail)],
+        stdin=stdin,
+        stdout=subprocess.PIPE,
+    )
+    last, done = b"", False
+    try:
+        while True:
+            b = os.read(p.stdout.fileno(), 65536)
+            if not b:
+                break
+            last = (last + b)[-8192:]
+            sys.stdout.buffer.write(b)
+            sys.stdout.buffer.flush()
+        rc = p.wait()
+        done = rc != 255
+    finally:
+        if not done:
+            for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(s, signal.SIG_IGN)
+            if p.poll() is None:
+                p.terminate()
+            host_c_ssh(HOST_C_USER + "systemctl --user stop '%s-%s-*.scope'" % (kind, uid))
+    rc = rc if rc >= 0 else 128 - rc
+    m = HOST_C_MEM.findall(last.decode(errors="replace")) if rc == 75 else []
+    return rc, m[-1] if m else ""
+
+
+def run_host_c(argv):
+    kind, wait, script, keep_stdin = "cards", os.environ.get("HOST_C_MEM_WAIT", "900"), None, False
+    while argv and argv[0].startswith("--") and argv[0] != "--":
+        if argv[0] == "--proof":
+            kind = "proofs"
+        elif argv[0] == "--stdin":
+            keep_stdin = True
+        elif argv[0] in ("--wait", "--script") and len(argv) > 1:
+            if argv[0] == "--wait":
+                wait = argv[1]
+            else:
+                script = argv[1]
+            argv = argv[1:]
+        else:
+            break
+        argv = argv[1:]
+    cmd = argv[2:]
+    if (
+        len(argv) < 2
+        or argv[1] != "--"
+        or bool(cmd) == bool(script)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,150}", argv[0])
+        or not re.fullmatch(r"\d+", wait)
+    ):
+        print(
+            "usage: place-run host-c [--proof] [--wait S] [--script FILE|-] [--stdin] <id> -- [cmd...]",
+            file=sys.stderr,
+        )
+        return 64
+    uid = "%s-%d" % (argv[0], os.getpid())
+    tail = (
+        "bash -s"
+        if script
+        else "bash -c " + shlex.quote(cmd[0] if len(cmd) == 1 else shlex.join(cmd))
+    )
+    text = b""
+    if script:
+        with open(0 if script == "-" else script, "rb") as f:
+            text = f.read()
+
+    def stop(sig, _frame):
+        raise SystemExit(128 + sig)
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, stop)
+    for again in (False, True):
+        with tempfile.TemporaryFile() as f:
+            f.write(text)
+            f.seek(0)
+            rc, mem = host_c_start(uid, kind, tail, None if keep_stdin and not script else f)
+        if not mem:
+            print("place-run: host-c %s peak %s" % (argv[0], host_c_peak(uid, kind)), flush=True)
+            return rc
+        peak = "" if mem.endswith("not started") else ", peak " + host_c_peak(uid, kind)
+        print("place-run: WHY:MEM host-c %s%s: no test result" % (mem, peak), flush=True)
+        if again or int(wait) == 0 or not host_c_free(int(wait), kind):
+            return 75
+        print("place-run: host-c has memory again, %s is started once more" % argv[0], flush=True)
+
+
+def guard(wait, what):
+    lim, _ = limits()
+    poll = float(os.environ.get("PLACE_POLL", "15"))
+    t0 = said = time.time()
+    first = True
+    while True:
+        why = over(local_state(), lim)
+        if not why:
+            return ""
+        now = time.time()
+        if now - t0 >= wait:
+            return why
+        if first or now - said >= 120:
+            print(
+                "place-run: %s waits, host-main is above its limit: %s" % (what, why),
+                file=sys.stderr,
+                flush=True,
+            )
+            first, said = False, now
+        time.sleep(min(poll, max(0.1, wait - (now - t0))))
+
+
+def kind_of(cmd):
+    m = HEAVY.search(bare_text(" ".join(shlex.quote(c) for c in cmd)))
+    if not m:
+        return ""
+    return "cargo" if re.match(r"(?:\S*/)?cargo\s", m.group(1)) else "node"
+
+
+WEB_HERE = re.compile(r"playwright|e2e|(?<![\w-])(?:pnpm|yarn)(?![\w-])")
+
+
+def call(c, env):
+    p = subprocess.Popen(
+        c, env=dict(os.environ, **env), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    stopped, last, reading = [], {}, {}
+
+    def forward(sig, _frame):
+        stopped.append(sig)
+        p.send_signal(sig)
+
+    def pump(src, dst):
+        last[dst] = b""
+        while True:
+            reading[dst] = time.time()
+            b = os.read(src.fileno(), 65536)
+            reading[dst] = None
+            if not b:
+                return
+            last[dst] = (last[dst] + b)[-8192:]
+            try:
+                while b:
+                    b = b[os.write(dst, b) :]
+            except OSError:
+                pass
+
+    old = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        pumps = {
+            fd: threading.Thread(target=pump, args=(src, fd), daemon=True)
+            for fd, src in ((1, p.stdout), (2, p.stderr))
+        }
+        for t in pumps.values():
+            t.start()
+        rc = p.wait()
+        for fd, t in pumps.items():
+            while t.is_alive() and time.time() - (reading.get(fd) or time.time()) < 2:
+                t.join(0.1)
+    finally:
+        for s, f in old.items():
+            signal.signal(s, f)
+    text = b"\n".join(last.get(fd, b"") for fd in (1, 2)).decode(errors="replace")
+    if stopped:
+        return 128 + stopped[0], True, text
+    return (rc if rc >= 0 else 128 - rc), False, text
+
+
+def refusal(rc, text):
+    lines = [x.strip() for x in text.splitlines() if x.strip()]
+    for what, sign in (
+        ("missing tool", r"has no .* in the tool cache"),
+        (
+            "unusable tree",
+            r"uncommitted file|worktree must be|no exact \w+ version|keeps changing while",
+        ),
+        ("no memory", r"WHY:MEM"),
+        ("disk", r"^only \d*G free"),
+    ):
+        for x in reversed(lines):
+            if re.search(sign, x):
+                return "%s: %s (rc %d)" % (what, x[:200], rc)
+    lines = [x for x in lines if not re.search(r"host not usable$|^place-run: host-c \S+ peak", x)]
+    return "refused, rc %d%s" % (rc, ": " + lines[-1][:200] if lines else "")
+
+
+def remote(wt, cmd, tool, order, outs, dry):
+    longest, t0, say = wait_max(), time.time(), float(os.environ.get("PLACE_SAY", "60"))
+    hosts = list(order) or [h for h, _ in limits()[1]]
+    d = None if dry else door()
+    what, said = " ".join(cmd), 0.0
+    refused = {}
+
+    def left():
+        return longest - (time.time() - t0)
+
+    def reasons(why):
+        return "; ".join(why[h] for h in hosts if h in why)
+
+    def threads_wait(ok, why):
+        done = threading.Event()
+
+        def tell():
+            while not done.wait(say):
+                full = ["%s: no threads free yet" % h for h in ok]
+                print(
+                    "place-run: this run waits: %s"
+                    % "; ".join(full + [why[h] for h in hosts if h in why]),
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        if d:
+            threading.Thread(target=tell, daemon=True).start()
+        try:
+            return go_to(d, ok, class_of(d, cmd, wt) if d else "", what, max(0.0, left()))
+        finally:
+            done.set()
+
+    while True:
+        now = time.time()
+        why = {h: "%s: %s" % (h, w) for h, (at, w) in refused.items() if now - at < say}
+        ask = tuple(h for h in hosts if h not in why)
+        ok, notes = usable(ask, True) if ask else ([], [])
+        why.update((re.split(r"[: ]", n, maxsplit=1)[0], n) for n in notes)
+        if not order:
+            ok.sort()
+        if ok:
+            h = threads_wait([x for _, x in ok], why)
+            if not h:
+                why.update((x, "%s: no threads free" % x) for _, x in ok)
+                break
+            print(
+                "place-run: runs on %s (load %.0f %%), not on the main server%s"
+                % (h, {x: y for y, x in ok}[h], "; " + reasons(why) if why else ""),
+                file=sys.stderr,
+                flush=True,
+            )
+            c = [os.path.join(HERE, tool), wt, "--host", h]
+            for o in outs:
+                c += ["--out", o]
+            c += ["--", *cmd]
+            if dry:
+                print("PLACE " + " ".join(shlex.quote(x) for x in c))
+                return 0
+            with tempfile.TemporaryDirectory(prefix="place-run.") as tmp:
+                mark = os.path.join(tmp, "started")
+                env = {"HOST_C_MEM_WAIT": "0"} if h == "host-c" else {}
+                rc, stopped, text = call(c, dict(env, PLACE_STARTED=mark))
+                if stopped or rc == 0 or os.path.exists(mark):
+                    return rc
+            if tool == "shopapp-remote-test" and rc != 75:
+                return rc
+            refused[h] = (time.time(), refusal(rc, text))
+            if rc in (64, 65):
+                why = {h: "%s: %s" % (h, refused[h][1])}
+                break
+            if len(ok) > 1:
+                continue
+            why[h] = "%s: %s" % (h, refused[h][1])
+        if left() <= 0:
+            break
+        give_back(d)
+        if not said or time.time() - said >= say:
+            print(
+                "place-run: this run waits, no other machine usable: %s" % reasons(why),
+                file=sys.stderr,
+                flush=True,
+            )
+            said = time.time()
+        time.sleep(max(0.05, min(float(os.environ.get("PLACE_POLL", "15")), left())))
+    give_back(d)
+    print(
+        "place-run: no other machine usable within %.0f s (%s): not started, no test result, rc 75"
+        % (time.time() - t0, reasons(why)),
+        file=sys.stderr,
+        flush=True,
+    )
+    return 75
+
+
+def run(argv):
+    local = os.environ.get("PLACE_LOCAL") == "1" or os.environ.get("PGTEST_LOCAL") == "1"
+    wt, outs = None, []
+    while argv and argv[0] != "--":
+        if argv[0] == "--local":
+            local = True
+            argv = argv[1:]
+        elif argv[0] == "--wt" and len(argv) > 1:
+            wt, argv = argv[1], argv[2:]
+        elif argv[0] == "--out" and len(argv) > 1:
+            outs, argv = outs + [argv[1]], argv[2:]
+        else:
+            break
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if not argv:
+        print(__doc__.strip().split("\n\n")[1], file=sys.stderr)
+        return 64
+    cmd, inner = argv, argv
+    if os.path.basename(argv[0]) == "shopapp-pgtest" and "--" in argv and "--scratch" not in argv:
+        inner = argv[argv.index("--") + 1 :]
+    dry = os.environ.get("PLACE_DRY") == "1"
+
+    def go(c, env=None):
+        if dry:
+            print("PLACE " + " ".join(shlex.quote(x) for x in c))
+            return 0
+        e = dict(os.environ, **(env or {}))
+        os.execvpe(c[0], c, e)
+
+    if os.environ.get("PLACE_FAKE_HOSTNAME", os.uname().nodename) != MAIN_HOST:
+        return go(cmd)
+    kind = kind_of(inner)
+    if not wt:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        wt = r.stdout.strip() if r.returncode == 0 else ""
+    shopapp = bool(wt) and os.path.isdir(os.path.join(wt, "apps/server"))
+    if not local:
+        if shopapp and kind == "cargo":
+            return remote(wt, inner, "shopapp-remote-test", (), [], dry)
+        if shopapp and kind == "node" and inner is cmd and not WEB_HERE.search(" ".join(cmd)):
+            order = (
+                "host-c",
+                *(h for h, _ in limits()[1] if h != "host-c"),
+            )
+            return remote(wt, cmd, "shopapp-remote-web", order, outs, dry)
+        print(
+            "place-run: no other machine runs this command (they take cargo, bun, npx, vitest and tsc of a Shopapp tree), and"
+            " the main server takes it only with --local: not started, rc 75",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 75
+    d = door() if kind and not dry else None
+    if d:
+        was = os.environ.get("FAIR_GRANT")
+        if not seat(d, ["host-main"], class_of(d, inner, wt or None), " ".join(inner)):
+            return 75
+        g = d.held()
+        if g and os.environ.get("FAIR_GRANT") != was:
+            d.tend(g, "", 5)
+        why = over(local_state(), limits()[0])
+    else:
+        why = guard(wait_max(), "this run")
+    pre = []
+    if why:
+        print(
+            "place-run: WARN host-main still above its limit (%s); runs at lowest priority" % why,
+            file=sys.stderr,
+            flush=True,
+        )
+        pre = ["ionice", "-c", "3", "nice", "-n", "19"]
+    elif kind:
+        pre = ["nice", "-n", "10"]
+    if kind == "cargo" and shopapp and inner is cmd:
+        cmd = [
+            os.path.join(HERE, "shopapp-pgtest"),
+            "--",
+            *inner,
+        ]
+    return go(pre + cmd, {"PGTEST_LOCAL": "1", "PLACE_LOCAL": "1"})
+
+
+HOST_C_HOST = re.compile(r"(?:^|[\s@])(?:host-c|192\.0\.2\.3)(?=\s|$)")
+HOST_C_WORK = re.compile(
+    r"(?:^|[\s;&|(\"'/])(?:cargo\s+(?:\+\S+\s+)?(?:test|nextest|build|check|clippy|run|kani|mutants)|go\s+(?:test|build)|zig\s+(?:build|test)"
+    r"|lake\s+(?:build|test|env)|(?:pnpm|npm|npx|yarn|bunx?)\s+(?:run|test|exec|install|vitest|x)|gradlew|java\s+-\S+)(?=[\s\"';&|)]|$)"
+    r"|(?:^|[\s;&|(\"'])(?:(?:ba|z)?sh\s+)?/(?:opt/mdaai/work|dev/shm)/eph/\S+\.sh\b"
+)
+
+
+def host_c_plain(cmd, bare):
+    for m in re.finditer(r"(?:^|(?<=[\s;&|(){}`]))ssh\s", bare):
+        end = re.compile(r"[;&|\n]").search(bare, m.end())
+        end = end.start() if end else len(bare)
+        seg = cmd[m.start() : len(cmd) if "<<" in cmd[m.start() : end] else end]
+        host = HOST_C_HOST.search(bare[m.start() : end])
+        if not host:
+            continue
+        if HOST_C_WORK.search(seg[host.end() :]) and "host-c-run" not in seg:
+            return cmd[m.start() : end].strip()
+    return ""
+
+
+def hook():
+    try:
+        d = json.load(sys.stdin)
+        cmd = (d.get("tool_input") or {}).get("command") or ""
+    except (ValueError, AttributeError):
+        return 0
+    if (
+        d.get("tool_name") != "Bash"
+        or os.environ.get("PLACE_FAKE_HOSTNAME", os.uname().nodename) != MAIN_HOST
+    ):
+        return 0
+    bare = bare_text(cmd)
+    plain = host_c_plain(cmd, bare)
+    if plain:
+        print(
+            "REFUSED WHY:PLACE work on host-c without a memory limit: `%s`. It can fill the memory and stop every other\n"
+            "run there. Same command inside the limit (rc 75 = no memory, no test result):\n"
+            "  %s host-c <card-id> -- '<remote command>'     (a script: --script FILE; TLC, Lean, mutants: --proof)\n"
+            "Rules: /opt/mdaai/hq/docs/host-c/MEMORY.md" % (plain[:200], LIVE),
+            file=sys.stderr,
+        )
+        return 2
+    for m in HEAVY.finditer(bare):
+        if ROUTED.search(segment(bare[: m.start(1)])):
+            continue
+        fix = cmd[: m.start(1)] + LIVE + " -- " + cmd[m.start(1) :]
+        print(
+            "REFUSED WHY:PLACE a heavy command runs directly on the main server (host-main): `%s`.\n"
+            "Run it through the one door, it picks the machine with room:\n  %s\n"
+            "Only when its output must land in this tree (sqlx prepare, generators) or no other machine runs it (pnpm,\n"
+            "playwright, a tree outside Shopapp): %s --local -- <cmd>.\n"
+            "Rules: /opt/mdaai/hq/state/rules/MACHINES.md"
+            % (m.group(1).strip(), fix.strip(), LIVE),
+            file=sys.stderr,
+        )
+        return 2
+    return 0
+
+
+def threads_line(d, host, st):
+    if st is None:
+        return "%s threads: not measurable" % host
+    n, _, line = d.in_use(host, st)
+    smpl = st.get("smpl", 0)
+    return "%s threads %d of %s used%s, %d waiting, processor wait %.0f %%" % (
+        host,
+        n,
+        threads()[0].get(host, "?"),
+        " (the Samplert's checks %.1f)" % smpl if smpl else "",
+        len(line),
+        st.get("cpu_psi", 0),
+    )
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["hook"]:
+        return hook()
+    if a[:1] == ["host-c"]:
+        return run_host_c(a[1:])
+    if a[:1] == ["host-c-free"]:
+        return 0 if host_c_free(int((a[1:] or [os.environ.get("HOST_C_MEM_WAIT", "900")])[0])) else 75
+    if a[:1] == ["host-c-peak"] and len(a) == 2:
+        print(host_c_peak(a[1]))
+        return 0
+    if a[:1] == ["host-c-cpu"] and len(a) == 2:
+        print(host_c_cpu(a[1]))
+        return 0
+    if a[:1] == ["pick"]:
+        h, load, notes = pick()
+        if h:
+            print(h)
+            return 0
+        print("host-main no other machine usable (%s)" % "; ".join(notes))
+        return 1
+    if a[:1] == ["status"]:
+        lim, hosts = limits()
+        d = door()
+        st = local_state()
+        lines = [threads_line(d, "host-main", st)] if d else []
+        print(
+            "host-main load %.0f %% disk-wait %.0f %% mem %.0f GB  %s"
+            % (
+                st["load_pct"],
+                st.get("io_psi", 0),
+                st["mem_gb"],
+                over(st, lim) and "ABOVE LIMIT" or "ok",
+            )
+        )
+        for h, st in remote_states(hosts):
+            if d:
+                lines.append(threads_line(d, h, st))
+            if st is None:
+                print("%s not reachable" % h)
+            else:
+                print(
+                    "%s load %.0f %% mem %.0f GB disk %.0f GB  %s"
+                    % (
+                        h,
+                        st["load_pct"],
+                        st["mem_gb"],
+                        st.get("disk_gb", 0),
+                        over(st, lim, h) or "ok",
+                    )
+                )
+        for ln in lines:
+            print(ln)
+        return 0
+    if a[:1] == ["guard"]:
+        wait = float(a[a.index("--wait") + 1]) if "--wait" in a else 0.0
+        if os.environ.get("PLACE_FAKE_HOSTNAME", os.uname().nodename) != MAIN_HOST:
+            return 0
+        why = guard(wait, "a new worker or worktree")
+        if why:
+            print(
+                "WHY:LOAD host-main is above its limit: %s. Running work goes first; start again when it is below (place-run status)."
+                % why
+            )
+            return 75
+        return 0
+    return run(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

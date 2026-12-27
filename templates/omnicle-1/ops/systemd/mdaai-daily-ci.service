@@ -1,0 +1,13 @@
+[Unit]
+Description=mdaai daily full check of every repository (never pushes or deploys)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/mdaai/hq
+# one `ship --daily <name>` per repo in ship-repos.tsv, in order; a red repo does not stop the next one; rc!=0 if any was red.
+# SHIP_BIN / SHIP_REPOS default to the MAIN checkout (env override is for bin/main-ops/test-daily-ci-timer.sh only).
+# full ci-local run (heavy-lock) + red bisect: hours, never a fixed kill while it works
+ExecStart=/bin/sh -c 'f=$${SHIP_REPOS:-/opt/mdaai/hq/ops/bundle/ship-repos.tsv}; [ -r "$$f" ] || { echo "daily-ci: $$f is missing: run setup/mdaai-setup apply units" >&2; exit 1; }; rc=0; k=0; for n in $$(grep -v "^#" "$$f" | cut -f1 | grep -v "^$$"); do k=1; $${SHIP_BIN:-/opt/mdaai/hq/bin/main-ops/ship} --daily "$$n" || rc=1; done; [ $$k = 1 ] || echo "daily-ci: no repository in $$f, nothing was checked" >&2; exit $$rc'
+UnsetEnvironment=MDAAI_WORKER_ID
+TimeoutStartSec=infinity
+Nice=10

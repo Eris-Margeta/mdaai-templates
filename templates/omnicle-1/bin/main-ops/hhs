@@ -1,0 +1,84 @@
+#!/usr/bin/env -S python3 -I
+# hhs: searches the standing rules and recent orders for those that match a question.
+# Run by hand, and by lessons-for when it gathers the rules for a card.
+# Without it, work starts without a rule that was already written down.
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.environ.get("HHS_ROOT", "/opt/mdaai/hq")
+SAME = [
+    [
+        "leftover",
+        "garbage",
+        "cleanup",
+        "cleaner",
+        "clean",
+        "gc",
+        "stale",
+        "remove",
+        "delete",
+        "clear",
+    ],
+    ["repository", "repo"],
+    ["iphone", "ios"],
+    ["graphics", "gpu"],
+    ["e-mail", "email", "mail"],
+    ["login", "log", "signin"],
+    ["approve", "approval", "permission", "allow", "confirm"],
+    ["cloud", "rent"],
+    ["overcommit", "oversubscribe", "overprovision"],
+    ["idle", "unused"],
+    ["spinner", "loading"],
+]
+TRIGGERS = {}
+
+
+def store():
+    ld = importlib.machinery.SourceFileLoader("lessons_for", os.path.join(HERE, "lessons-for"))
+    spec = importlib.util.spec_from_loader("lessons_for", ld)
+    lf = importlib.util.module_from_spec(spec)
+    ld.exec_module(lf)
+    return lf.engine().Store(
+        {
+            "sources": [
+                {"name": "rules", "kind": "lines", "path": "state/rules/STANDING.md", "min": MIN},
+                {
+                    "name": "orders",
+                    "kind": "files",
+                    "path": "private/orders",
+                    "min": MIN,
+                    "max_age_days": 14,
+                    "weight": 0.7,
+                },
+            ],
+            "topics": lf.KW,
+            "path_topics": lf.PATHTAGS,
+            "same": SAME,
+            "triggers": TRIGGERS,
+        },
+        ROOT,
+    )
+
+
+MIN = int(
+    os.environ.get("HHS_MIN", "100")
+)
+try:
+    sys.path.insert(
+        0, os.path.join(os.environ.get("HHS_ENGINE", "/opt/mdaai/work/matching-engine"), "src")
+    )
+    from hhs import main
+except Exception as e:
+    print(
+        "LOOKUP FAILED: engine not loaded: %s (this does not mean that no rule exists)" % e,
+        file=sys.stderr,
+    )
+    sys.exit(4)
+args = sys.argv[1:]
+if args == ["test"]:
+    args.append(os.path.join(HERE, "..", "..", "state", "rules", "HHS-CASES.tsv"))
+sys.exit(main(args, store))

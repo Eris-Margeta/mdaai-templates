@@ -1,0 +1,10 @@
+# Numbers of speed that learn by themselves. One row per number and target, exactly 10 columns, TAB between them.
+# bin/main-ops/speed-params changes one of them by one step, measures started to merged, and takes a worse one back.
+# The job only reads this file. A row put behind # is left alone. All builders together never pass [budget] workers_max of setup.toml.
+# target = for builders the name of the project in state/out/flow/cards.tsv, which is the name of its folder.
+# where = the file or unit that holds the value, and its row, name or machine there.
+# back = the row's own reason to take a step back, beside "started to merged more than 10 % worse".
+# name	target	unit	default	lowest	highest	step	where	first	back
+builders	hq	cards at once	3	1	12	1	state/rules/FLOW.tsv /opt/mdaai/hq	up	no_place over 10 % of its minutes
+group_wait	all	seconds	1200	120	1800	300	mdaai-autoland.service AUTOLAND_GROUP_WAIT	down	group_line+group_wait 10 % longer
+check_places	host-main	checks at once	1	1	4	1	state/rules/CI-CAPACITY host-main	up	check 20 % longer

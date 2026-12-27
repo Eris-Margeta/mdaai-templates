@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+# swap-file: Puts new content at a path as a new file, so a running copy stays whole.
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+
+def fail(message):
+    print(f"swap-file: {message}; target unchanged", file=sys.stderr)
+    sys.exit(1)
+
+
+def is_shell(path, target):
+    if target.endswith((".sh", ".bash", ".zsh")):
+        return True
+    for p in (path, target):
+        if os.path.isfile(p):
+            with open(p, "rb") as f:
+                if re.match(rb"#!.*\b(ba|da|z|k)?sh\b", f.readline(200)):
+                    return True
+    return False
+
+
+def swap(new, target):
+    target = os.path.realpath(target)
+    if os.path.isdir(target):
+        fail(f"{target} is a directory")
+    old = os.stat(target) if os.path.exists(target) else None
+    tmp = None
+    try:
+        with open(new, "rb") as src:
+            fd, tmp = tempfile.mkstemp(
+                dir=os.path.dirname(target), prefix=f".{os.path.basename(target)}.swap-"
+            )
+            with os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(src, out)
+                out.flush()
+                st = old or os.fstat(src.fileno())
+                if old and (old.st_uid, old.st_gid) != (os.fstat(fd).st_uid, os.fstat(fd).st_gid):
+                    os.fchown(fd, old.st_uid, old.st_gid)
+                os.fchmod(fd, st.st_mode & 0o7777)
+                os.fsync(fd)
+        if is_shell(tmp, target):
+            with open(tmp, "rb") as f:
+                shell = "zsh" if re.match(rb"#!.*\bzsh\b", f.readline(200)) else "bash"
+            r = subprocess.run([shell, "-n", tmp], capture_output=True, text=True)
+            if r.returncode:
+                fail(f"{new} fails {shell} -n: {r.stderr.replace(tmp, new).strip()}")
+        os.replace(tmp, target)
+        tmp = None
+    except OSError as e:
+        fail(str(e))
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        print("usage: swap-file <new> <target>", file=sys.stderr)
+        sys.exit(64)
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda *_: sys.exit(1))
+    swap(sys.argv[1], sys.argv[2])

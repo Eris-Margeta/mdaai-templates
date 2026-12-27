@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+# handover-confirm: lets the old session answer the new one: send what is missing, or say ok.
+# Run by hand by the old session, or the handover doctor, while a handover is open.
+# Without it, the old session could be closed before the new one has all it needs.
+"""handover-confirm: the old session's answer after a handover
+
+  send <file or text>  something is missing or wrong: it goes to the new session as a numbered message, on record in
+                       state/out/v<new>/handover-message-<n>.md; may be repeated
+  ok                   all is right: the old session is archived and its window closes, as soon as the new session has
+                       taken in every message. Nothing else ever archives it.
+  status               where the open handover stands (anyone may ask)
+
+send and ok belong to the old session. The handover doctor may use them too; its ok counts only after it has read the end
+of the old conversation (bin/main-ops/handover-doctor transcript).
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+
+
+def pack():
+    ld = importlib.machinery.SourceFileLoader("handover_pack", str(HERE / "handover-pack"))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader("handover_pack", ld))
+    ld.exec_module(m)
+    return m
+
+
+def send(hp, h, by, words):
+    text = " ".join(words)
+    if len(words) == 1 and len(text) < 1000:
+        try:
+            is_file = Path(hp.ROOT, text).is_file()
+        except OSError:
+            is_file = False
+        if is_file:
+            text = Path(hp.ROOT, text).read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        return 'REFUSE handover-confirm send: say what is missing: send "<text>" or send <file>'
+    n = hp.add_message(h, text.strip(), by)
+    h.pop("ok", None)
+    print(
+        f"message {n} is on its way to v{h['ver']}. Nothing else missing? Then run bin/main-ops/handover-confirm ok now; "
+        f"it waits until v{h['ver']} has taken the message in."
+    )
+    return None
+
+
+def ok(hp, h, by, who):
+    if not h.get("read"):
+        return (
+            f"REFUSE handover-confirm ok: v{h['ver']} has not yet read everything and shown its debug statement; "
+            "you are asked as soon as it has"
+        )
+    if who == "doctor" and (why := hp.unread_end(h)):
+        return f"REFUSE handover-confirm ok: do the old session's check first: {why}"
+    h["ok"] = {"by": by, "at": time.time()}
+    wait = [str(m["n"]) for m in h["messages"] if not m["taken"]]
+    hp.log(f"handover v{h['ver']} ok by {by}")
+    print(
+        f"ok recorded. v{h['old_ver']} is archived and its window closes"
+        + (f" when v{h['ver']} has taken in message {', '.join(wait)}." if wait else " now.")
+    )
+    return None
+
+
+def main(a):
+    if not a or a[0] not in ("send", "ok", "status") or (a[0] != "send" and len(a) > 1):
+        print(__doc__.strip())
+        return 0 if a[:1] in (["-h"], ["--help"]) else 2
+    hp = pack()
+    if a[0] == "status":
+        print(hp.where(hp.load()))
+        return 0
+    who = hp.caller()
+    with hp.edit() as h:
+        if not h:
+            why = "REFUSE handover-confirm: no handover is open"
+        elif who not in ("old", "doctor"):
+            why = f"REFUSE handover-confirm {a[0]}: only the old session v{h['old_ver']} or the handover doctor answers here"
+        else:
+            by = f"v{h['old_ver']}" if who == "old" else "the handover doctor"
+            why = send(hp, h, by, a[1:]) if a[0] == "send" else ok(hp, h, by, who)
+    if why:
+        print(why, file=sys.stderr)
+        return 1
+    hp.ensure_watch(h)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+# memory-index-lint: checks that the start notes for a new main session exist, are small enough and up to date.
+# Run by main-handover.sh, which refuses the handover if the check fails.
+# Without it, the next session can start from old or oversized notes.
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+DEFAULT_MEMORY = str(
+    Path.home()
+    / ".claude/projects"
+    / re.sub(r"[^A-Za-z0-9]", "-", str(Path(__file__).resolve().parents[2]))
+    / "memory"
+)
+
+
+def _core_limit():
+    try:
+        src = (Path(__file__).resolve().parents[1] / "state-now.py").read_text()
+        m = re.search(
+            r"^CORE_LIMIT = \(?\s*(\d+) \* 1024", src, re.M
+        )
+        if m:
+            return int(m.group(1)) * 1024
+    except OSError:
+        pass
+    return 16 * 1024
+
+
+CORE_LIMIT = _core_limit()
+PACK_LIMIT = 8 * 1024
+MEMORY_INDEXES = ("MEMORY.md", "ORDERS-INDEX.md")
+
+
+def lint(root, memory):
+    problems = []
+    core = root / "state/main/CORE.md"
+    if not core.exists():
+        problems.append("state/main/CORE.md missing (run bin/state-now.py handover)")
+    elif core.stat().st_size > CORE_LIMIT:
+        problems.append(f"CORE.md {core.stat().st_size} B > {CORE_LIMIT} B")
+    if core.exists():
+        srcs = [
+            root / "state/rules/STANDING.md",
+            root / "state/owner/CORRECTIONS.md",
+            root / "state/rules/MODE",
+            root / "private/orders/INDEX.md",
+            root / "bin/gate/ctx-gate.py",
+        ]
+        newest = max((p for p in srcs if p.exists()), key=lambda p: p.stat().st_mtime, default=None)
+        if newest is not None and newest.stat().st_mtime - core.stat().st_mtime > 60:
+            problems.append(
+                f"CORE.md older than {newest.relative_to(root)} "
+                f"({int(newest.stat().st_mtime - core.stat().st_mtime)} s): run bin/state-now.py core"
+            )
+    standing = root / "state/rules/STANDING.md"
+    if not standing.exists():
+        problems.append("state/rules/STANDING.md missing")
+    else:
+        for target in re.findall(
+            r"-> (private/orders/\S+\.md)$", standing.read_text(encoding="utf-8"), re.M
+        ):
+            if not (root / target).exists():
+                problems.append(f"STANDING points to missing {target}")
+    try:
+        topics = list(json.loads((root / "ops/packs.json").read_text(encoding="utf-8"))["topics"])
+    except (OSError, ValueError, KeyError) as e:
+        topics = []
+        problems.append(f"ops/packs.json unreadable ({type(e).__name__})")
+    index = {}
+    index_path = root / "state/packs/INDEX.tsv"
+    if index_path.exists():
+        for line in index_path.read_text(encoding="utf-8").splitlines()[1:]:
+            cols = line.split("\t")
+            if len(cols) >= 3:
+                index[cols[0]] = (cols[1], int(cols[2]) if cols[2].isdigit() else -1)
+    elif topics:
+        problems.append("state/packs/INDEX.tsv missing (run bin/main-ops/pack-build)")
+    for topic in topics:
+        pack = root / f"state/packs/{topic}.md"
+        if not pack.exists():
+            problems.append(f"pack {topic} missing")
+            continue
+        data = pack.read_bytes()
+        if len(data) > PACK_LIMIT:
+            problems.append(f"pack {topic} {len(data)} B > {PACK_LIMIT} B")
+        if topic not in index:
+            problems.append(f"pack {topic} not in INDEX.tsv")
+        elif index[topic] != (hashlib.sha256(data).hexdigest(), len(data)):
+            problems.append(f"pack {topic} differs from INDEX.tsv")
+    orders = root / "private/orders"
+    names = (
+        sorted(p.name for p in orders.glob("*.md") if p.name != "INDEX.md")
+        if orders.is_dir()
+        else []
+    )
+    order_index = orders / "INDEX.md"
+    if not order_index.exists():
+        problems.append("private/orders/INDEX.md missing")
+    else:
+        listed = order_index.read_text(encoding="utf-8")
+        problems += [f"{n} not in private/orders/INDEX.md" for n in names if n not in listed]
+    if memory.is_dir():
+        have = set(names)
+        for path in sorted(memory.glob("*.md")):
+            if path.name in MEMORY_INDEXES:
+                continue
+            if not any(n.endswith(f"-{path.name}") for n in have):
+                problems.append(f"memory {path.stem} has no private/orders copy")
+    return len(names), problems
+
+
+def main(argv):
+    hook = "--session-start" in argv
+    root = Path(os.environ.get("MDAAI_ROOT", Path(__file__).resolve().parents[2]))
+    memory = Path(os.environ.get("MEMORY_DIR", DEFAULT_MEMORY))
+    try:
+        if hook:
+            sys.stdin.read()
+        count, problems = lint(root, memory)
+    except Exception as e:
+        if hook:
+            print(
+                f"MEMORY-LINT: could not run ({type(e).__name__}); check state/main/CORE.md and state/packs by hand."
+            )
+            return 0
+        print(f"FAIL memory-index: {type(e).__name__}: {e}")
+        return 1
+    if problems:
+        msg = f"FAIL memory-index: {len(problems)} problem(s): " + "; ".join(problems[:8])
+        if hook:
+            print(
+                "MEMORY-LINT "
+                + msg
+                + " -> rerun bin/state-now.py handover / bin/main-ops/pack-build."
+            )
+            return 0
+        print(msg)
+        return 1
+    if not hook:
+        size = (root / "state/main/CORE.md").stat().st_size
+        print(f"PASS memory-index CORE.md={size}B orders={count}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

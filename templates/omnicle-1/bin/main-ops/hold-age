@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+# hold-age: Lists finished cards that still wait behind a hold, with their age.
+"""hold-age: finished cards that still stand behind state/autoland/<ID>.hold.
+
+  hold-age           one line per finished, unmerged held card: id, project, age, reason; the rest only as counts
+  hold-age --json    the same for stopped-cards
+  hold-age --clean   move the hold files of merged cards to state/autoland/archive (nothing is deleted)
+
+Finished = the newest result of the card and its rounds ends with DID (no result: autoland recorded a DID).
+Merged = finished and every branch of the card is in the main branch of its repository, or LANDED in the ledger.
+A finished card whose branch is gone is merged when the sha of its last DID line (`sha=<hex>`) is in its base
+branch (local or origin); an unknown sha, a DID without sha or an unreadable repository or base leaves it open, with why.
+A hold file that cannot be read counts as open. `HOLD-UNTIL: <date, card id or event>` in it is classified once as
+`wait` (valid future date or live card), `over` (past date, LANDED/DONE, or dead target), or `daily` (free event,
+unknown card, or impossible date).
+Test hooks: HOLD_AGE_ROOT, HOLD_AGE_NOW."""
+
+import calendar
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+ROOT = Path(os.environ.get("HOLD_AGE_ROOT") or Path(__file__).resolve().parents[2])
+STATE = ROOT / "state"
+AUTO = STATE / "autoland"
+NOW = float(os.environ.get("HOLD_AGE_NOW") or time.time())
+ROUND = r"(?:-(?:R|AF|ACI|AC|MF)\d+)+"
+UNTIL = re.compile(r"\bHOLD-UNTIL:\s*(.+)")
+DATE_RE = re.compile(r"(\d{4}-\d\d-\d\d)(?:[ T](\d\d:\d\d)(?::(\d\d))?(Z)?)?(?=$|\s|[,;)])")
+CARD_RE = re.compile(r"[A-Z]\d{4}-[A-Z0-9][A-Za-z0-9-]*")
+SHA = re.compile(r"\bsha=([0-9a-f]{7,40})\b")
+DONE_STATES = frozenset({"LANDED", "DONE"})
+LIVE_STATES = frozenset({"CUT", "LAUNCHED", "DID-UNLANDED", "DIDNT", "DIDNT-STALE", "LOST", "HOLD"})
+
+
+def read(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+
+
+def norm_base(base):
+    return "HEAD" if not isinstance(base, str) or not base or base.startswith("card/") else base
+
+
+class Repo:
+
+    def __init__(self, path):
+        self.path = path
+        got = git(path, "for-each-ref", "--format=%(refname:short)", "refs/heads/card/")
+        self.ok = got.returncode == 0
+        self.branches = set(got.stdout.split())
+        self.merged = {}
+        self.held = {}
+
+    def reached(self, base, shas):
+        base = norm_base(base)
+        if base not in self.held:
+            refs = [base] if base == "HEAD" else [base, "origin/" + base]
+            held, known = set(), False
+            for ref in refs:
+                got = git(self.path, "rev-list", ref, "--")
+                if got.returncode == 0:
+                    held, known = held | set(got.stdout.split()), True
+            self.held[base] = (held, known)
+        held, known = self.held[base]
+        got = subprocess.run(
+            ["git", "-C", self.path, "cat-file", "--batch-check"],
+            input="".join(s + "\n" for s in shas),
+            capture_output=True,
+            text=True,
+        )
+        lines = got.stdout.splitlines()
+        status = {}
+        for i, sha in enumerate(shas):
+            parts = lines[i].split() if i < len(lines) else []
+            if len(parts) == 2 and parts[1] == "ambiguous":
+                status[sha] = "ambiguous sha"
+            elif len(parts) != 3 or parts[1] != "commit":
+                status[sha] = "unknown to git"
+            elif not known:
+                status[sha] = "base %s unreadable" % base
+            else:
+                status[sha] = "merged" if parts[0] in held else "not in %s" % base
+        return status
+
+    def inside(self, base):
+        base = norm_base(base)
+        if base not in self.merged:
+            refs = [base] if base == "HEAD" else [base, "origin/" + base]
+            found, known = set(), False
+            for ref in refs:
+                got = git(
+                    self.path,
+                    "for-each-ref",
+                    "--merged=" + ref,
+                    "--format=%(refname:short)",
+                    "refs/heads/card/",
+                )
+                if got.returncode == 0:
+                    found, known = found | set(got.stdout.split()), True
+            self.merged[base] = found if known else self.inside("") if base != "HEAD" else set()
+        return self.merged[base]
+
+
+def listing(folder):
+    try:
+        return os.listdir(folder)
+    except FileNotFoundError:
+        return []
+
+
+def newest(names):
+    found = []
+    for name in names:
+        try:
+            found.append(((STATE / "workers" / name).stat().st_mtime, name))
+        except OSError:
+            continue
+    return read(STATE / "workers" / max(found)[1]).strip() if found else None
+
+
+def finished(card, names, state):
+    text = newest(names)
+    if text is None:
+        return "did" in state
+    lines = text.splitlines()
+    return bool(lines) and (lines[-1].startswith("DID ") or lines[0].startswith("DID "))
+
+
+def last_did_sha(names):
+    dids = [l for l in (newest(names) or "").splitlines() if l.startswith("DID ")]
+    m = SHA.search(dids[-1]) if dids else None
+    return m.group(1) if m else ""
+
+
+def scan():
+    holds = sorted(n[:-5] for n in listing(AUTO) if n.endswith(".hold"))
+    abandoned = {
+        l.split()[0]
+        for l in read(STATE / "main/abandoned.txt").splitlines()
+        if l.strip() and not l.startswith("#")
+    }
+    ledger = {}
+    for line in read(STATE / "cards/LEDGER.tsv").splitlines():
+        f = line.split("\t")
+        if len(f) > 1:
+            ledger[f[0]] = f[1]
+    results = {}
+    for n in listing(STATE / "workers"):
+        if n.endswith(".result"):
+            card = re.sub(ROUND + "$", "", n[:-7])
+            results.setdefault(card, []).append(n)
+    repos, rows, merged, pending = {}, [], [], []
+    counts = {"merged": 0, "abandoned": 0, "unfinished": 0}
+    for card in holds:
+        path = AUTO / (card + ".hold")
+        try:
+            text, broken = path.read_text(), ""
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError) as e:
+            text, broken = (
+                "",
+                "UNREADABLE hold file: %s" % (getattr(e, "strerror", None) or "not text"),
+            )
+        if card in abandoned or ledger.get(card, "").startswith(("ABANDONED", "SUPERSEDED")):
+            counts["abandoned"] += 1
+            continue
+        try:
+            state = json.loads(read(AUTO / (card + ".json")) or "{}")
+            state = state if isinstance(state, dict) else {}
+        except ValueError:
+            state = {}
+        name = state.get("repo") or ""
+        if not name:
+            m = re.search(
+                r"(?m)^REPO:\s*`?([^\s`,;]+)", read(STATE / "workers" / (card + ".brief.md"))
+            )
+            name = m.group(1) if m else ""
+        repo = None
+        if name:
+            repo = repos[name] if name in repos else repos.setdefault(name, Repo(name))
+        names = results.get(re.sub(ROUND + "$", "", card), [])
+        done = finished(card, names, state)
+        mine = []
+        if repo and repo.ok:
+            pat = re.compile(re.escape(card) + "(?:" + ROUND + ")?$")
+            mine = [b for b in repo.branches if pat.fullmatch(b[5:])]
+        inside = bool(mine) and done and set(mine) <= repo.inside(state.get("base"))
+        if not broken and (inside or (not mine and ledger.get(card) == "LANDED")):
+            counts["merged"] += 1
+            merged.append(card)
+            continue
+        if not done and not broken:
+            counts["unfinished"] += 1
+            continue
+        try:
+            since = path.stat().st_mtime
+        except OSError:
+            since = NOW
+        until = UNTIL.search(text)
+        until_text = until.group(1).strip() if until else ""
+        wait, note = until_state(until_text, ledger, abandoned)
+        reason = broken or " ".join(UNTIL.sub("", text).split()) or "no reason written"
+        row = {
+            "id": card,
+            "project": os.path.basename(name.rstrip("/")) or "?",
+            "since": since,
+            "reason": reason[:300],
+            "until": until_text,
+            "wait": wait,
+            "note": note,
+        }
+        rows.append(row)
+        if done and not broken and not mine:
+            pending.append((row, repo, norm_base(state.get("base")), last_did_sha(names)))
+    batch = {}
+    for row, repo, base, sha in pending:
+        if repo is not None and repo.ok and sha:
+            batch.setdefault((repo.path, base), (repo, set()))[1].add(sha)
+    status = {
+        (path, base): repo.reached(base, sorted(shas))
+        for (path, base), (repo, shas) in batch.items()
+    }
+    for row, repo, base, sha in pending:
+        if repo is None:
+            why = "repository unknown"
+        elif not repo.ok:
+            why = "repository unreadable"
+        elif not sha:
+            why = "no sha in the DID line"
+        else:
+            why = status[(repo.path, base)][sha]
+        if why == "merged":
+            rows.remove(row)
+            counts["merged"] += 1
+            merged.append(row["id"])
+        else:
+            row["reason"] = ("not merged: %s; %s" % (why, row["reason"]))[:300]
+    rows.sort(key=lambda r: r["since"])
+    return rows, merged, counts
+
+
+def until_state(until, ledger, abandoned):
+    if not until:
+        return "none", ""
+    date = DATE_RE.match(until)
+    if date:
+        try:
+            at = time.strptime(
+                "%s %s:%s" % (date.group(1), date.group(2) or "00:00", date.group(3) or "00"),
+                "%Y-%m-%d %H:%M:%S",
+            )
+            ts = calendar.timegm(at) if date.group(4) else time.mktime(at)
+        except (ValueError, OverflowError):
+            return "daily", ""
+        return ("over" if NOW >= ts else "wait"), ""
+    card = CARD_RE.match(until)
+    if card:
+        target = card.group(0)
+        st = ledger.get(target, "")
+        if st in DONE_STATES:
+            return "over", ""
+        if target in abandoned or st.startswith(("ABANDONED", "SUPERSEDED")) or st == "OLD":
+            return "over", "HOLD-UNTIL target %s is dead (%s)" % (target, st or "ABANDONED")
+        if st in LIVE_STATES:
+            return "wait", ""
+        return "daily", ""
+    return "daily", ""
+
+
+def clean(merged):
+    folder = AUTO / "archive"
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(NOW))
+    moved = 0
+    for card in merged:
+        folder.mkdir(parents=True, exist_ok=True)
+        target, n = folder / ("%s.%s.hold" % (card, stamp)), 1
+        while target.exists():
+            n += 1
+            target = folder / ("%s.%s-%d.hold" % (card, stamp, n))
+        try:
+            os.rename(AUTO / (card + ".hold"), target)
+        except FileNotFoundError:
+            continue
+        moved += 1
+        print("MOVED %s -> %s" % (card, target.relative_to(ROOT)))
+    print("# moved %d hold files of merged cards" % moved)
+
+
+def main(argv):
+    if argv not in ([], ["--json"], ["--clean"]):
+        print(__doc__, file=sys.stderr)
+        return 0 if argv in (["-h"], ["--help"]) else 64
+    rows, merged, counts = scan()
+    if argv == ["--clean"]:
+        clean(merged)
+    elif argv == ["--json"]:
+        print(json.dumps({"open": rows, "counts": counts}))
+    else:
+        print("id\tproject\tage\treason")
+        for r in rows:
+            age = int(NOW - r["since"]) // 60
+            tag = r["note"] or ("HOLD-UNTIL: %s" % r["until"] if r["until"] else "")
+            until = " [%s]" % tag if tag else ""
+            print(
+                "%s\t%s\t%dh%02dm\t%s%s"
+                % (r["id"], r["project"], age // 60, age % 60, r["reason"][:160], until)
+            )
+        print(
+            "# open %d; only counted: %s"
+            % (len(rows), ", ".join("%s %d" % kv for kv in counts.items()))
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

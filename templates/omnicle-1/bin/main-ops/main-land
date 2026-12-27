@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# main-land: merges a card branch, pushes the result and removes the card's worktree. Run by hand.
+# It refuses to push straight to a main or production branch, and stops on uncommitted
+# changes or merge conflicts, so a half-done merge is not published.
+for _a; do case $_a in --) break ;; --into=*)
+  echo "${0##*/}: write the value as a word of its own, not $_a" >&2; exit 2
+  ;;
+esac; done
+_g=$(readlink -f "$0") && _l=${_g%/*}/lib/argguard.sh && { [ -f "$_l" ] || _l=/opt/mdaai/hq/bin/main-ops/lib/argguard.sh; } && . "$_l" && argguard '2 --into=' "$@" || exit 2
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+R=${1:?repo}
+B=${2:?card branch}
+INTO=""
+[ "${3:-}" = "--into" ] && INTO=${4:?integration branch}
+R=$(cd "$R" && git rev-parse --show-toplevel)
+BUNV=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("engines",{}).get("bun","").lstrip("^~>=v "))' "$R/package.json" 2>/dev/null || true)
+BUNBIN=/opt/mdaai/data/shared/toolchains/bun-v$BUNV-linux-x64/bin
+if [ -n "$BUNV" ] && [ -x "$BUNBIN/bun" ]; then export PATH="$BUNBIN:$PATH"; fi
+case "$B" in card/*) ;; *) B="card/$B" ;; esac
+ID=${B#card/}
+git -C "$R" rev-parse -q --verify "refs/heads/$B" >/dev/null || {
+  echo "FAIL no branch $B in $R"; exit 1
+}
+git -C "$R" fetch -q origin || echo "WARN fetch failed"
+CUR=$(git -C "$R" symbolic-ref -q --short HEAD || true)
+TGT=${INTO:-$CUR}
+[ -n "$TGT" ] || {
+  echo "FAIL detached HEAD, use --into"; exit 1
+}
+if [ -z "$INTO" ]; then
+  case "$TGT" in main | master | production)
+    echo "REFUSED main-land: no push to $TGT"; exit 2
+    ;;
+  esac
+fi
+WORK=$R
+TMPWT=""
+if [ -n "$INTO" ] && [ "$CUR" != "$INTO" ]; then
+  git -C "$R" rev-parse -q --verify "refs/heads/$INTO" >/dev/null || {
+    echo "FAIL no branch $INTO"; exit 1
+  }
+  IWT=$(git -C "$R" worktree list --porcelain | awk -v b="refs/heads/$INTO" '/^worktree /{p=$2} $1=="branch"&&$2==b{print p}')
+  if [ -n "$IWT" ]; then
+    [ -z "$(git -C "$IWT" status --porcelain --untracked-files=no)" ] || {
+      echo "FAIL $INTO worktree $IWT has uncommitted changes"; exit 1
+    }
+    WORK=$IWT
+  else
+    TMPWT=$(mktemp -d "${TMPDIR:-/tmp}/main-land.XXXXXX")
+    git -C "$R" worktree add -q "$TMPWT" "$INTO"
+    WORK=$TMPWT
+  fi
+fi
+cleanup() { [ -z "$TMPWT" ] || git -C "$R" worktree remove --force "$TMPWT" 2>/dev/null || true; }
+trap cleanup EXIT
+[ -z "$(git -C "$WORK" status --porcelain --untracked-files=no)" ] || {
+  echo "FAIL $TGT checkout has uncommitted changes"; exit 1
+}
+if [ -z "$INTO" ] && git -C "$R" rev-parse -q --verify "origin/$TGT" >/dev/null; then
+  git -C "$WORK" merge -q --ff-only "origin/$TGT" || {
+    echo "FAIL $TGT diverged from origin/$TGT"; exit 1
+  }
+fi
+BUNV=$(git -C "$R" show "$B:.bun-version" 2>/dev/null || cat "$WORK/.bun-version" 2>/dev/null || true)
+BUNV=${BUNV//[[:space:]v]/}
+[ -n "$BUNV" ] && [ -x "/opt/mdaai/data/shared/toolchains/bun-v$BUNV-linux-x64/bin/bun" ] && export PATH="/opt/mdaai/data/shared/toolchains/bun-v$BUNV-linux-x64/bin:$PATH"
+MLOG=$(mktemp)
+if ! git -C "$WORK" merge -q --no-ff -m "chore: land $ID" "$B" >"$MLOG" 2>&1; then
+  if git -C "$WORK" diff --name-only --diff-filter=U | grep -q .; then
+    WHY="merge conflict: $(git -C "$WORK" diff --name-only --diff-filter=U | head -5 | tr '\n' ' ')"
+  elif grep -q -E 'husky|commitlint|hook' "$MLOG"; then
+    WHY="commit hook refused the merge commit: $(grep -m1 -E '✖|failed|not found' "$MLOG" || true)"
+  else WHY="merge failed: $(tail -1 "$MLOG" || true)"; fi
+  git -C "$WORK" merge --abort 2>/dev/null || true
+  rm -f "$MLOG"
+  echo "FAIL $WHY ($B -> $TGT)"; exit 1
+fi
+rm -f "$MLOG"
+NODEV=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("engines",{}).get("node","").lstrip("^~>=v "))' "$R/package.json" 2>/dev/null || true)
+NODEBIN=/opt/mdaai/data/shared/toolchains/node-v$NODEV-linux-x64/bin
+[ -n "$NODEV" ] && [ -x "$NODEBIN/node" ] && export PATH="$NODEBIN:$PATH"
+if [ -z "$INTO" ]; then git -C "$R" push -q origin "$TGT" || {
+  echo "FAIL push $TGT (pre-push hook or network; node $(node -v 2>/dev/null))"; exit 1
+}; fi
+WT=$(git -C "$R" worktree list --porcelain | awk -v b="refs/heads/$B" '/^worktree /{p=$2} $1=="branch"&&$2==b{print p}')
+[ -z "$WT" ] || git -C "$R" worktree remove --force "$WT"
+git -C "$R" branch -qD "$B"
+echo "OK main-land $ID -> $TGT${INTO:+ (no push)} worktree removed"

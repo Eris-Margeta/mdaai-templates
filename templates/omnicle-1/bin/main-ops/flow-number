@@ -1,0 +1,896 @@
+#!/usr/bin/env python3
+# flow-number: Minutes from a card being cut to being merged, per project, with an alarm over target.
+"""flow-number: minutes from card start to merged and from card cut to merged, per project.
+
+Started to merged = start of the card's first worker round to the merge: state/out/flow/STARTED.tsv, per project and local
+day of the merge (14 days, and ALL), worst = the longest one; a card without a known start is counted apart (no_start).
+A record closed by hand (its last path step begins "MAIN v") is merged at the time of its real commit on the base: the one
+the step names, else the merge git knows for the card. Without one it is left out and named (LEFT-OUT.tsv).
+Median and worst tenth count every merged card; the *_autoland columns count autoland's landings only.
+
+  flow-number            one run: write state/out/flow/NUMBER.tsv and cards.tsv, alarm WHY:FLOW once; outside crunch mode
+                         also one inbox line (in crunch mode crunch-check carries `--line`)
+  flow-number --line     one line under 300 characters: today's start to merged median/worst (n), then the 24 h cut to
+                         merged median/worst tenth (n) and its change against the 72 h median
+  flow-number --install  user timer mdaai-flow-number (every 30 minutes), prints the row for state/fleet/REGISTRY.md
+
+Cut = birth time of the brief (else the first run that saw the card in the card ledger, state/out/flow/seen.tsv).
+Merged cards = LANDED autoland records, and merge commits on the base of a card without one (merged by hand:
+the card said DID with a sha in the merged branch, or plan/STATUS.tsv names the merge).
+Every minute of cut..merged belongs to exactly one piece:
+  cut_start, work (every worker round, fix rounds too), fin_check (finished to the next check or judge, gaps between
+  them included), check_wait, check_run, judge, verdict_merged (after the last check or verdict).
+All times are seconds since 1970. state/workers, state/jobs and state/out are never listed, files are asked by name.
+Test hooks: FLOW_ROOT, FLOW_NOW, FLOW_BIRTHS ("<path>\\t<epoch>" lines), FLOW_SAMPLERT, FLOW_SYSTEMCTL, FLOW_UNIT_DIR."""
+
+import fcntl
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ.get("FLOW_ROOT") or Path(__file__).resolve().parents[2])
+NOW = float(os.environ.get("FLOW_NOW") or time.time())
+SAMPLERT = os.environ.get("FLOW_SAMPLERT") or "/opt/mdaai/work/sample-runtime"
+OUT = ROOT / "state/out/flow"
+UNIT = "mdaai-flow-number"
+DAY = 86400
+KEEP_DAYS = 14
+WINDOWS = (("24h", 1), ("72h", 3))
+PIECES = ("cut_start", "work", "fin_check", "check_wait", "check_run", "judge", "verdict_merged")
+NAMES = {
+    "shopapp": "Shopapp",
+    "sample-runtime": "Samplert",
+    "fork": "exampleapp",
+    "exampledb": "ExampleDB",
+    "examplelib-examplelib": "Examplelib",
+}
+OPEN_STATES = {
+    "CUT",
+    "LOST",
+    "LAUNCHED",
+    "DID-UNLANDED",
+    "DIDNT",
+    "DIDNT-STALE",
+}
+HELPER = re.compile(r"^J\d{4}-|^NL-|-(AF|ACI|AC)\d+$|-JUDGE$")
+JUDGE_STEP = re.compile(r"(?:^|>)(J\d{4}-[^>]+)$")
+FIX_STEP = re.compile(r"(?:^|>)([A-Z]\d{4}-[^>]+-(?:AF|ACI|AC)\d+)$")
+
+
+def read(path):
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return None
+
+
+def mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def write(path, text):
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+def worker(cid, suffix):
+    return str(ROOT / "state/workers" / (cid + suffix))
+
+
+def brief_paths(cid):
+    return [worker(cid, ".brief.md"), str(ROOT / "state/jobs/prompts/src" / (cid + ".md"))]
+
+
+def births(paths):
+    stub = os.environ.get("FLOW_BIRTHS")
+    out = {}
+    if stub:
+        for line in (read(stub) or "").splitlines():
+            p, _, t = line.partition("\t")
+            out[p] = float(t)
+        return {p: out[p] for p in paths if out.get(p)}
+    paths = [p for p in paths if os.path.exists(p)]
+    for i in range(0, len(paths), 500):
+        r = subprocess.run(
+            ["stat", "-c", "%W %n", *paths[i : i + 500]], capture_output=True, text=True
+        )
+        for line in r.stdout.splitlines():
+            t, _, p = line.partition(" ")
+            if t.isdigit() and int(t) > 0:
+                out[p] = float(t)
+    return out
+
+
+def git(gitdir, *args):
+    r = subprocess.run(["git", "-C", gitdir, *args], capture_output=True, text=True, timeout=15)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def repos():
+    out = []
+    for line in (read(ROOT / "state/main/live-repos.tsv") or "").splitlines():
+        f = line.split("\t")
+        if len(f) >= 2 and not line.startswith("#"):
+            out.append((f[0], f[1], f[2] if len(f) > 2 else f[0]))
+    if (ROOT / ".git").exists():
+        out.append((str(ROOT), "main", str(ROOT)))
+    out.append((SAMPLERT, "main", SAMPLERT))
+    seen = {}
+    for path, base, gitdir in out:
+        name = os.path.basename(path.rstrip("/"))
+        seen.setdefault(path, (NAMES.get(name, name), path.rstrip("/"), base, gitdir))
+    return list(seen.values())
+
+
+def project_of(path, known):
+    path = (path or "").rstrip("/")
+    best = None
+    for name, repo, _, _ in known:
+        if (path == repo or path.startswith(repo + "/")) and (not best or len(repo) > len(best[1])):
+            best = (name, repo)
+    if best:
+        return best[0]
+    base = os.path.basename(path)
+    return NAMES.get(base, base) or None
+
+
+def checks():
+    out = {}
+    row = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \S+ (\S+) \S+ sha=\S+ (.*)")
+    for line in (read(ROOT / "state/out/ci-local/summary.log") or "").splitlines():
+        m = row.match(line)
+        if not m:
+            continue
+        try:
+            end = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            continue
+        wait = re.search(r"wait=(\d+)s", m.group(3))
+        run = re.search(r"run=(\d+)s", m.group(3))
+        begins = end - (int(run.group(1)) if run else 0)
+        queued = begins - (int(wait.group(1)) if wait else 0)
+        out.setdefault(m.group(2), []).append(
+            (queued, begins, end, (m.group(3).split() or ["-"])[0])
+        )
+    return out
+
+
+left_out = {}
+_chains = {}
+
+
+def stem_of(cid):
+    return re.sub(r"-R[2-9]$", "", cid)
+
+
+def round_no(cid):
+    m = re.search(r"-R([2-9])$", cid)
+    return int(m.group(1)) if m else 1
+
+
+def is_ancestor(gitdir, a, b):
+    return (
+        subprocess.run(
+            ["git", "-C", gitdir, "merge-base", "--is-ancestor", a, b], capture_output=True
+        ).returncode
+        == 0
+    )
+
+
+def chain(gitdir, base):
+    if (gitdir, base) not in _chains:
+        found = []
+        for ref in (base, "origin/" + base):
+            log = git(gitdir, "log", "--first-parent", "--format=%H%x09%ct%x09%P%x09%s", ref, "--")
+            rows = [l.split("\t", 3) for l in log.splitlines()]
+            if rows:
+                found.append((ref, rows))
+        _chains[gitdir, base] = found
+    return _chains[gitdir, base]
+
+
+def on_base(gitdir, base, sha):
+    for ref, rows in chain(gitdir, base):
+        if not is_ancestor(gitdir, sha, ref):
+            continue
+        lo, hi = 0, len(rows) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if is_ancestor(gitdir, sha, rows[mid][0]):
+                lo = mid
+            else:
+                hi = mid - 1
+        return int(rows[lo][1])
+    return None
+
+
+def real_merge(j, known):
+    rounds = rounds_of(j["id"])
+    repo = j.get("repo")
+    for text in () if repo else (read(p) for r in rounds for p in brief_paths(r)):
+        m = re.search(r"(?m)^REPO:\s*(\S+)", text or "")
+        if m:
+            repo = m.group(1)
+            break
+    repo = (repo or "").rstrip("/")
+    mine = next((k for k in known if k[1] == repo), None) or next(
+        (k for k in known if repo.startswith(k[1] + "/")), None
+    )
+    step = str(j["path"][-1])
+    if not repo:
+        mine = next((k for k in known if " %s " % os.path.basename(k[1]) in step), None)
+    gitdir = mine[3] if mine else repo
+    base = j.get("base") or (mine[2] if mine else "main")
+    if not gitdir or not os.path.isdir(gitdir):
+        return None, repo
+    for sha in re.findall(r"\b(?=[a-f]*\d)[0-9a-f]{7,40}\b", step):
+        t = on_base(gitdir, base, sha)
+        if t:
+            return t, repo
+    starts = [a for a in (span(r)[0] for r in rounds) if a]
+    since = min(starts, default=0)
+    found = []
+    names = re.compile(r"card/(%s)(?![\w-])" % "|".join(map(re.escape, rounds)))
+    for _, rows in chain(gitdir, base):
+        found += [int(r[1]) for r in rows if " " in r[2] and names.search(r[3])]
+    for r in rounds:
+        m = re.search(r"(?m)^DID\s.*?\bsha=([0-9a-f]{7,40})", read(worker(r, ".result")) or "")
+        if m:
+            found.append(on_base(gitdir, base, m.group(1)))
+    return max((t for t in found if t and t >= since), default=None), repo
+
+
+def by_hand(j):
+    path = j.get("path") or []
+    return bool(path) and str(path[-1]).startswith("MAIN v")
+
+
+def records(lo, known):
+    out, landed_ids = {}, set()
+    left_out.clear()
+    for folder in (ROOT / "state/autoland", ROOT / "state/autoland/archive"):
+        if not folder.is_dir():
+            continue
+        for entry in os.scandir(folder):
+            if not entry.name.endswith(".json") or entry.stat().st_mtime < lo - DAY:
+                continue
+            try:
+                j = json.loads(read(entry.path) or "")
+            except ValueError:
+                left_out[entry.name[:-5]] = "record cannot be read"
+                continue
+            if not isinstance(j, dict) or j.get("end") != "LANDED" or not j.get("id"):
+                continue
+            landed_ids.add(j["id"])
+            if not j.get("did") or HELPER.search(j["id"]):
+                continue
+            merged = j.get("landed") or j.get("ended")
+            if by_hand(j):
+                if not merged or merged < lo:
+                    continue
+                merged, repo = real_merge(j, known)
+                if not merged:
+                    left_out[j["id"]] = "closed by hand, no merge commit on the base"
+                    continue
+                j = dict(j, landed=merged, repo=repo)
+            if merged and lo <= merged <= NOW:
+                out[j["id"]] = j
+    return out, landed_ids
+
+
+def batches():
+    out = {}
+    for folder in (ROOT / "state/autoland/batch", ROOT / "state/autoland/batch/archive"):
+        if folder.is_dir():
+            for entry in os.scandir(folder):
+                if entry.name.endswith(".json"):
+                    try:
+                        j = json.loads(read(entry.path) or "")
+                        out[j["id"]] = j
+                    except (ValueError, KeyError, TypeError):
+                        pass
+    return out
+
+
+def span(cid):
+    start = mtime(worker(cid, ".cutstep.txt")) or mtime(worker(cid, ".run.sh"))
+    return start, mtime(worker(cid, ".result"))
+
+
+def auto_card(j, known, ci, batch):
+    cid, did, path = j["id"], j["did"], j.get("path") or []
+    c = {
+        "id": cid,
+        "project": project_of(j.get("repo"), known),
+        "how": "autoland",
+        "main_merged": bool(path) and bool(re.match(r"(MAIN|train) v\d", str(path[-1]))),
+        "record_path": ">".join(map(str, path)),
+        "finished": did,
+        "merged": j.get("landed") or j.get("ended"),
+        "start": span(cid)[0],
+        "rounds": [cid],
+        "work": [],
+        "judges": [],
+        "runs": [],
+    }
+    for step in path:
+        judge, fix = JUDGE_STEP.search(step), FIX_STEP.search(step)
+        if judge:
+            a, b = span(judge.group(1))
+            if a and b and b > a:
+                c["judges"].append((a, b))
+        elif fix:
+            a, b = span(fix.group(1))
+            if a and b and b > a:
+                c["work"].append((a, b))
+        if step.startswith("batch="):
+            for r in (batch.get(step[6:]) or {}).get("runs", []):
+                if cid in (r.get("set") or []):
+                    c["runs"] += ci.get(r.get("job"), [])
+    for job, runs in ci.items():
+        if job == cid or job.startswith(cid + "-"):
+            c["runs"] += [r for r in runs if r[2] > did]
+    c["runs"] = sorted(set(c["runs"]))
+    return c
+
+
+def ledger():
+    rows = []
+    for line in (read(ROOT / "state/cards/LEDGER.tsv") or "").splitlines():
+        f = line.split("\t")
+        if len(f) > 1 and not line.startswith("#") and f[0] != "id":
+            rows.append((f[0], f[1]))
+    return rows
+
+
+def round_files(rounds):
+    return [worker(r, s) for r in rounds for s in (".cutstep.txt", ".run.sh", ".err")]
+
+
+def first_start(c, born):
+    times = [born[p] for p in round_files(c["rounds"]) if p in born]
+    times += [a for a in (span(r)[0] for r in c["rounds"]) if a]
+    return min((t for t in times if t <= c["merged"]), default=None)
+
+
+def one_per_card(autos):
+    stems = {}
+    for c in autos:
+        stems.setdefault(stem_of(c["id"]), []).append(c)
+    out = []
+    for stem, mine in stems.items():
+        groups = []
+        for c in sorted(mine, key=lambda c: (round_no(c["id"]), c["merged"])):
+            if groups and (c["start"] or c["finished"]) <= groups[-1]["merged"]:
+                g = groups[-1]
+                if c["merged"] >= g["merged"]:
+                    g.update(id=c["id"], merged=c["merged"], finished=c["finished"], how=c["how"])
+                g["rounds"] += c["rounds"]
+                for k in ("work", "judges", "runs"):
+                    g[k] = sorted(set(g[k] + c[k]))
+            else:
+                groups.append(c)
+        below = 0
+        for g in groups:
+            top = max(map(round_no, g["rounds"]))
+            g["rounds"] = [r for r in rounds_of(g["id"]) if below < round_no(r) <= top] or g[
+                "rounds"
+            ]
+            below = top
+        out += groups
+    return out
+
+
+def hand_merges(known, lo, rows):
+    out, unknown, by_sha = [], [], None
+    for name, repo, base, gitdir in known:
+        log = git(
+            gitdir,
+            "log",
+            "--first-parent",
+            "--merges",
+            "--since=@%d" % lo,
+            "--format=%H%x09%ct%x09%P%x09%s",
+            base,
+            "--",
+        )
+        if not log:
+            continue
+        tips = {}
+        for line in git(
+            gitdir, "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads/card/"
+        ).splitlines():
+            sha, _, ref = line.partition(" ")
+            tips[sha] = ref[len("card/") :]
+        status = {}
+        for line in (read(repo + "/plan/STATUS.tsv") or "").splitlines():
+            f = line.split("\t")
+            if len(f) > 2 and f[1] == "done":
+                status[f[2]] = f[0]
+        for line in log.splitlines():
+            sha, ct, parents, subject = line.split("\t", 3)
+            parents = parents.split()
+            if (
+                len(parents) < 2
+                or int(ct) > NOW
+                or re.match(r"Merge (branch )?'?(origin/)?%s'? into" % re.escape(base), subject)
+            ):
+                continue
+            p2 = parents[1]
+            m = re.search(r"card/([A-Za-z0-9._-]+)", subject)
+            cid = (m and m.group(1)) or tips.get(p2)
+            if sha in status:
+                cid = cid or named(status[sha], int(ct))
+                if cid:
+                    out.append((name, cid, p2, int(ct), gitdir))
+                    continue
+            elif cid and not did_in(cid, p2, gitdir):
+                continue
+            (out if cid else unknown).append((name, cid, p2, int(ct), gitdir))
+    if unknown:
+        by_sha = {}
+        for cid, _ in rows:
+            p = worker(cid, ".result")
+            t = mtime(p)
+            if t and t >= lo - DAY and not HELPER.search(cid):
+                m = re.search(r"\bsha=([0-9a-f]{40})", read(p) or "")
+                if m:
+                    by_sha[m.group(1)] = cid
+        out += [(n, by_sha[p2], p2, ct, g) for n, _, p2, ct, g in unknown if p2 in by_sha]
+    return out
+
+
+def did_in(cid, p2, gitdir):
+    for r in rounds_of(cid):
+        m = re.search(r"(?m)^DID\s.*?\bsha=([0-9a-f]{7,40})", read(worker(r, ".result")) or "")
+        if m and (
+            p2.startswith(m.group(1))
+            or subprocess.run(
+                ["git", "-C", gitdir, "merge-base", "--is-ancestor", m.group(1), p2],
+                capture_output=True,
+            ).returncode
+            == 0
+        ):
+            return True
+    return False
+
+
+def named(name, merged):
+    for back in range(KEEP_DAYS + 2):
+        day = time.strftime("%m%d", time.localtime(merged - back * DAY))
+        cid = "W%s-%s" % (day, name)
+        if any(os.path.exists(p) for p in brief_paths(cid)):
+            return cid
+    return None
+
+
+def rounds_of(cid):
+    stem = stem_of(cid)
+    out = [stem] + ["%s-R%d" % (stem, i) for i in range(2, 10)]
+    return [r for r in out if r == cid or any(os.path.exists(p) for p in brief_paths(r))]
+
+
+def hand_card(project, cid, p2, merged, gitdir, ci):
+    rounds = rounds_of(cid)
+    spans = [span(r) for r in rounds]
+    starts = [a for a, _ in spans if a]
+    ends = [b for _, b in spans if b and b <= merged]
+    finished = (
+        min(ends) if ends else float(git(gitdir, "log", "-1", "--format=%ct", p2).strip() or merged)
+    )
+    day = re.match(r"^[A-Z](\d{4})-(.+)$", re.sub(r"-R\d+$", "", cid))
+    judges, runs = [], []
+    if day:
+        days = {day.group(1)} | {
+            time.strftime("%m%d", time.localtime(merged - i * DAY)) for i in (0, 1)
+        }
+        for d in sorted(days):
+            for suffix in ("-", "-AJ"):
+                for i in range(1, 10):
+                    a, b = span("J%s-%s%s%d" % (d, day.group(2), suffix, i))
+                    if a and b and a < b <= merged:
+                        judges.append((a, b))
+    for r in rounds:
+        runs += [x for x in ci.get(r, []) if x[2] <= merged]
+    return {
+        "id": re.sub(r"-R\d+$", "", cid),
+        "project": project,
+        "how": "hand",
+        "finished": finished,
+        "merged": merged,
+        "start": min(starts) if starts else None,
+        "rounds": rounds,
+        "judges": judges,
+        "runs": sorted(runs),
+        "work": [(a, b) for a, b in spans if a and b and b > a],
+    }
+
+
+def split(c):
+    cut, merged = c["cut"], c["merged"]
+    finished = min(max(c["finished"], cut), merged)
+    start = min(max(c["start"] or cut, cut), finished)
+    layers = [
+        ("work", c["work"]),
+        ("check_run", [(r[1], r[2]) for r in c["runs"]]),
+        ("check_wait", [(r[0], r[1]) for r in c["runs"]]),
+        ("judge", c["judges"]),
+    ]
+    last = max([finished] + [b for _, spans in layers for _, b in spans if b <= merged])
+    marks = {cut, start, finished, last, merged}
+    marks |= {t for _, spans in layers for s in spans for t in s if cut < t < merged}
+    marks = sorted(marks)
+    out = dict.fromkeys(PIECES, 0.0)
+    for a, b in zip(marks, marks[1:]):
+        if b <= start:
+            piece = "cut_start"
+        elif b <= finished:
+            piece = "work"
+        else:
+            piece = next(
+                (n for n, spans in layers if any(x <= a and b <= y for x, y in spans)),
+                "fin_check" if b <= last else "verdict_merged",
+            )
+        out[piece] += (b - a) / 60
+    return out
+
+
+def rank(values, share):
+    v = sorted(values)
+    return v[min(len(v) - 1, int(round(share * (len(v) - 1))))]
+
+
+def med_worst(values):
+    return (
+        ("%.0f" % statistics.median(values), "%.0f" % rank(values, 0.9)) if values else ("-", "-")
+    )
+
+
+def targets():
+    out = {}
+    for line in (read(ROOT / "state/rules/FLOW-TARGETS") or "").splitlines():
+        f = line.split()
+        if len(f) >= 3 and not line.startswith("#"):
+            out[f[0]] = (float(f[1]), float(f[2]))
+    return out
+
+
+def collect():
+    known = repos()
+    lo = NOW - KEEP_DAYS * DAY
+    rows = ledger()
+    ci, batch = checks(), batches()
+    autos, landed_ids = records(lo, known)
+    cards = one_per_card([auto_card(j, known, ci, batch) for j in autos.values()])
+    hand = {}
+    for project, cid, p2, merged, gitdir in hand_merges(known, lo, rows):
+        stem = re.sub(r"-R\d+$", "", cid)
+        if (
+            not re.match(r"[A-Z]\d{4}-.", cid)
+            or HELPER.search(cid)
+            or cid in landed_ids
+            or stem in landed_ids
+            or stem in autos
+        ):
+            continue
+        if stem not in hand or merged > hand[stem][3]:
+            hand[stem] = (project, cid, p2, merged, gitdir)
+    cards += [hand_card(*v, ci) for v in hand.values()]
+
+    seen = {}
+    for line in (read(OUT / "seen.tsv") or "").splitlines():
+        cid, _, t = line.partition("\t")
+        if t and float(t) > NOW - 30 * DAY:
+            seen[cid] = float(t)
+    done = {r for c in cards for r in c["rounds"]} | landed_ids
+    waiting = [
+        cid
+        for cid, state in rows
+        if state in OPEN_STATES and not HELPER.search(cid) and cid not in done
+    ]
+    rounds = [r for c in cards for r in c["rounds"]]
+    born = births([p for cid in waiting + rounds for p in brief_paths(cid)] + round_files(rounds))
+
+    def cut_of(cid):
+        return next((born[p] for p in brief_paths(cid) if p in born), None) or seen.get(cid)
+
+    for c in cards:
+        c["start"] = first_start(c, born)
+        c["started_total"] = (c["merged"] - c["start"]) / 60 if c["start"] else None
+        cuts = [t for t in (cut_of(r) for r in c["rounds"]) if t and t <= c["merged"]]
+        c["cut"] = min(cuts) if cuts else None
+        c["pieces"] = split(c) if cuts else None
+        c["total"] = (c["merged"] - c["cut"]) / 60 if cuts else None
+
+    open_cards = {}
+    for cid in waiting:
+        seen.setdefault(cid, NOW)
+        text = next((t for t in map(read, brief_paths(cid)) if t is not None), "")
+        m = re.search(r"(?m)^REPO:\s*(\S+)", text)
+        if m:
+            open_cards.setdefault(project_of(m.group(1), known), []).append(
+                (NOW - cut_of(cid)) / 60
+            )
+    write(OUT / "seen.tsv", "".join("%s\t%d\n" % kv for kv in sorted(seen.items())))
+    return known, cards, open_cards
+
+
+def stamp(t):
+    return "%d" % t if t else "-"
+
+
+def save(known, cards, open_cards):
+    head = [
+        "id",
+        "project",
+        "how",
+        "cut",
+        "started",
+        "finished",
+        "queued",
+        "begins",
+        "green",
+        "judge_start",
+        "verdict",
+        "merged",
+        *PIECES,
+        "total",
+        "started_total",
+    ]
+    lines = ["\t".join(head)]
+    for c in sorted(cards, key=lambda c: c["merged"]):
+        green = [r[2] for r in c["runs"] if r[3] == "GREEN"]
+        row = [
+            c["id"],
+            c["project"] or "-",
+            c["how"],
+            stamp(c["cut"]),
+            stamp(c["start"]),
+            stamp(c["finished"]),
+            stamp(min((r[0] for r in c["runs"]), default=None)),
+            stamp(min((r[1] for r in c["runs"]), default=None)),
+            stamp(max(green, default=None)),
+            stamp(min((a for a, _ in c["judges"]), default=None)),
+            stamp(max((b for _, b in c["judges"]), default=None)),
+            stamp(c["merged"]),
+        ]
+        row += ["%.2f" % c["pieces"][p] if c["pieces"] else "-" for p in PIECES]
+        row.append("%.2f" % c["total"] if c["cut"] else "-")
+        row.append("%.2f" % c["started_total"] if c["start"] else "-")
+        lines.append("\t".join(row))
+    write(OUT / "cards.tsv", "\n".join(lines) + "\n")
+    save_started(cards)
+    write(
+        OUT / "LEFT-OUT.tsv",
+        "id\twhy\n" + "".join("%s\t%s\n" % kv for kv in sorted(left_out.items())),
+    )
+
+    goal = targets()
+    names = list(
+        dict.fromkeys(
+            [*goal, *(k[0] for k in known), *(c["project"] for c in cards if c["project"])]
+        )
+    )
+    head = ["project", "window", "n", "median", "worst"] + [
+        "%s_%s" % (p, s) for p in PIECES for s in ("median", "worst")
+    ]
+    head += [
+        "open",
+        "oldest_min",
+        "target",
+        "target_worst",
+        "n_autoland",
+        "median_autoland",
+        "worst_autoland",
+    ]
+    lines = ["\t".join(head)]
+    for name in names:
+        for window, days in WINDOWS:
+            mine = [
+                c
+                for c in cards
+                if c["project"] == name and c["cut"] and c["merged"] >= NOW - days * DAY
+            ]
+            row = [name, window, str(len(mine)), *med_worst([c["total"] for c in mine])]
+            for p in PIECES:
+                row += med_worst([c["pieces"][p] for c in mine])
+            ages = open_cards.get(name, [])
+            row += [str(len(ages)), "%.0f" % max(ages) if ages else "-"]
+            row += ["%.0f" % t for t in goal[name]] if name in goal else ["-", "-"]
+            auto = [c["total"] for c in mine if c["how"] == "autoland"]
+            row += [str(len(auto)), *med_worst(auto)]
+            lines.append("\t".join(row))
+    write(OUT / "NUMBER.tsv", "\n".join(lines) + "\n")
+
+
+def day_of(t):
+    return time.strftime("%Y-%m-%d", time.localtime(t))
+
+
+def save_started(cards):
+    noon = time.mktime(time.localtime(NOW)[:3] + (12, 0, 0, 0, 0, -1))
+    days = [day_of(noon - i * DAY) for i in range(KEEP_DAYS)]
+    names = sorted({c["project"] or "-" for c in cards})
+    lines = ["project\tday\tn\tmedian\tworst\tno_start"]
+    for day in days:
+        for name in names + ["ALL"]:
+            mine = [
+                c
+                for c in cards
+                if day_of(c["merged"]) == day and name in ("ALL", c["project"] or "-")
+            ]
+            v = [c["started_total"] for c in mine if c["start"]]
+            worth = ["%.0f" % statistics.median(v), "%.0f" % max(v)] if v else ["-", "-"]
+            lines.append("\t".join([name, day, str(len(v)), *worth, str(len(mine) - len(v))]))
+    write(OUT / "STARTED.tsv", "\n".join(lines) + "\n")
+
+
+def started_parts():
+    today = day_of(NOW)
+    rows = [l.split("\t") for l in (read(OUT / "STARTED.tsv") or "").splitlines()[1:]]
+    mine = [r for r in rows if r[1] == today and (r[2] != "0" or r[5] != "0")]
+    mine.sort(key=lambda r: (r[0] != "ALL", -int(r[2]), r[0]))
+    return [
+        "%s %s/%s(%s)%s" % (r[0], r[3], r[4], r[2], " +%s no start" % r[5] if r[5] != "0" else "")
+        for r in mine
+    ]
+
+
+def fill(text, parts, limit):
+    for i, part in enumerate(parts):
+        more = ("; " if i else "") + part
+        if len(text) + len(more) > limit:
+            break
+        text += more
+    return text
+
+
+def line():
+    rows = [l.split("\t") for l in (read(OUT / "NUMBER.tsv") or "").splitlines()]
+    num = {(r[0], r[1]): dict(zip(rows[0], r)) for r in rows[1:]}
+    goal = targets()
+    parts = []
+    for name in sorted({k[0] for k in num}, key=lambda n: (-int(num[n, "72h"]["n"]), n)):
+        day, three = num[name, "24h"], num[name, "72h"]
+        if name not in goal and three["n"] == "0":
+            continue
+        if day["n"] == "0":
+            parts.append("%s -(0)" % name)
+            continue
+        change = int(day["median"]) - int(three["median"])
+        parts.append("%s %s/%s (%s) %+d" % (name, day["median"], day["worst"], day["n"], change))
+    gone = len((read(OUT / "LEFT-OUT.tsv") or "").splitlines()[1:])
+    text = fill("FLOW start>merged today min med/worst(n): ", started_parts() or ["none yet"], 200)
+    if gone:
+        text += "; left out %d" % gone
+    return fill(text + " | cut>merged 24h (n) +-72h: ", parts, 299)
+
+
+def inbox(status, text):
+    folder = ROOT / "state/inbox"
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / ".bg.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(folder / "inbox.tsv", "a") as f:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(NOW))
+            f.write(
+                "\t".join(
+                    [when, "bg", "FLOW-NUMBER", status, "-", text, "state/out/flow/NUMBER.tsv"]
+                )
+                + "\n"
+            )
+
+
+def alarm(cards):
+    try:
+        fired = json.loads(read(OUT / "alarm.json") or "{}")
+    except ValueError:
+        fired = {}
+    goal = targets()
+    for name, (target, _) in goal.items():
+        mine = sorted(
+            (c for c in cards if c["project"] == name and c["cut"]), key=lambda c: c["merged"]
+        )
+        three = [c for c in mine if c["merged"] >= NOW - 3 * DAY]
+        if len(mine) < 8 or not three:
+            continue
+        last = mine[-8:]
+        now8 = statistics.median(c["total"] for c in last)
+        base = statistics.median(c["total"] for c in three)
+        high = now8 > 1.5 * base and now8 > target
+        if high and not fired.get(name):
+            grew = {
+                p: statistics.mean(c["pieces"][p] for c in last)
+                - statistics.mean(c["pieces"][p] for c in three)
+                for p in PIECES
+            }
+            piece = max(grew, key=grew.get)
+            inbox(
+                "ALARM",
+                "ALARM WHY:FLOW %s: last 8 merged %.0f min, 72h median %.0f, target %.0f; grew most: %s +%.0f min"
+                % (name, now8, base, target, piece, grew[piece]),
+            )
+        fired[name] = high
+    write(OUT / "alarm.json", json.dumps(fired) + "\n")
+
+
+def run(timer):
+    OUT.mkdir(parents=True, exist_ok=True)
+    with open(OUT / ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        known, cards, open_cards = collect()
+        save(known, cards, open_cards)
+        if timer:
+            alarm(cards)
+
+
+def install():
+    if (ROOT / ".git").is_file():
+        print(
+            "REFUSED --install from a worktree (%s): run it from the main folder after landing"
+            % ROOT
+        )
+        return 1
+    units = Path(os.environ.get("FLOW_UNIT_DIR") or Path.home() / ".config/systemd/user")
+    units.mkdir(parents=True, exist_ok=True)
+    (units / (UNIT + ".service")).write_text(
+        "[Unit]\nDescription=MDAAI-HQ minutes from card cut to merged\n\n"
+        "[Service]\nType=oneshot\nEnvironment=TZ=${TZ:-UTC}\n"
+        "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
+        f"WorkingDirectory={ROOT}\nExecStart={ROOT}/bin/main-ops/flow-number\nTimeoutStartSec=300\n"
+    )
+    (units / (UNIT + ".timer")).write_text(
+        "[Unit]\nDescription=every 30 minutes: MDAAI-HQ flow number\n\n"
+        "[Timer]\nOnCalendar=*:25,55\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+    )
+    ctl = [os.environ.get("FLOW_SYSTEMCTL") or "systemctl", "--user"]
+    subprocess.run([*ctl, "daemon-reload"], check=True)
+    subprocess.run([*ctl, "enable", "--now", UNIT + ".timer"], check=True)
+    print("installed %s.timer. Registry row for state/fleet/REGISTRY.md:" % UNIT)
+    print(
+        "- %s host-main (user): `%s.service`+`.timer` (every 30 min; `bin/main-ops/flow-number`, "
+        "targets state/rules/FLOW-TARGETS, output state/out/flow/)" % (time.strftime("%d.%m"), UNIT)
+    )
+    return 0
+
+
+def main(args):
+    if args == ["--install"]:
+        return install()
+    if args == ["--line"]:
+        t = mtime(OUT / "NUMBER.tsv")
+        if not t or time.time() - t > 40 * 60:
+            run(False)
+        print(line())
+        return 0
+    if args:
+        print(__doc__)
+        return 0 if args in (["-h"], ["--help"]) else 2
+    run(True)
+    text = line()
+    mode = re.findall(r"(?m)^MODE=(\w+)", read(ROOT / "state/rules/MODE") or "")
+    if (
+        mode and mode[-1] != "CRUNCH"
+    ):
+        inbox("DID", text)
+    print(text)
+    gone = (read(OUT / "LEFT-OUT.tsv") or "").splitlines()[1:]
+    if gone:
+        print(
+            "left out %d (state/out/flow/LEFT-OUT.tsv): closed by hand without a merge, or unreadable"
+            % len(gone)
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

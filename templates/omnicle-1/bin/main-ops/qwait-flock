@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# qwait-flock: waits for a lock, notes that it is waiting and gives up after a time limit.
+# Called by land-card.sh so that two cards do not land in one project at the same time.
+main() {
+  fd=${1:?fd} label=${2:-lock}
+  M="$(dirname "$(readlink -f "$0")")/qwait-mark"
+  step=${QWAIT_FLOCK_STEP:-30} max=${QWAIT_FLOCK_MAX:-3600}
+  flock -n "$fd" 2>/dev/null && return 0
+  "$M" B "$label" || true
+  start=$SECONDS
+  while :; do
+    if flock -w "$step" "$fd" 2>/dev/null; then
+      "$M" E || true; return 0
+    fi
+    "$M" T || true
+    w=$((SECONDS - start))
+    if [ "$w" -ge "$max" ]; then
+      "$M" E || true
+      echo "FAIL land-lock wait >${max}s (QWAIT cap) $label waited ${w}s" >&2
+      return 75
+    fi
+  done
+}
+main "$@"; exit $?

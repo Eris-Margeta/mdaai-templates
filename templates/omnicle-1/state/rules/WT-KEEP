@@ -1,0 +1,4 @@
+# Work that stays unmerged on purpose: <branch> <first signs of its commit> <reason and what would bring it back>
+# bin/main-ops/wt-inventory shows such a row as kept, not as forgotten. After a new commit the row no longer fits, so it is
+# looked at again. For a folder outside the known places the first word is what wt-inventory prints for it. Example:
+# card/new-format 1a2b3c4d5 waits for the decision about the new format; merge or delete it then

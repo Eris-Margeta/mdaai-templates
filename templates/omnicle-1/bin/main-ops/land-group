@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+# land-group: lands a group of cards together and pushes them after one shared check run.
+# Run by hand for status or push; autoland calls it after each card of a group lands.
+# Without it, code can be pushed although the joined result was never checked or failed.
+"""land-group <repo> <group> [status|push]
+  status : cards of LAND-GROUP <group> (from state/workers|jobs briefs), landed or not, DEPENDS not yet landed,
+           last CI run per mode and whether it is green for the CURRENT tip tree.
+  push   : ONE `git push origin main` (umask 022) only when the group's `CI: group` run is green for the tree being
+           pushed and no red run is open. Red / other tree / no run -> refused rc 1 (WHY:CIRED written for red).
+internal (autoland): land-group after-land <repo> <card>  (CI line none|small|group -> bg run of ci-repo; every 5th
+           landed card of a group without CI runs `small`), land-group deps <card> (rc 1 + unmet ids), land-group run-ci <repo> <group> <mode>.
+Brief lines: LAND-GROUP: <name>  CI-GROUP: <name|none>  CI: none|small|group  DEPENDS: <ids|->
+CI value is normalised (norm_ci): case/backticks/quotes/punctuation ignored; empty -> none; several options or an
+           unknown word -> small + `WARN CI-VALUE <card> '<raw>' -> small` on stderr (after-land).
+Env (tests): LAND_GROUP_ROOT (MDAAI-HQ root) LAND_GROUP_CIREPO LAND_GROUP_BG LAND_GROUP_DIR_<REPO> (git dir of the repo).
+State: <root>/state/land-group/<repo>.tsv (when group mode tree rc), <repo>.cired (open red run: a red group OR small run
+writes it; green group clears it; green small clears it only when it came from a small run; push refuses while it exists)."""
+
+if __name__ == "__main__":
+    import os, sys
+
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)) + "/lib")
+    import argguard
+
+    argguard.check(
+        {"run-ci": "4", "after-land": "3", "deps": "2"}.get("".join(sys.argv[1:2]), "2-3")
+    )
+
+import json, os, re, shlex, subprocess, sys, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("LAND_GROUP_ROOT", HERE.parent.parent))
+ST = ROOT / "state/land-group"
+AST = ROOT / "state/autoland"
+CIREPO = shlex.split(os.environ.get("LAND_GROUP_CIREPO", str(HERE / "ci-repo")))
+BG = shlex.split(os.environ.get("LAND_GROUP_BG", str(HERE / "bg")))
+DIRS = {"exampledb": "/opt/mdaai/hq/exampledb", "examplelib": "/opt/mdaai/work/mirrors/examplelib.git"}
+EVERY = 5
+
+
+def gdir(repo):
+    return os.environ.get("LAND_GROUP_DIR_" + repo.upper(), DIRS.get(repo, ""))
+
+
+def tip_tree(repo):
+    p = subprocess.run(
+        ["git", "-C", gdir(repo), "rev-parse", "main^{tree}"], capture_output=True, text=True
+    )
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def brief(card):
+    for p in (
+        ROOT / "state/workers" / (card + ".brief.md"),
+        ROOT / "state/jobs/prompts/src" / (card + ".md"),
+    ):
+        if p.exists():
+            return p.read_text(errors="replace")
+    return ""
+
+
+def field(text, key):
+    m = re.search(r"^%s:[ \t]*(.*)$" % re.escape(key), text, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def norm_ci(raw):
+    toks = [
+        t for t in re.split(r"[|/,\s]+", re.sub(r"[`'\".;:()\[\]*]", " ", (raw or "").lower())) if t
+    ]
+    if not toks:
+        return "none", True
+    if len(toks) == 1 and toks[0] in ("none", "small", "group"):
+        return toks[0], True
+    return "small", False
+
+
+def info(card):
+    b = brief(card)
+    dep = []
+    for tok in re.split(
+        r"[\s,;()\[\]]+", field(b, "DEPENDS")
+    ):
+        tok = tok.strip("()[],;:.")
+        if re.match(r"^[A-Z]{1,4}\d{4}-[A-Za-z0-9-]+$", tok) and tok not in dep:
+            dep.append(tok)
+    return {
+        "group": field(b, "LAND-GROUP"),
+        "ci_raw": field(b, "CI"),
+        "ci": norm_ci(field(b, "CI"))[0],
+        "dep": dep,
+    }
+
+
+def landed(card):
+    try:
+        return json.loads((AST / (card + ".json")).read_text()).get("end") in (
+            "LANDED",
+            "SELF-LANDED",
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def group_cards(group):
+    ids = set()
+    for d, suf in (
+        (ROOT / "state/workers", ".brief.md"),
+        (ROOT / "state/jobs/prompts/src", ".md"),
+    ):
+        if d.is_dir():
+            ids |= {f.name[: -len(suf)] for f in d.iterdir() if f.name.endswith(suf)}
+    return sorted(c for c in ids if info(c)["group"] == group)
+
+
+def unmet(card):
+    return [d for d in info(card)["dep"] if not landed(d)]
+
+
+def runs(repo):
+    out = []
+    try:
+        for l in (ST / (repo + ".tsv")).read_text().splitlines():
+            c = l.split("\t")
+            if len(c) == 5:
+                out.append({"when": c[0], "group": c[1], "mode": c[2], "tree": c[3], "rc": c[4]})
+    except OSError:
+        pass
+    return out
+
+
+def run_ci(repo, group, mode):
+    tree = tip_tree(repo)
+    p = subprocess.run([*CIREPO, repo, mode])
+    ST.mkdir(parents=True, exist_ok=True)
+    with open(ST / (repo + ".tsv"), "a") as f:
+        f.write("%s\t%s\t%s\t%s\t%d\n" % (time.strftime("%F %T"), group, mode, tree, p.returncode))
+    red = ST / (repo + ".cired")
+    if p.returncode and mode in ("group", "small"):
+        red.write_text(
+            "WHY:CIRED %s mode %s group %s run red for tree %s -> MAIN; pushes stopped, landing continues\n"
+            % (repo, mode, group, tree)
+        )
+    elif p.returncode == 0 and mode == "group":
+        red.unlink(missing_ok=True)
+    elif (
+        p.returncode == 0 and mode == "small" and red.exists() and " mode small " in red.read_text()
+    ):
+        red.unlink(missing_ok=True)
+    return p.returncode
+
+
+def launch(repo, group, mode, tag):
+    me = [sys.executable, "-I", str(Path(__file__).resolve()), "run-ci", repo, group, mode]
+    p = subprocess.run([*BG, "%s-ci-%s" % (tag, mode), "--", *me], capture_output=True, text=True)
+    print("CI-%s %s %s" % (mode.upper(), repo, "launched" if p.returncode == 0 else "LAUNCHFAIL"))
+
+
+def after_land(repo, card):
+    i = info(card)
+    if not i["group"]:
+        return 0
+    if not norm_ci(i["ci_raw"])[1]:
+        print("WARN CI-VALUE %s '%s' -> small" % (card, i["ci_raw"]), file=sys.stderr)
+    if i["ci"] in ("small", "group"):
+        launch(repo, i["group"], i["ci"], card)
+        return 0
+    n = sum(1 for c in group_cards(i["group"]) if landed(c) or c == card)
+    if n and n % EVERY == 0 and not any(info(c)["ci"] != "none" for c in group_cards(i["group"])):
+        launch(repo, i["group"], "small", card)
+    return 0
+
+
+def status(repo, group):
+    tt = tip_tree(repo)
+    for c in group_cards(group):
+        u = unmet(c)
+        print(
+            "%s %s CI=%s%s"
+            % (
+                c,
+                "LANDED" if landed(c) else "open",
+                info(c)["ci"],
+                " WAITS-FOR " + ",".join(u) if u else "",
+            )
+        )
+    for r in runs(repo)[-6:]:
+        print(
+            "run %s %s %s rc=%s %s"
+            % (
+                r["when"],
+                r["group"],
+                r["mode"],
+                r["rc"],
+                "current-tree" if r["tree"] == tt else "other-tree",
+            )
+        )
+    if (ST / (repo + ".cired")).exists():
+        print((ST / (repo + ".cired")).read_text().strip())
+    return 0
+
+
+def push(repo, group):
+    tt = tip_tree(repo)
+    if not tt:
+        print("REFUSED %s: cannot resolve tip tree" % repo)
+        return 1
+    if (ST / (repo + ".cired")).exists():
+        print(
+            "REFUSED %s: red group run open: %s"
+            % (repo, (ST / (repo + ".cired")).read_text().strip())
+        )
+        return 1
+    g = [r for r in runs(repo) if r["group"] == group and r["mode"] == "group" and r["tree"] == tt]
+    if not g or g[-1]["rc"] != "0":
+        print(
+            "REFUSED %s: no green group run for tip tree %s (push_gate=tree-keyed)"
+            % (repo, tt[:12])
+        )
+        return 1
+    p = subprocess.run(
+        "umask 022; git -C %s push origin main" % shlex.quote(gdir(repo)), shell=True
+    )
+    print(
+        "PUSHED %s tree %s" % (repo, tt[:12])
+        if p.returncode == 0
+        else "PUSHFAIL %s rc=%d" % (repo, p.returncode)
+    )
+    return p.returncode
+
+
+def main(a):
+    if a[:1] == ["deps"] and len(a) == 2:
+        u = unmet(a[1])
+        print(" ".join(u))
+        return 1 if u else 0
+    if a[:1] == ["after-land"] and len(a) == 3:
+        return after_land(a[1], a[2])
+    if a[:1] == ["run-ci"] and len(a) == 4:
+        return run_ci(a[1], a[2], a[3])
+    if len(a) >= 2 and a[0] in DIRS or len(a) >= 2 and gdir(a[0]):
+        op = a[2] if len(a) > 2 else "status"
+        if op == "status":
+            return status(a[0], a[1])
+        if op == "push":
+            return push(a[0], a[1])
+    print(__doc__)
+    return 2
+
+
+sys.exit(main(sys.argv[1:]))

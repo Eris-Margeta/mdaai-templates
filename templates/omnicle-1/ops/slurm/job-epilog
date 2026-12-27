@@ -1,0 +1,14 @@
+#!/bin/sh
+# job-epilog: writes on a job what memory and processor time it really used.
+# Slurm runs it at the end of each task.
+# Without it, nobody knows whether a job asked for too much.
+g=${JOB_CGROUP:-}
+if [ -z "$g" ]; then
+  c=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)
+  case $c in */job_*/step_*) g=/sys/fs/cgroup${c%/step_*} ;; esac
+fi
+num() { case $1 in '' | *[!0-9]*) echo - ;; *) echo "$1" ;; esac; }
+read_of() { [ -n "$g" ] && awk -v k="$2" 'k == "" || $1 == k { print $NF; exit }' "$g/$1" 2>/dev/null; }
+use=use:$(num "$(read_of memory.peak '')"):$(num "$(read_of memory.events oom_kill)"):$(num "$(read_of cpu.stat usage_usec)")
+[ -n "${SLURM_JOB_ID:-}" ] && timeout 10 scontrol update jobid="$SLURM_JOB_ID" comment="$use" >/dev/null 2>&1
+exit 0

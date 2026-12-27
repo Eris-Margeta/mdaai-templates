@@ -1,0 +1,7 @@
+[Unit]
+Description=idle-wait-alarm silent for 3 minutes: alarm
+
+[Service]
+Type=oneshot
+TimeoutStartSec=20
+ExecStart=/opt/mdaai/hq/bin/main-ops/idle-wait-alarm --watch

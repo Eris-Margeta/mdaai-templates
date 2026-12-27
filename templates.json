@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogVersion": "0.3.0",
+  "catalogVersion": "0.4.0",
   "repository": "Eris-Margeta/mdaai-templates",
   "templates": [
     {
@@ -710,14 +710,14 @@
     {
       "id": "omnicle-1",
       "title": "Omnicle 0.1 \u2014 company operating model",
-      "description": "White-label operating model for a whole company run by one orchestrating agent session, workers and judges: owner orders, standing rules, cards, landing, guards, data safety, plus client/project/people scaffolds and a geodesy industry profile.",
-      "templateVersion": "0.1.2",
+      "description": "Our working setup for one Claude main session with workers, judges and landing: programs, guards, hooks, rules and a setup wizard. Copied from the real setup every day, without private data.",
+      "templateVersion": "2026.12.27",
       "protocol": {
         "identity": "Independent named template Omnicle 0.1; uses the standalone MDAAI protocol; company-scope, not single-repository scope"
       },
       "source": {
         "repository": "Eris-Margeta/omnicle-template",
-        "revision": "6406c62eb075b18fa20d5f9b659bd5476e715d34"
+        "revision": "3880790c31bae8b10258f3d1fba034db83a6cfb3"
       },
       "status": "review-before-adoption",
       "complete": false,
@@ -725,21 +725,57 @@
       "license": "Apache-2.0",
       "files": [
         {
+          "path": "templates/omnicle-1/.claude/agents/repo-tool.md",
+          "sha256": "8f276fe1cf1ce826863f48cf304459ad8ade0bc6bf939d77346f3472fdac8a86",
+          "size": 1233,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/.claude/hooks/holy-time-is-money.mjs",
+          "sha256": "9b80639986fe18ac54b757723fb467225ff18b70d2cd70c2c35e7870bd102cac",
+          "size": 45698,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/.claude/htim-worker-settings.json",
+          "sha256": "a6f21a97fbe799ff2a8c530a52024642efc0693be28c38e569b4d51ba05cf17f",
+          "size": 2799,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/.claude/settings.json",
+          "sha256": "0d312e6c52ca3f4b2682e054e26109c18c24a070cc911aaf85e8a1ddddacf786",
+          "size": 10622,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/.fmtignore",
+          "sha256": "84c0d8dac9756efca146f00cdd13abd897fa955f230574130c2153fb809d3e67",
+          "size": 236,
+          "role": "required"
+        },
+        {
           "path": "templates/omnicle-1/.gitignore",
-          "sha256": "00dca1ea71f4780a8cf4160ae2aa65c7a15f3088d784df934f41723f23c8257c",
-          "size": 177,
+          "sha256": "d9f972e6a8871447f80e7567d8e6f905449bd8780c441b3daa00035bab97e154",
+          "size": 98,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/.htim.json",
+          "sha256": "7a1f22d0db927c791a863a46ee00d7476b38cdc86197c566d4ed7a02234ba60e",
+          "size": 93,
           "role": "required"
         },
         {
           "path": "templates/omnicle-1/AGENTS.md",
-          "sha256": "9cf5ea54c45b6669aa1fc08a6af0b72d2bfec50c7f213152d90a3fa21dcf2604",
-          "size": 17731,
+          "sha256": "bdcec70cb229f778ac6dfddbaf44a86a0c7054be6f33a15ec1dde65736aea2c4",
+          "size": 2537,
           "role": "required"
         },
         {
           "path": "templates/omnicle-1/CONTRIBUTING.md",
-          "sha256": "0c177543bbe16f4abddc66def149927c10147c01bd27386ee1da0289f9d7e585",
-          "size": 355,
+          "sha256": "7383bed0faaef3e53283faa89b35d3b34ead5f8fb59fe963636f19ebcad5b4d6",
+          "size": 1151,
           "role": "required"
         },
         {
@@ -750,462 +786,3102 @@
         },
         {
           "path": "templates/omnicle-1/NOTICE",
-          "sha256": "61e484afacac4eefff7b67b880157f15ad89490d5958293c9650464b3619d8ed",
-          "size": 275,
+          "sha256": "ec5c8c39f8ae4013725aa5ad7260f0755122061a321d0aa9d6f04c54ab30a882",
+          "size": 589,
           "role": "required"
         },
         {
           "path": "templates/omnicle-1/README.md",
-          "sha256": "9a33282938483b94bb36f69faa3f67e0f8034e11b9634c02e1bc959df75e1c2a",
-          "size": 3888,
+          "sha256": "7b87335356a3736be1a1602afb0c025598cd7aed76d0589ccc1711263390f5d4",
+          "size": 5319,
           "role": "required"
         },
         {
           "path": "templates/omnicle-1/STRUCTURE.md",
-          "sha256": "33b8bc9e85bbac9ec73804aabc430f9f69685d193499f285fab8965c9259e5d9",
-          "size": 3339,
+          "sha256": "96314d34b8a196d7af5291e3af45401ecc732bc5527e94e69e2ace984792778c",
+          "size": 4374,
           "role": "required"
         },
         {
           "path": "templates/omnicle-1/TEMPLATE-IDENTITY.json",
-          "sha256": "e9127a4413000d8a0d298c3cf9da42a133f3f435bade0815d2c3eece35c11769",
-          "size": 246,
+          "sha256": "ee3f5b8a59b85c6ffa9be65fb56a6aaf5eadadab71edd7e1b9c5ad9543da04e0",
+          "size": 283,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/UPGRADE.md",
+          "sha256": "fe3d075d75e2a0676e8061f5653cebc0b9fe30cf89499bd99d41593aef507e3a",
+          "size": 6141,
           "role": "required"
         },
         {
           "path": "templates/omnicle-1/VERSION",
-          "sha256": "297b50f08386d3521f8fdaf2f78eb8d9d0acdf452d2e61596905fba37208c792",
-          "size": 6,
+          "sha256": "9157b98822c3b459f6654d7755b235999a58b5020efdc5f5c7ffc909e82b3b94",
+          "size": 11,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/clients/_template/CLIENT.md",
+          "path": "templates/omnicle-1/bin/card-lint",
+          "sha256": "e70dd0e14f161346fcf8f31be4328b25653ddf49f6fbbe82dd7d2dd9ca8030fb",
+          "size": 12715,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/card-lint.md",
+          "sha256": "e9fe57fb1964f74213c3e652b95e8736b624d0cfa467bfb129091d83ede53bd9",
+          "size": 5105,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/card-lint.py",
+          "sha256": "c9ed0b82672c2f9fb0cc914cfbefc04aa52addb75d29b2ec684dcbd7efd9937e",
+          "size": 17725,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/_mainhook.py",
+          "sha256": "1492e197d212495b08967329f3c43c800ea1eda4fccf5971166bd00a9082abdb",
+          "size": 3233,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/_summary.py",
+          "sha256": "f6f3edc09fbd764b1e369fbf7f2308c7405b362a649216d14dea9ef62fc1ed6c",
+          "size": 2372,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/_summary.sh",
+          "sha256": "7e3ab41183480d5afbb4e066d9c0e4c25b4845f90f31c31473eeaec05315cc51",
+          "size": 941,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/admit",
+          "sha256": "ada9228638d1dc5c032446a179d59cf58a6b83cc7eb9450982163e335ed05afc",
+          "size": 5949,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/bell-guard.py",
+          "sha256": "0d137b6b2ba325d54b3e8e7cb5cf43a0af105ba4654ab1b58b044260f4fa9a31",
+          "size": 13502,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/brief-reuse-guard.py",
+          "sha256": "44758a00df81a278f2d90d168d1ef06201617d92dc34b3d458c0e1128a82797a",
+          "size": 9218,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/ctx-gate.py",
+          "sha256": "30d473f690f62dedd6dca90302f087ebc1ab1902ebb609afbd0d6d14188e804f",
+          "size": 7033,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/ctx-meter",
+          "sha256": "2afac3e285125f081fbfba53c36ca25a5fe35c3191fc7adb1b9f2b5252e5681d",
+          "size": 11031,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/ctx-preguard.py",
+          "sha256": "d5346d62fb955650cb1447b575915cf09936f6d460d3c4d663af9f2fe504e7c1",
+          "size": 16419,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/entry-stop.py",
+          "sha256": "8c5328e3c5f00268504272f068a90e0c0372e86c975aec9c6f370282eabd2b0f",
+          "size": 2003,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/full-chain",
+          "sha256": "11aca342a4c702307277fd40a8bddaf09b713371f80c345a3e7110404f05e059",
+          "size": 2703,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/gate-event",
+          "sha256": "99a19e19544714613bb422aee562282b388b637dcd4f891fe0f874c43891a90d",
+          "size": 637,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/hold-guard.py",
+          "sha256": "aec5f15c40d80ef151b6fba804f953847e00d08cdfae2fe528284d0fa6e96f41",
+          "size": 10194,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/hot-loop-guard.py",
+          "sha256": "2fc398c4958a9bd46360559eeed0ff51444c185faebbd70a68e7fb49927e8413",
+          "size": 8876,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/inplace-guard.py",
+          "sha256": "6ff5c1fa3dadbc8f121c668571f3341f66c0e046cddeddce534ca8ff2ccc93ad",
+          "size": 10660,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/issue-repo-guard.py",
+          "sha256": "c6deaf841666ff2a53c330a5d28c7ca79826a8fd32a98f9a0e3756ad5ea4b69d",
+          "size": 10022,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/land",
+          "sha256": "47b0fb043898e615c7575fa6db6293973717057515106531e99956ffc711efbe",
+          "size": 1780,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/memory-index-lint",
+          "sha256": "c87a1d3d200d8152d177faeea7e40920421b7116ddd8a18fe5cf0ea911615e91",
+          "size": 5535,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/owner-activity.py",
+          "sha256": "17156e096f7aacd4ec8192c2a7fc84867b9f0cb5d401edd97f9718b8f20762b1",
+          "size": 4462,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/owner-capture.py",
+          "sha256": "9c89cd82a5f7246a0a2097f501784c686b284784de385c5c0dc717c7c2a841f5",
+          "size": 8162,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/owner-cmd-lint.py",
+          "sha256": "305a990c660fa1b574e712c2834a9bad64adba22ebdb5cbd018f3088ef86cce6",
+          "size": 6250,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/running-script-guard.py",
+          "sha256": "46423976da71462509159e2b32f447dc24d240c807b512fab34c508cb7445930",
+          "size": 1435,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/safe-kill",
+          "sha256": "eb4209fc6c3b63fbcd9c77d6cd013b4c593889bfdb52631cf34e6986109f132d",
+          "size": 3797,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/sanitize-wrap.py",
+          "sha256": "763c99422970100127cd312e2d29e9570198b7de6d326c750a15f17037534938",
+          "size": 14649,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/shared-wt-guard.py",
+          "sha256": "7a55990782c10520e992ed1bd575e4684de0327dc8f54d10b2c6f7480a38fca6",
+          "size": 14917,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-brief-reuse-guard.sh",
+          "sha256": "03b0e74265149cdc5e7d174838759fcf121c1bcf85b089a620edc5854dc2d1d2",
+          "size": 6432,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-ctx-preguard.sh",
+          "sha256": "033a423e8cf6b1c26c3abfaae9bc4a2a32aa0650c9413a98321d255b0616a342",
+          "size": 1215,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-done-guard.sh",
+          "sha256": "72e8d7545fbd0b82d308f7fc29729e737e30dad8d90bebc4ff9349c791f2bfcf",
+          "size": 2271,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-hold-guard.sh",
+          "sha256": "8519ff652aaa0a4b18f3bbfabc5193ccbc8316a03baa1d7cd7aa703fc7c05ddf",
+          "size": 3351,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-inplace-guard.sh",
+          "sha256": "54c0471b8a95123c3250573ec28bce774a0e4bceada9b39f84df88255d668298",
+          "size": 8463,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-owner-cmd-lint.sh",
+          "sha256": "a2625fcc63b16b8652b665bca276f1fe825817664fa6d5543bbdcda85ec96f18",
+          "size": 4700,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-qwait-wall.sh",
+          "sha256": "d99d5aab7e8bf9662271096d06b9c5232bc8e98a95b7e33cdde08803ea3f92dc",
+          "size": 4671,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-step-time.sh",
+          "sha256": "43426908eb70f6d68fc8b659bdf7b0437ed35bfd3a18d548265b4d99334c0c10",
+          "size": 998,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-tree-guard.sh",
+          "sha256": "d6ca156f349c20409b667c8ccc2adef6af3d384925d6a490e2a9793028ae3369",
+          "size": 1833,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-worker-delete-guard.sh",
+          "sha256": "aefc4520d7307e934ecda5f5941465bc01c29da8f49f3eb76f381bd1aeedf27e",
+          "size": 7936,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-worker-scan-guard.sh",
+          "sha256": "5e789a78eb6c29bf71cc4b2a291d85585452cf777afe19d17225c1c6f51cf3c1",
+          "size": 5587,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test-worker-stop-guard.sh",
+          "sha256": "caa9d95554295ee3d8652af915c40e38077af36b0e630a61ac0a2f21909029a0",
+          "size": 4700,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/test_tree_reuse_guard.py",
+          "sha256": "4e8375f569ec53e4013689fd5826cfb23452ed388794734fca393078f1f0875e",
+          "size": 7203,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/tree-guard.py",
+          "sha256": "0168d5dfdb2fd1d572d68ca23196e47de565ca8a3416e61f39a2c0676c670d2d",
+          "size": 4816,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/tree-reuse-guard.py",
+          "sha256": "df12d5db1722870eac404cc1a76c449514a141c012a8fbf05846e44dd2d83486",
+          "size": 9353,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/worker-ci-guard.py",
+          "sha256": "9f221f671ec8efaf06b7f392d86aef94c8f0b4bf228886a811f98de024a8bbae",
+          "size": 2955,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/worker-delete-guard.py",
+          "sha256": "85c14709bcb77de96e7a236d3fab79719927270c6aed3064b28d66f686321b07",
+          "size": 10906,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/worker-scan-guard.py",
+          "sha256": "5422095145494779e98c61f0a837d9726e579eb013f2c41da073460781564d89",
+          "size": 13143,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/gate/worker-stop-guard.py",
+          "sha256": "004de37bf6719519610342dd04c3c88e57dcab3698fea2166ae48f9c120af81b",
+          "size": 4231,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/helper",
+          "sha256": "faa1cc6454d11893e4d53fe255cead4dbb497032c99fdc181975c431df967ebc",
+          "size": 735,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/ledger-report.py",
+          "sha256": "5fb48f08f269e6a112355b69e78771b5dfaa2e15d14e90c4414c82c76e36609f",
+          "size": 4289,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/lib/mode_guard.sh",
+          "sha256": "f96d2ac7d2c7e50e4b0f7142e93f831834b76a28c81e91bf8f063abaa481d9f7",
+          "size": 920,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/lib/setup_paths.py",
+          "sha256": "625f941b2a38496834cccd95db8caa0adc6c77f7950fc7edc406227558928d3a",
+          "size": 3590,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/lib/setup_paths.sh",
+          "sha256": "c3ca7014590179d9da6cebccb5237548ac189f603df0319f5ef455d40645c784",
+          "size": 759,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/lib/test_setup_paths.sh",
+          "sha256": "dfc24082216886d90a575a21c9e79535278b1944394918a9d9ed8152c999ddd9",
+          "size": 5574,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-handover-verify.sh",
+          "sha256": "eb9fba489a2e03882eba96ca9927d90e4baaad8e08095c6dfa1c991ac3baaad1",
+          "size": 2077,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-handover.sh",
+          "sha256": "7136b793bc22e28edd70bdd5c750ee3e72f93b8f6ba2b646642b7b425edbaefb",
+          "size": 16446,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-loop.sh",
+          "sha256": "3bfd54c99f2dc6b3bcebbd0fc1f4e8a7dd912fed88246da51092e97ca380f37a",
+          "size": 4609,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/abandon",
+          "sha256": "d1af3550f72128833b80eda20d0fef813d49e2dcfaed81cf005796c0182085d8",
+          "size": 7278,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/abspath-link",
+          "sha256": "a91ee45ed6d76a2abbe4951646c761c960717416cf4c072c2fd80391a9ce4d27",
+          "size": 716,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/analyst",
+          "sha256": "20e141c3e4d57acb7e9d678ea2ab25c017885805dea8e3a279f3c223ca894493",
+          "size": 58442,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/android-test",
+          "sha256": "8cc4b178d2276c68618d78473f13cac0ab1cf201123c8579e95161d5ee213d65",
+          "size": 1888,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/artefactgate.py",
+          "sha256": "c1af2b9b88a5f62ac226117022a7c2d3a15c8948f2884615bf09c6777f1779d3",
+          "size": 2532,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/artifact-sweep",
+          "sha256": "7030cac191dc2ab8e18fa39e1cfb03fcbf0911ab746110acb94447a645220b28",
+          "size": 2046,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/autoland",
+          "sha256": "4fc091ac5d89d351192d819967b4b08deb769f72e5543b351bc4c5e9239d6fe9",
+          "size": 260602,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/autoland-dead-alarm",
+          "sha256": "1bfda3fe936c4f418e3ee80b3e32c03478fcc0c1aaa9f34a662f5664be037a52",
+          "size": 1953,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/autoland-nudge",
+          "sha256": "7921a96ef707b73eeedb8a1745376b79a4491585c81e5c3f2a70f2a8bf1a7dcb",
+          "size": 1646,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/autoland_batch.py",
+          "sha256": "1896841634d033ff6f0fd194fd8dc6417bdd3707f85f0786776998839d7d8abe",
+          "size": 39422,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/autoland_blame.py",
+          "sha256": "15fc6f656fd7541ca449e925d55892b021e1022292c9fa3f128e2df56fe723dd",
+          "size": 13609,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/bg",
+          "sha256": "25a56db0754b750fa6a85ddf45f6f00d853a4441f67f2efafadffd015fa686bc",
+          "size": 17238,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/board",
+          "sha256": "d6eaa65ab5c6793032988f306e5fab9c8d509b09652325012f31c64d0484eada",
+          "size": 11590,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/brief-ready",
+          "sha256": "f5b00584ae6115a5b9ac026f7cb11876e0d798ee000bd3b526d16ac860d796dc",
+          "size": 12441,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/card-inputs-copy",
+          "sha256": "e40b6db45cef07cdcf2fca402a9027b045b27e383f1492dd93ee70451d13e9ae",
+          "size": 1169,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/card-ledger",
+          "sha256": "a93268eea695a7ec4d8daa64ce07960139dece28587a368acf429dd9d9a5d00b",
+          "size": 89301,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/card-worktree",
+          "sha256": "095f7f79765e60d1f18e14d372c494039c3ea57f6575438000e60e9d96bb13cd",
+          "size": 6215,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/cardgate.py",
+          "sha256": "380291c47af9d09c9cc03faa6122a7194cd800a70b8d792a209ac5717bb9404a",
+          "size": 119200,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/cardgate_lane.py",
+          "sha256": "4a40d9a4e25672a3a466da97c969368f452ea1e6d2f28956b1a4839f469b4bea",
+          "size": 22417,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/cardgate_xfail.py",
+          "sha256": "03229fdefbe120cb5f203ff83579e2986d946a9bc12df80c671f4e8b83fd245f",
+          "size": 7457,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/cards-running",
+          "sha256": "b0c2a8c4af2adf24e05abcabae38a295f1a4c6dca0d38d5bd63be0b955a2ae0b",
+          "size": 397,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/cardtools-client.py",
+          "sha256": "4c947aac6e10d85a983ccb4ebbb534e41f9f6fd6eaa6162f23bb2085e138b026",
+          "size": 14444,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/cardtools-serve",
+          "sha256": "3174298d3963573befaf1ccc78f3749c96f41535a5ddc4b229cc9aefd1ba27db",
+          "size": 31304,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci-local",
+          "sha256": "b7bd818520dcf8bb6d3a1a9c7e58cf7211155fcf4def946cc82b1a1ac1458f8f",
+          "size": 151983,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci-local-card",
+          "sha256": "30022b984f63aba3fede40002dbff5d55360797c7e640ec6dccd7970e754c260",
+          "size": 192,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci-queue",
+          "sha256": "ec81bca294f62a07f72e6872db2c4a906370c4729957cc4523fece9b1a384859",
+          "size": 1502,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci-repo",
+          "sha256": "f4dcdb11ebe4f45ce4a808ccf8c1876309a43dca58011fc6d86694b60c5d3fb9",
+          "size": 11947,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci-scaler",
+          "sha256": "443c109317b3eeac630a47c89d597063a3577aae028db7e73f1c797802b303a8",
+          "size": 29261,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci-tools-alarm",
+          "sha256": "792ecbb1eedcd39801a6fa08441e9b635130680bcf3cd58a192d9ebed52f4b05",
+          "size": 1025,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci_infra.py",
+          "sha256": "1153122b6a751b175a57e00b3822bab1f5fb5ddbfa4eabfd9c537d7bcc3aad44",
+          "size": 14169,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci_local_core.py",
+          "sha256": "637af178044d1f72777157f772a2c3356e1cf3068d8cd887202a66a7e9e0ef15",
+          "size": 215915,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci_local_parity.py",
+          "sha256": "10affeba8c86c3f6657bf0c83625ad005057dfbddff15e68942d07e5dadede4b",
+          "size": 4837,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ci_repo_profiles.py",
+          "sha256": "5173ba8ed3e49250eb52aa00ef350829354d1aed0091c2b7c51289681a72b752",
+          "size": 1419,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/claude-worker.sh",
+          "sha256": "c6c28fe58ec71925f3ef331326689b03236f7ff823f597ec8865ed0b3aef37c7",
+          "size": 39068,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/crunch-check",
+          "sha256": "c9176014be767a903a85da275faf4abf31f06253f8477a6a0999d9f0a71bd9b2",
+          "size": 31740,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/cut-trigger",
+          "sha256": "3590f45b9e39a080094deb634b39a73d0ec81a58cc70df495953ba4b07075812",
+          "size": 1235,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/cutgate.py",
+          "sha256": "e671cd274d2d3c5eefbff7e32d2df6012edc4c908606f56bfb6105deb768feb8",
+          "size": 123587,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/dep-launch",
+          "sha256": "0a5d51010bc4db84bd6d2cab9c3e496c7f0192730b5659233108b327b6339570",
+          "size": 20505,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/disk-readers",
+          "sha256": "231e929170d0ee8ab15a1e3202386878109613a0df2290566d7dedefe820ffe7",
+          "size": 13598,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/doc-size-lint",
+          "sha256": "e5e1ff9c11de2b0f3a6fc8dfcb0647bf083fc9f173fdaaf96cab626ff79b2f6d",
+          "size": 5452,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/done-add",
+          "sha256": "47c637babfafb97fcf84a5041953db32a0659332928dce0c70592f553fa73bfc",
+          "size": 1037,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/donelib.py",
+          "sha256": "5aff5c4079abf2c779ec956f92bce0dd6bfdd12cdb58b8ff13984202a8468d19",
+          "size": 1828,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/dupcheck-gate",
+          "sha256": "1d60fb5dfd4907403ef1eb5ccfe713756bc92d5ac9203cf4fb5fc4153107e34f",
+          "size": 609,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/enforce-doctor",
+          "sha256": "fa0aead3224515aa0dd300d20114a82297529eec28dbb7572c2ecd91776aefeb",
+          "size": 55273,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/entry-doc",
+          "sha256": "c58c8b26c2a7d3345cd84afb3dc9218f0de66d6e9d3b6bd597551ec41ebd44d5",
+          "size": 64681,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/fablegate.py",
+          "sha256": "70b7cdd44c91d2b45bf430feac84830b3e001421dab4cc01021a3ccd5b509ae1",
+          "size": 6527,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/fair-yield",
+          "sha256": "ac3d9b26d728abcf53ceefdfd8d5eb9a925c40c859c1f3042b453e814b3fb613",
+          "size": 45870,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/feed",
+          "sha256": "5af2811a761c71225c441f6c672e0991789732c98ef5da3392c4936b96b7be96",
+          "size": 24258,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/files_spec.py",
+          "sha256": "f665ffa4be5d9f62418d969353eabb9e0dcd0b1a5e24e29ec40083d90b8aaa6d",
+          "size": 1866,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/flow-daily",
+          "sha256": "028f0882546ae989c99fb5747dd4d01705be17cc45efe143cd9ac786ea0c2017",
+          "size": 16025,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/flow-number",
+          "sha256": "50a49b915eb8e89f3fb85bbb5ff879e303f506f5201791ea796b90df4cc0ae45",
+          "size": 31919,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/folder-wait",
+          "sha256": "15b7bdefe0a50e1b85b0b126662526f414b8a4f142f4ab3b7573a5f906d6c15b",
+          "size": 9083,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc",
+          "sha256": "b6600597c875987a42d8794dfc637ab6c237fc54ab8bd2974bcb4dfc90d5bb48",
+          "size": 30984,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/__init__.py",
+          "sha256": "77c2cb77492cbafc0c2d096a75cf1fafac58ba898f69f981b0dd77e32ceb1043",
+          "size": 516,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/build.py",
+          "sha256": "1d006ac7bb24e9e4e65406fb4439beaa19e53822d18298d69d143b299cdc1e3d",
+          "size": 15119,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/caches.py",
+          "sha256": "9c663183b1f07d298d6fc5e391857c7b74907cf943f1946b4e2cb6f4bd36d788",
+          "size": 14963,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/docker.py",
+          "sha256": "094fb78002de627decb6ce33af9a74cb0cbaed59a4aa5852f8e4a26a8c6c4e83",
+          "size": 4836,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/emulators.py",
+          "sha256": "acaee05ffdd8a002310b7044eef8cf75a2d33f6e5d64723b8ee9a394927b1d2e",
+          "size": 5119,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/handover.py",
+          "sha256": "bac0c595145e820d3717dc3f53e4a338dfc360303c314fc7f9eb4616cad4c3b2",
+          "size": 26726,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/hosts.py",
+          "sha256": "2c10ce6e097decfb7394d0422c99626b4ec90b541350c1fc07d179377f2ebedd",
+          "size": 8604,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/keep.py",
+          "sha256": "3b084c6b1e3611d3756cff7581a6be6f33f63d080f9882f0e63966039cdde36f",
+          "size": 14720,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/landtrash.py",
+          "sha256": "64dee29c5273f0d539d9c14f76220177ab708a9e5dbe9055d26d1b8f80b80cda",
+          "size": 911,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/logs.py",
+          "sha256": "fb888ebf0b7ae6298872492e8d51689e0c6935f5aa993fbc9767177c573f6d28",
+          "size": 8099,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/mac.py",
+          "sha256": "d50e49d9a9808772c6cac7a367a82166f0a761491b10601892a9b7ea4c8a874c",
+          "size": 12508,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/scratch.py",
+          "sha256": "adb658e427d0d0eec7dbd762e2a5bbabf602234ba5914905b543184041aff78b",
+          "size": 1629,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/test_handover.py",
+          "sha256": "0ac83a64c94c5d93634edd7d058f5f2c40f891ff7fbb5458fa6fb6f1939dde50",
+          "size": 21799,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/test_keep.py",
+          "sha256": "8e6b06408945faf9f8e0f9e0089758013793d80236782c0c5a94e674f78bede4",
+          "size": 7340,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/worktrees.py",
+          "sha256": "48c16edc321431a308dea9a7d535b18de74d7ad5b9ad625b6b6cf6058ec97374",
+          "size": 7324,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gc_plugins/wrap.py",
+          "sha256": "6e45d7c40fac8d31b3fb1a38db19b9dc8f25f738349f9bf254f293568fdf95fe",
+          "size": 5775,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/generated_files.py",
+          "sha256": "8c3f863f65b697d8140fd482bd79b111cf5b78a565d5dcc4727abe116dcfe744",
+          "size": 25025,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/gh-run-wait",
+          "sha256": "890406280312f52da45bb26bb41e9ff6327e1ba097de87b3e258007a7549171f",
+          "size": 691,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/git-prune-remote",
+          "sha256": "8f467504fc091cde0ae3bb8f7780d017493f4e37b1e0b1fbd5ce2cfbf28d5c7b",
+          "size": 16886,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/githyg.py",
+          "sha256": "52443f28ae1734a59a67ce90ae87f217fb7f11ca7dd34c0a33a1bbcb58765e12",
+          "size": 8863,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/handover-confirm",
+          "sha256": "d7406000ab58aba3f8873d246653622c47e92d74651bcac4b32c654c9e3687ee",
+          "size": 3792,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/handover-doctor",
+          "sha256": "114d2d1ec231fe319186e1ffabe3fb2ca985341813a33850c472b75b9f940eee",
+          "size": 13176,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/handover-gate",
+          "sha256": "5ea0bc3c29931e09f55cff783d12bb73cb4ab5459ed85459c1115c3b268b0ad0",
+          "size": 52367,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/handover-pack",
+          "sha256": "ecdeec1a6bfa54d9bf3f0cbe8ed8e81f1b2bf43a5d2c6559e1794913fc562183",
+          "size": 42280,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/heavy-lock",
+          "sha256": "580aad0ca1a05341a7f5246da23c65bab18ae71fe40def4f441628f3128d78ca",
+          "size": 7310,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/hhs",
+          "sha256": "983a4af1a225e3feda6260b22a571d7898d93071d47f6eefcf6daea9e50e7d2c",
+          "size": 2390,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/hold-age",
+          "sha256": "65a5bff11276d5da6e3827304f0262c48287d4b2cb7d0d2e73f4fc91c8ef61ef",
+          "size": 12151,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/hold-check",
+          "sha256": "1466dc303e30ea971b10b92eef8502b5bae3f5786c1cbabbf538897186cb96d5",
+          "size": 11941,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/holdlines.py",
+          "sha256": "bef0fc15fe1664b62ae8d85eb9b0f74d3f4981d590e7ffc05f1297cec5b15f14",
+          "size": 5687,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/holy-time-is-money",
+          "sha256": "560a205226c09a9f931ffbd4e68ef2864d6c76e89e0c7b3b979d9addb3577a51",
+          "size": 174,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/hotbuild_class.py",
+          "sha256": "d4a5c91a3b720a6c80fccc9515bf4eaccdbaef588fad47ac7b411fcfdc781ed3",
+          "size": 617,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/hotstd-block",
+          "sha256": "e5e8fcdf7fe001f4179e8c695d39eacfeac5acac6ac69471533fb93c9b01b846",
+          "size": 2301,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/htim",
+          "sha256": "a2926ba60eec1063165dbd8529121e2b2d84896ad0cfbdfb31287d086c68c9ef",
+          "size": 338,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/idle-demand",
+          "sha256": "8df7913403bbbc5a48bb773010eae16203228fb8f6262d4f14470ffe2dbe0f9e",
+          "size": 2770,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/idle-wait-alarm",
+          "sha256": "d46e25e774ac1649f42e59ea120ea81602aa6c336d9a49f22a6a1bc1091af9a8",
+          "size": 20124,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/inbox-collect",
+          "sha256": "4cc0e2c9f06e54e35cce0e66370727cf8b26b22d7a8c8639575f657c18367058",
+          "size": 5975,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/inbox-wait",
+          "sha256": "8618ee1e5742756fd504fae203fa6fc46b05345dc8edf8cfbcddc1fbc0dd46d7",
+          "size": 7727,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/io-log",
+          "sha256": "98aa7b8411fabc423d00785dc64f705b61c78a1f42a43a9cb950d01371b35b3d",
+          "size": 9142,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/issue-close-landed",
+          "sha256": "b673153e135a4a7d30ff98cb1e727b9a831d2a5adf11b3a78c2beaa5c07d8a7b",
+          "size": 6369,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/issue-file",
+          "sha256": "06dbb13cd6e7335a5855820e827d8201355f098604a84af6b96f2118407c1c90",
+          "size": 2091,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/judge-brief",
+          "sha256": "31c7ec4d968a0667a2c0e0400234a4d57efc70360cb642320a1b25aa037232c4",
+          "size": 1921,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/judge-card.sh",
+          "sha256": "93a9dff141248c86f71f982cf77647be609b44cb8e40d88dfd5c4237bb898d8d",
+          "size": 1515,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/judge-loop.sh",
+          "sha256": "8de5866579a639678ce0d19af610d3c4e192d12257cb6f95511e70b3a316d4cf",
+          "size": 568,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/judge-unjudged",
+          "sha256": "5b3c974f6a30ac91247299920c812a16bcbb6f5148f6b2b4927d48506566d29c",
+          "size": 1003,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/judge_tier.py",
+          "sha256": "dd8cdbde645520c414bc069743d4f1201d61df9a418158dce43aea7a9966b78c",
+          "size": 5578,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ladder",
+          "sha256": "a487a5f723ab6fa045fc186c16e5356659c59899c653b16348b72c040a16ac21",
+          "size": 53811,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/land-card.sh",
+          "sha256": "18a72db4f535d73ed3497653e29b117af123554dc49a0b260f0cb048a9e847b7",
+          "size": 39780,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/land-group",
+          "sha256": "e5ecc3e8c711fa3e7325ad0827ee613919dc950d2a81f8ac777e87b44ab8beae",
+          "size": 8812,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/land-guard",
+          "sha256": "f709ce7e5d7eb4e02945be95051f55bcac194a7e74cdfa6b447a7e6bf7209d93",
+          "size": 2219,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/land-unit",
+          "sha256": "f7cf0c9c74bbb71864d1788732a920ba976a983bc1a64b31133580225606a08f",
+          "size": 5494,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/land-unit-tests.tsv",
+          "sha256": "559f5245ebebf4af67e45930aa55a7e4b67bdb67faecb016d38b8b9e111575ed",
+          "size": 13,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lander",
+          "sha256": "507990b9c83e70fe439c5444766a467c6b9c75a5db159fb5a10061c2531e01ab",
+          "size": 28315,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/launchdup.py",
+          "sha256": "7b9f6976de78605ac49fdcc5fd5f4303b587fae1b968c501df569207517d53a7",
+          "size": 6866,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lesson-add",
+          "sha256": "225f39f92560d87dce17bee8b7b27007c72c06b0ff83c56a7983fb5716f54a03",
+          "size": 1715,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lessons-block",
+          "sha256": "bda177d4fb70aa63cc3ce3b4586750098adc76700b26770d357384e853e28f90",
+          "size": 179,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lessons-for",
+          "sha256": "697291103c5e4510c9b3d07e21bd538d48eeec1d03468e46cd7f710653c84e5c",
+          "size": 8255,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lib/argguard.py",
+          "sha256": "f5ae772b0dc45ecf9b9bf15e37721cfa2e426b860aebff4692427e62deb268fc",
+          "size": 14454,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lib/argguard.sh",
+          "sha256": "f21b5d976f4b5d4ed5f727c0c551d9e5dbc8c08ca5a03185290b74281feb5b0f",
+          "size": 2075,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lib/job-path.sh",
+          "sha256": "3d5fa1f28b06bdab69be985f9fd142b3cb299b9c7832088f5ef4742799b66114",
+          "size": 407,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lib/machine-names.sh",
+          "sha256": "80b9bbf9ed7df0c9a375ad11e270ced61b644fc9963574ba642493549a9f8452",
+          "size": 559,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lib/napchg.sh",
+          "sha256": "c2a6441bf755a5e505822d29db229c16d5307b8ea2f3183c6e19409bc58a6aa4",
+          "size": 410,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lib/wait_active.py",
+          "sha256": "577522ffd9e97db44c5dbd7018fafb3dc93e639a731f9d78c27df3bdda8cbc7e",
+          "size": 4453,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/live-work",
+          "sha256": "fd1f58eb7a99581de94ad035b7c77bcfdf9224723519d90fb5e93e98d6624036",
+          "size": 31074,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/localstamp.py",
+          "sha256": "5bf8419c9f13bc3167923dbbf53dce1c569ee82aad4571c7287a0ac44e143967",
+          "size": 395,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lockhog",
+          "sha256": "e178c75ab6a0bb950051f72dadc6599f854b9a66e933a49fc72874c1b649d8c9",
+          "size": 6812,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/lost-time",
+          "sha256": "aac669037520c76991919a0ac3cda9d30aba6df6c793c4f6a3de2eda8fa1526c",
+          "size": 61627,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/machine-settings",
+          "sha256": "d7638719fe5ca04796d31b6e632ad13eebff531c0b9cc405c93613f860a3e1b2",
+          "size": 14025,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/machines-ready",
+          "sha256": "a41f4c36ed26840097eb3719db166faa592bf2777986dfed92c881a48382d394",
+          "size": 18328,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/main-land",
+          "sha256": "433c899b5da97983c5fdf21a46daaf6a064c6a9449aada4b8b121024d23cdacf",
+          "size": 4341,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/mdaai-commit",
+          "sha256": "c715e17fd6c4e3b1fba701ee896cbc21f58666f54db570514f31aaf9167b3f50",
+          "size": 2156,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/mdaai-issue-feeder",
+          "sha256": "45b0db3266cdd8771c738bd5ddb21fcb5451322430eb1ab6684771674750e02b",
+          "size": 11619,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/note",
+          "sha256": "8cd72c00352aa44d8e89523dffce4fc211491e4065ea787ae63f5b8f083ff605",
+          "size": 12497,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/okwait.py",
+          "sha256": "7be48f23c4085bfee0591ab4438aef6f54655eb037da8acc34e37dc1dce46696",
+          "size": 1245,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/orders",
+          "sha256": "7ff496a76fe6214f183498519f092d17c7794ee26c64a20454cd42fa16313335",
+          "size": 25136,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/owner-order",
+          "sha256": "f9ab3c8bed206f648c049ce43ba5962f577065189409a1d271620c3d182605d5",
+          "size": 1207,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/owner-q",
+          "sha256": "0302013dc8de6e51f1d0b1f77d3f9303d8c9143bba49c8b783f33a2d1a799e99",
+          "size": 3716,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/pack-build",
+          "sha256": "3e8bb618ef035b9fd9007bc009b1144e0276e1a65cc0dce2452b335bd4d6ce15",
+          "size": 15744,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/place-run",
+          "sha256": "cb857c9fb4ab5790e841ce0558ecd3cdece13b26358c66d4d7b2fd343729bf97",
+          "size": 34784,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/program",
+          "sha256": "3cead9fcb3a3c5e43efc10d8aa9b901b24036305b4f47d5c6303cf45ff14eb3b",
+          "size": 8987,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/progress-gate",
+          "sha256": "f366f324bc0e644c00a05a81b77adcceb30085f7bbed225e70275d63c9a65ffe",
+          "size": 33005,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/promise-due",
+          "sha256": "4a746d72f58eb8485e43559eecda985eeb46981d927c8384be0da1834514576e",
+          "size": 6899,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/prune-card-remote",
+          "sha256": "4de28ac16a87692d2efa42ac121fcea6a3b2b5ddc181238e19de04f4923e9f07",
+          "size": 2403,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/public-push-guard",
+          "sha256": "f58bf20c2fe14f36ffb726beeb9f8141e10c158f772c91005b9edf8d7ce77412",
+          "size": 14131,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/qwait-flock",
+          "sha256": "a13eb9bacf8daa39d34d570930cc4181b955076c6193ee627511a425c0d96db5",
+          "size": 762,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/qwait-mark",
+          "sha256": "20d48e25d58656342ecc9df723e21e780903753c5ec7824d3b7afe29de941fc3",
+          "size": 1033,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/regmerge.py",
+          "sha256": "f8801de977ecd4e550a72b0c3a92b4c2f7b5c4af3fe08d15f46e800a7003c813",
+          "size": 4290,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/remind-at",
+          "sha256": "0e49ddab0e63d3ec378f3e58379a6c1d51e895f381bed9293d4382b73d5ebdcb",
+          "size": 4130,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/remote-leftovers",
+          "sha256": "990becdf42ba5bb85a717f624a9f8f11f9c628d7f8d162d4d52d4eee8272a8bf",
+          "size": 21205,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/rest",
+          "sha256": "6ae54890eac92e220998b1c981f759bd8f42ff695c653593301aa3383fe51186",
+          "size": 641,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/sccache-ensure.sh",
+          "sha256": "b037ff1eb33b89425f53c60f8351fa3656f8da77ed806ad1e35a0742eede1c77",
+          "size": 9180,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/scratch-dir",
+          "sha256": "31110c24de736eb8c6de36c9889914d774c4d4b7878b3869e150d0aec067fa06",
+          "size": 23580,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/scratch-reap",
+          "sha256": "f4d7eabfc9b579f8f7e0825b5b376b6514659d34d580474ae6676bf5e2fc5753",
+          "size": 7415,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/shared-commit",
+          "sha256": "f257f0c1d1a97f6d65d866e39c612f940cbf985b1f403ed772bde998deee4699",
+          "size": 30029,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ship",
+          "sha256": "472421f41bae5e56d2f4a7da057ea52d44471fdd1616bb3357fb5e039ab70092",
+          "size": 29579,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ship-sha-tree",
+          "sha256": "3533468cbd87d77d3b1ccd33956d09ef494a4c4a3f39690dd4db33bf5397b433",
+          "size": 1729,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/speed-params",
+          "sha256": "7826fc330daf69d29b75e8066a1708cd6ce43e0dc41c04bcf0a4b1aae8e0ca6a",
+          "size": 31981,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/start-cost",
+          "sha256": "21824d6df38aea6c84e10ec9e8884f96b1f31af1e94f3668c50b4aab0158566f",
+          "size": 13774,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/state-snapshot.py",
+          "sha256": "9a2337dd9e94b8693b6fcd465b6ab33d4d45b2c3b7902478bbda6a88b17c81fc",
+          "size": 2569,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/step-time",
+          "sha256": "3b59fec20adf51f77b53b02dc2f8bd0cab32d56f21624c0b280b258b11d505fe",
+          "size": 5077,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/stopped-cards",
+          "sha256": "d2a1ad31fb2ade776fbb34aa75765831e878ea3db4043734beada4f0837aedd1",
+          "size": 36618,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/swap-file",
+          "sha256": "c358ae8899e535f3e1ecc421c276b187599d1322bd7b65fcb9df22be3c2484c2",
+          "size": 2243,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/switched-on",
+          "sha256": "08e2d9917643bd9e320b8b80747b8a43f88dfa49c006dcf42f6fb0048027ef52",
+          "size": 8119,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/target-guard.sh",
+          "sha256": "a133cdec62240eca0b028e7997b39400b42eeecbc68150a03686b6f85565fa84",
+          "size": 791,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-autoland-fastland.sh",
+          "sha256": "3d43ec36c8b24ae340eddfbc6fa5594ca08619ae6deaaf7eabaf33e47c3fe0a7",
+          "size": 18179,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-autoland-nudge.sh",
+          "sha256": "23e787dbaf585ff58792f5b90c184fee736cf66e66c5e80f014a550d7df1793f",
+          "size": 2435,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-autoland-places.sh",
+          "sha256": "36ecc5d21c40a1227eb2e324f6dbfe2c6d42babe38131f22c3f5338689fa0a00",
+          "size": 13020,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-autoland-train.sh",
+          "sha256": "e4f0b46891aaccf54c409f295ee1c3baa3cab9668f732764d628fd8d77e57ce9",
+          "size": 18670,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-bg-launchd.sh",
+          "sha256": "8bcd886d8acf3c316b32545a53524929c11191b3c9627bb9fdcddec4dc68b0c5",
+          "size": 4239,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-cardgate-lane.sh",
+          "sha256": "291e4eeae4a2214eada6973fcae38fae2909dcd8e12fea02763bbcf56b4f6216",
+          "size": 41151,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-cardgate-membuild.sh",
+          "sha256": "3b0329b224dcf5ede48d52d9d2987068cec10b7177642134ae67d21c5f67e8c8",
+          "size": 9245,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-cardgate-owncheck.sh",
+          "sha256": "6cbbab988995fb8e176f0d1efe6ea78cc41031f72fb31ccbebded47bd8aadf0a",
+          "size": 26157,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-cardtools-android-orphan.sh",
+          "sha256": "f401a41a8402c330347db57ca895c34dcf6958617388d57c160a17b1deffec93",
+          "size": 9923,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-cardtools-android-xml.sh",
+          "sha256": "8a26833347b7172541c2884485314415784901f009eb039b9b546c44034a882f",
+          "size": 6803,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-cardtools-shiptar.sh",
+          "sha256": "bd73560263bea9da85f18ea5dbb50da430a35eaebd965d2e99b61f743f476cfb",
+          "size": 2793,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-cardtools.sh",
+          "sha256": "31f665271f8bdd2a1d5b769950d1baf2aaa7d76f2b07ebb42a054a98aac9fb1b",
+          "size": 9936,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-ci-local-slotclean.sh",
+          "sha256": "2c2849973a2b20f8fa67341ecfb8af2f17f918618a11d6e3c861e62b78af16f2",
+          "size": 5230,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-cutgate-policyfile.sh",
+          "sha256": "ad9bd44231063ca6fef8f925ddf333d61b96c78fbdc2fe033c1f4e1969ed6e11",
+          "size": 3768,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-cutgate.sh",
+          "sha256": "62263d6e5842aed13596c32c40fcaf673976cb524c0a4d1bb1efdedbbd6cc923",
+          "size": 81965,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-daily-ci-timer.sh",
+          "sha256": "17defbbe8b95cf4d5068f0ae309e998bb43628a8479f1a1fa20ff02a7f4be3fe",
+          "size": 3458,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-enforce-doctor.sh",
+          "sha256": "a3bf412d07c45b1ea6b079246552c0ce0ec06583d8410b62b51b95cadc2986a6",
+          "size": 23874,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-extlane-bwrap-screens.sh",
+          "sha256": "d10e78aeb56d0808a633eb6a542864e22624406246175b02d94b471055015c8d",
+          "size": 1840,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-flow-daily.sh",
+          "sha256": "12b889b34290154cafb80e9616ddd516cf16deaf670398221496b8b94e584293",
+          "size": 5403,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-folder-wait.sh",
+          "sha256": "945443552e296ee8c53bc7cbd6e45555a80da6eab7c8941147b729dfe4dbd39e",
+          "size": 8787,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-guards-on.sh",
+          "sha256": "72342f27aa8c1eb5c8d9a760be00f0fe3596c7f669ec4b733a1d53efd0d43ebd",
+          "size": 2637,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-land-card-deadlock.sh",
+          "sha256": "038de57cf34a99f4d8b4d8fc03affaab2f22ea811d61fa3e3a7ed26eb29d4c5c",
+          "size": 4192,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-machine-settings.sh",
+          "sha256": "4515b770f06fd578a862b70c1ba910455386ebd72dbac123e0bc8080874bf293",
+          "size": 10235,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-mdaai-issue-feeder.sh",
+          "sha256": "0de51bf3d07ef2eb6ecd67d20796b1bb9bbfdf1b54bd74f7def129aefbd1c584",
+          "size": 7294,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-newhost-queue.sh",
+          "sha256": "647b7f1a33c2f570f9c7218fd3ff36275aa6307bdb4c0391928e9b56327d6d2b",
+          "size": 7222,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-owner-q.sh",
+          "sha256": "aa6f3eaca6672d70394ed6565869cc5e61ff67dab7e848e62e75ff68337333b2",
+          "size": 5499,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-queue-setup.sh",
+          "sha256": "db077d4a94cdf1903b19822c73ed7ea70dee2d5d5d03117d85d58f2d625ffa81",
+          "size": 3447,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-remind-at.sh",
+          "sha256": "05127dc03f45b61b4c495221fc129abcc97eb56980cf53edf5ca70da88c4c0e1",
+          "size": 2396,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-rm-guard.sh",
+          "sha256": "fbf1cf9527e05e9ea0bb5affeab121c8f8bf1f335d796efb81aa75b237753542",
+          "size": 2486,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-sccache-ensure.sh",
+          "sha256": "2464ebeeb3c66d4a6521f75197f325f6249cb9c56dfd81e67cb3e2786c232a07",
+          "size": 20543,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-scratch-dir.sh",
+          "sha256": "1c2a0837472fdb1de5890d30b5cf00b276b565f274b4e80a0a0facceec631be9",
+          "size": 19578,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-start-cost.sh",
+          "sha256": "dcf08fb4cf7911b5c995efadb87ac8d6b8abb888d233aca5e2920a8259081cae",
+          "size": 5687,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-work.sh",
+          "sha256": "176835843b87caaa47ae26f22f041cdf7fbf79c925d8806b73a03b62696181fc",
+          "size": 24466,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-worker-scratch-keep.sh",
+          "sha256": "d87a95024c65b9f21bf58098c560a39ebc0be401c5e8a5f813e558f66ba115d8",
+          "size": 2250,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-worker-telemetry-waitloop.sh",
+          "sha256": "d56376766d895f317c7f014f3e62ad645547d457210f61ca01a07d89e4aa63b4",
+          "size": 11233,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/test-worker-token-stop.sh",
+          "sha256": "f5c6ec6b264dea80360458b0cadc181a60286e5a5f002f12b4387876ae612a31",
+          "size": 10400,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/testfiles_gate.py",
+          "sha256": "dd012184ec1823a522d14e4f9841b2424fea965204c8510e20443acfcd8e881f",
+          "size": 13683,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-autoland-index.sh",
+          "sha256": "32e8836248053ab0262f208b4a135d02af8fab2008c79ae7e783d0e5bb0d246a",
+          "size": 5320,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-cardgate-generated.sh",
+          "sha256": "5f0309dddc788d13de520f21ff6b82b30ae84c96a2e90afd90888592fe928f35",
+          "size": 8638,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-commit-hooks.sh",
+          "sha256": "5896e690471c845a7a7c9480b79b79040b1e0fcd30ab73abe93b13b2ce99be38",
+          "size": 6432,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-cutgate-dotpath.sh",
+          "sha256": "78b4181f657d242d133e551b0e3c7c509903821893a2f1b263787778c7e7115d",
+          "size": 3222,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-disk-readers.sh",
+          "sha256": "b3a9d50f807aa4e261693f91244ff1ab334a0ca17888cf7f731c2fee56c48566",
+          "size": 7990,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-feed.sh",
+          "sha256": "442e16654c350590d04763354eb8ed4af2929ba2ffe32a70d73893d583ae2c0d",
+          "size": 15470,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-finish-base.sh",
+          "sha256": "f8fb34d30c2850e830911bab469c49c35770a04a3cc7830a5736c2a133f1ff5e",
+          "size": 3920,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-idle-wait.sh",
+          "sha256": "cc17abef86f41b2a86a0d1ad73f68fc4f7bb40db3f542902455ea23cd458a3e3",
+          "size": 13670,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-land-remove.sh",
+          "sha256": "88b58017c9de367e962078b2336a2e54274b6e1404677fe4ddb7157322b2e8a7",
+          "size": 5803,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-lockclaim.sh",
+          "sha256": "47c56ab3c9f0b16fcdc668063a50713f3255873c617b826041ddd25b36f679b2",
+          "size": 2497,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-poolcut.sh",
+          "sha256": "b6c202e5cd82dbae896e04660c106292cd88088e71ea6b44b4ffb562c515de47",
+          "size": 4245,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-repair-lane.sh",
+          "sha256": "ec62c5cf71d66666fedf824e5ba79221eef11a0231d67a5c2cb273cbd21cf559",
+          "size": 5113,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-round-abandon.sh",
+          "sha256": "47f0b557e3487160e89c412e594d2d8ebfc6e2e2953c163410bc36708f0723d3",
+          "size": 9819,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tests/test-slurm-use.sh",
+          "sha256": "6a77765a71f1540b16cb9a8e27a5045fee29069f7f071bc99997afaaf05857d9",
+          "size": 5049,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/timeout-lint",
+          "sha256": "e809f6e3b5102b6f4d9cf28b3c03ed95224ee98de5883ea178aef27caf770d76",
+          "size": 3271,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tools-list",
+          "sha256": "ec22144374bce582b345b0bb33cd5dcf27b0ce08aacfd6e464961b5cb64f9346",
+          "size": 28645,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/tree-overlap.py",
+          "sha256": "604834d0e884cc60bd058df7365bd307ca5ffb3851d720097a726e54a6babba3",
+          "size": 2259,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/treecache",
+          "sha256": "6ed5d6b3f118fd043495b83f8b853273fa50305260651851310c51e5419c3acb",
+          "size": 13677,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/ui-gate",
+          "sha256": "e4cc18ae5dc2c9f891fceea37a8f8fb5569e90d1a0e16d2b3ef40c12eac9691d",
+          "size": 10514,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/unjudged",
+          "sha256": "b13424aff5f43a8143d26f6e46df1bd82ae20eb59bba1d479bee51b23db7f1d3",
+          "size": 1158,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/wait-active",
+          "sha256": "de6114b9355a8284a639275a9cecf896d7d5dd0e3d21de618d5188eb753e89f8",
+          "size": 342,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/watchdog",
+          "sha256": "0450a18a8978c7ae04246c663e1952132f72da55cb1517bc75ddabacaed2dd64",
+          "size": 71042,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/work",
+          "sha256": "d1568eb77b0af19d8068f163c6e37f74d13c981ac8c2393069519de537078edc",
+          "size": 71384,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/worker-prompt",
+          "sha256": "e2446b9b180827764e7887549d2ef9640d2d9193ab0fffff21057c50c0ce9bc1",
+          "size": 809,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/worker-reap",
+          "sha256": "286bbc1d6ef29c7d511465f339393255e7226865142dac220b6314f649554769",
+          "size": 2160,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/worker-scratch-lib.sh",
+          "sha256": "1a2fb0223b304db8c4c0d45e0624b8ab69df3216370eca9670e83c1ff3197d4c",
+          "size": 1381,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/worker-stop",
+          "sha256": "169d0b0fb067f81e1f43be795edd7bfaac685c0ff739fff486cc1867d4c6bc45",
+          "size": 1539,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/worker_telemetry.py",
+          "sha256": "f37be4897f68e294107d8f768377de6d37feb1be60b027f41ffca93ce3fe384c",
+          "size": 81791,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/wt-clean.sh",
+          "sha256": "506601c9cb4acb1e7ba09b110e39002935a147e744d586dabf0c121a4f67e0e7",
+          "size": 3136,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/wt-inventory",
+          "sha256": "2a209b92d779388b9e01322a70c99962f02a93b2dfea23d7d654110ebe762fd4",
+          "size": 24601,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/wt-reap",
+          "sha256": "bc4bc5dfe9c5c1ce8feb366a379f3505ff788144a85c76d5c4335d12f1822c54",
+          "size": 12882,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/wt-sweep",
+          "sha256": "a2b0a1f6c2437f566ff9ef86eb4b3d5239f92100fbd9cdd0f4e70fe916d42fc5",
+          "size": 3370,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/main-ops/wtcap_lib.py",
+          "sha256": "a4a1e2717e4817ff4e6c6298d17b887e38fd583944af7035fbba80c6a92652b2",
+          "size": 16542,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/mdaai-path.sh",
+          "sha256": "e45a8c4b0f2930e15f064f70869f71f85672f06d262f3ec2172a466c8fa39c1b",
+          "size": 597,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/mode",
+          "sha256": "a87cc8a213087c802caec217af5aae27410e0383b8fa45a418e89a96abeef4da",
+          "size": 7523,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/projects",
+          "sha256": "4e5f7d34703aab602ae2651ee14ef4a886f664460af312df4f271077d22158de",
+          "size": 11021,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/q",
+          "sha256": "ea8505ebd2fab6aab68210e3de5c8a2dbae04768254857069408142171a527d3",
+          "size": 15554,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/r2_evidence.py",
+          "sha256": "277b9e9181ce660b7c9adde3c36cf2bb806bfabf08666fcf06d864cad775e5fb",
+          "size": 12504,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/shadow/env.sh",
+          "sha256": "35d4c59382eeaf71910a5c50f05c90bbb5d13f8ec5e53186a4c5dc3ad6f8d041",
+          "size": 417,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/shadow/kill",
+          "sha256": "0862f3715fc1e9d80a0ee957e6f91ed7fb056093ae32a7636deb46a3ef12e76f",
+          "size": 268,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/shadow/killall",
+          "sha256": "24ef157f51cf6ee7f58ca1ab7c048f43e9902c7b97d9f347dc553bec8329f816",
+          "size": 369,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/shadow/pkill",
+          "sha256": "edea3a7796af77725dad8d4b9eaec342adf7385e7ab592fa7b045371365a28fb",
+          "size": 364,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/shadow/sudo",
+          "sha256": "75a570e09ff593a907458d327c3979d67b11f4c8b720effc4267fd6df7ae1133",
+          "size": 606,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/state-now.py",
+          "sha256": "96dd8e70f5ec16811f3c4101d2372a4e0f225c817bcee993de2b492228aae36b",
+          "size": 31746,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/bin/worker-observe.py",
+          "sha256": "000a81ddab106aede767baa1516c5df449c0c28bdf0096513978d2568b464c13",
+          "size": 14745,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/forms/README.md",
+          "sha256": "cf5a583499093dc4649293cc03b7feaecab7a73d8812e3706887c8cab4c3a924",
+          "size": 2591,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/forms/clients/_template/CLIENT.md",
           "sha256": "c9d3e82c43d1c0d14da355c1e5a08484386a3deb1a6e7b4876b9a1233bf20aa9",
           "size": 389,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/clients/_template/COMMUNICATION.md",
+          "path": "templates/omnicle-1/forms/clients/_template/COMMUNICATION.md",
           "sha256": "071c874cc2a9b44310c397dc8585b7e739a2fa74cfba3bae993e6fcac410ae46",
           "size": 445,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/clients/_template/CONTACTS.md",
+          "path": "templates/omnicle-1/forms/clients/_template/CONTACTS.md",
           "sha256": "8be9e8c7ce79d82d0c588664017c876cb2382388879447ef48092aa6e09ff0e9",
           "size": 143,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/clients/_template/README.md",
+          "path": "templates/omnicle-1/forms/clients/_template/README.md",
           "sha256": "ceeab42f2770c1b98ab874713eaeb761e7b93efc0d4c6e42cede767e25274982",
           "size": 259,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/clients/_template/contracts/README.md",
+          "path": "templates/omnicle-1/forms/clients/_template/contracts/README.md",
           "sha256": "5d56a25a433fac5e9b9a3f8249ca619f33bed427a66755cb524477580045d424",
           "size": 231,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/code/README.md",
-          "sha256": "12b21479614c25b18186bac35ae945d6c457e4163ee146d941470d32419cac56",
-          "size": 622,
-          "role": "required"
-        },
-        {
-          "path": "templates/omnicle-1/code/REPOS.md",
-          "sha256": "95e19eeeace4275f652017dccae6c0da576762ecc63fb9a88aef2867318d12ad",
-          "size": 161,
-          "role": "required"
-        },
-        {
-          "path": "templates/omnicle-1/company/POLICIES.md",
+          "path": "templates/omnicle-1/forms/company/POLICIES.md",
           "sha256": "fc4633451096f87064e01835d635189b3fff410d095310d57ee560264d8a03f7",
           "size": 1182,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/company/PROFILE.md",
+          "path": "templates/omnicle-1/forms/company/PROFILE.md",
           "sha256": "9629d3208c84e3d4e92157fe38de5f6351e89fb9c4231dff41d769c3aad53fbc",
           "size": 450,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/company/SERVICES.md",
+          "path": "templates/omnicle-1/forms/company/SERVICES.md",
           "sha256": "c13ce094e8efd4ff4c3578a955c15dfac2f64547e6f1b78e9642f35470516d6b",
           "size": 298,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/knowledge/GLOSSARY.md",
+          "path": "templates/omnicle-1/forms/knowledge/GLOSSARY.md",
           "sha256": "63528770c347d2e7bbc8fe535dc41fcc4ddbd5d9b305e4798b1d2bc5f905ec6b",
           "size": 893,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/knowledge/STANDARDS.md",
+          "path": "templates/omnicle-1/forms/knowledge/STANDARDS.md",
           "sha256": "a008a5fe39ebd86cd23b8217d4152b293d443c208333e7c88959f2b9034f0179",
           "size": 100,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/knowledge/decisions/_template.md",
+          "path": "templates/omnicle-1/forms/knowledge/decisions/_template.md",
           "sha256": "c2290c94443cb8877b1b966b2ab5017979721389ed581b8917c4119bd2d0cfd3",
           "size": 255,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/owner/CORRECTIONS.md",
-          "sha256": "3f798a11b1defd4090bc41f499874064929fd10080a4031d2b2222e9a85f8402",
-          "size": 349,
-          "role": "required"
-        },
-        {
-          "path": "templates/omnicle-1/owner/PROMISES.md",
-          "sha256": "0d7f9bf77923285c645f4ef85665ac3d0711f71b0223b39346dbccf39a5db0b4",
-          "size": 303,
-          "role": "required"
-        },
-        {
-          "path": "templates/omnicle-1/owner/WAITING.md",
-          "sha256": "9f54f60b0adc84050770befc1819bcefa3b6c88c55a96547d3ac82d3fa2b571e",
-          "size": 314,
-          "role": "required"
-        },
-        {
-          "path": "templates/omnicle-1/owner/orders/INDEX.md",
-          "sha256": "1037da0b38c43ff3074e1e3bfacb4c6427ee942766e470936090fe7752632dba",
-          "size": 376,
-          "role": "required"
-        },
-        {
-          "path": "templates/omnicle-1/owner/orders/_template.md",
-          "sha256": "30cdf9603098ce6be6e47e7dad08588d009c8e4e5c1296cec0e51652d5c9fa8b",
-          "size": 330,
-          "role": "required"
-        },
-        {
-          "path": "templates/omnicle-1/people/_template/PERSON.md",
+          "path": "templates/omnicle-1/forms/people/_template/PERSON.md",
           "sha256": "64e48160e76416700bb1f6c8a818f330906e5432937a18e8a1436e738e0be86c",
           "size": 579,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/people/_template/README.md",
+          "path": "templates/omnicle-1/forms/people/_template/README.md",
           "sha256": "070e8bae4f06867c771f4d591b40da2f284326f3c663b0d466d4fe804e01597f",
           "size": 310,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/DATA-SAFETY.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/DATA-SAFETY.md",
           "sha256": "6c18d37d5391a74c2a944796194ce73dc9e54f0cbdb9570bddf8b6ceac9e48c4",
           "size": 1476,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/FORMATS.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/FORMATS.md",
           "sha256": "8261ecebce33130428be2751f47e646d074ca578f0de74c3c3c52983bfb53040",
           "size": 1281,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/GLOSSARY.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/GLOSSARY.md",
           "sha256": "750e3a9e0a84547c55ab0f9242fbb79321a15b928558a50aa1286174dca20e55",
           "size": 4294,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/LIFECYCLE.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/LIFECYCLE.md",
           "sha256": "18138237f11c069537299f78e8c8e17900b2b3547a289a806d8a64204fb0e89d",
           "size": 2608,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/README.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/README.md",
           "sha256": "ccc5b7583414a5d4ff20d171d159a9ca30458949cb58d37acfc8f1ed28e63b3c",
           "size": 2310,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/RED-LINES.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/RED-LINES.md",
           "sha256": "d8fb08b040eccca1ba74e818215e4b55ccbc7ca263b5feebc44e70f253bb8fae",
           "size": 793,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/STANDING.add.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/STANDING.add.md",
           "sha256": "dc7c68bff79a49e8d2c6b94fe37527a547c3572d8b830359397df3771d81f903",
           "size": 770,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/overlay/company/SERVICES.geodesy.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/overlay/company/SERVICES.geodesy.md",
           "sha256": "af6b02b327fb001c9f74a457fbff4d53b91233af91892f25cd04a837e5b2a98f",
           "size": 1245,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/overlay/knowledge/STANDARDS.geodesy.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/overlay/knowledge/STANDARDS.geodesy.md",
           "sha256": "f7e901694b79e0aa758f242794f6d74668b5f72bcd45b1d13b715f1175a5b467",
           "size": 681,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/AGENTS.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/overlay/projects/_template/AGENTS.md",
           "sha256": "2fd76f4b79100c3db55e53a8252fb941724b2e7983bb7ebfde18cf01827cb038",
           "size": 631,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/SURVEY.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/overlay/projects/_template/SURVEY.md",
           "sha256": "37b3df596386baf23d2c379cc4dd31116062c754812172531760d3a6bd262d98",
           "size": 800,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/data/processed/STEPS.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/overlay/projects/_template/data/processed/STEPS.md",
           "sha256": "39332b99e60722709b7f82c2827124b0c8ebae5d4808bc2d9d478c8c05ebfba2",
           "size": 217,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/field/FIELD-LOG.template.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/overlay/projects/_template/field/FIELD-LOG.template.md",
           "sha256": "e685ed32bdaf3bfbc067257ac2153eb8341cb341224401054a5e8a964d47d4be",
           "size": 497,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/profiles/geodesy/overlay/projects/_template/qa/ACCURACY-REPORT.template.md",
+          "path": "templates/omnicle-1/forms/profiles/geodesy/overlay/projects/_template/qa/ACCURACY-REPORT.template.md",
           "sha256": "5111fc5d15ef683d9264cf34932127bc22796c037ccb7e165ae12efa20b971c8",
           "size": 737,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/DELIVERABLES.md",
+          "path": "templates/omnicle-1/forms/projects/_template/DELIVERABLES.md",
           "sha256": "0bc15a046dce250c8c8c4b3817fdca33a798ce9826006e6e03a2eff582a2e55f",
           "size": 150,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/MILESTONES.md",
+          "path": "templates/omnicle-1/forms/projects/_template/MILESTONES.md",
           "sha256": "b04fe450ef518f3611da5a831b4771766344daeff8869313d23b0bc50167c074",
           "size": 107,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/PROJECT.md",
+          "path": "templates/omnicle-1/forms/projects/_template/PROJECT.md",
           "sha256": "0f6a0fa3046494a68a3d843cefa0c9866c575da863a2eb629e5b4b00870fb28e",
           "size": 528,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/README.md",
+          "path": "templates/omnicle-1/forms/projects/_template/README.md",
           "sha256": "0cbefeba18c4d4d9c438f271a4e6ac2f80f391c12589567b67088b1fba184c57",
           "size": 1098,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/SCOPE.md",
+          "path": "templates/omnicle-1/forms/projects/_template/SCOPE.md",
           "sha256": "e67471d8bbf6c3f05caf109027c25a948e714c623415b688159a9274d050995a",
           "size": 176,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/data/processed/README.md",
+          "path": "templates/omnicle-1/forms/projects/_template/data/processed/README.md",
           "sha256": "f4ba8ba1cfcee24b2ac1ba1e62667f2a4f35b3ccedaff7b1a841b5b2fc339514",
           "size": 217,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/data/raw/README.md",
+          "path": "templates/omnicle-1/forms/projects/_template/data/raw/README.md",
           "sha256": "6b8bccc7176f00d775a6d2d4dd0fb0fc49af827a604610929458b8d3d50a5a68",
           "size": 347,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/deliverables/README.md",
+          "path": "templates/omnicle-1/forms/projects/_template/deliverables/README.md",
           "sha256": "9a2d3e8110d38afce708e9157afa66597496d21a086a900ffa64a6074d195b0c",
           "size": 146,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/field/README.md",
+          "path": "templates/omnicle-1/forms/projects/_template/field/README.md",
           "sha256": "da0322e26a04ffa3609cc6d32fffd41813b49469ee1febaf02285fb0984af96d",
           "size": 219,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/invoicing/README.md",
+          "path": "templates/omnicle-1/forms/projects/_template/invoicing/README.md",
           "sha256": "b830a5c57ce709a0261059be7dcb0a6cb15a94dec63d9df01fb0f267cbdb6393",
           "size": 228,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/projects/_template/qa/README.md",
+          "path": "templates/omnicle-1/forms/projects/_template/qa/README.md",
           "sha256": "fd2aec9238c23c5ecbf9054f7b81fa9a8d5ac561239a104a2e5850d53842b38c",
           "size": 236,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/cards/LEDGER.tsv",
-          "sha256": "06d50fb7ff91f77caac15e0e5b26dee3848941784e14a94da16678b50d9c480f",
-          "size": 31,
+          "path": "templates/omnicle-1/ops/autoland/tla/FastRoad.tla",
+          "sha256": "cf8940095dd615dfe246fc0db63bdbbbf621c1f6217e93e6f4fc3150aaebd10d",
+          "size": 9826,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/cards/README.md",
-          "sha256": "eaf4ea1c1d8d647c470af4da476328b2ba3846a4e551231ef77be0da8396d9e2",
-          "size": 356,
+          "path": "templates/omnicle-1/ops/autoland/tla/GroupSearch.tla",
+          "sha256": "e0b14a2f18243176acbb7d56ddbd7fd6300152cef9b4764285f63c62979dfa4b",
+          "size": 7392,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/cards/_template.md",
-          "sha256": "88a0262a127e3cf064a58f9312c0de7e9ae15f529d8dd6288690fe08c1f004a7",
-          "size": 543,
+          "path": "templates/omnicle-1/ops/autoland/tla/JudgeBeside.tla",
+          "sha256": "b490b7a4a3df8c797073ffc770519295bef02bbd99b0ed40fe6454ce84f627f1",
+          "size": 4580,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/main/HANDOVER.md",
-          "sha256": "a4a9cc17d519076beeaee6d90e1d2119ed17312f6c70c7779496309bbb2f736b",
-          "size": 376,
+          "path": "templates/omnicle-1/ops/autoland/tla/check.sh",
+          "sha256": "ff1534d06f4dce8cc77f56b547f7ad393605ce574fd520abbb327659836fd344",
+          "size": 3384,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/main/JOURNAL.md",
-          "sha256": "39589db304533d481897d4ca1b32fd1856f1214e6a8de97b0f51653783fa4c9f",
-          "size": 109,
+          "path": "templates/omnicle-1/ops/bundle/tla/BundleShip.cfg",
+          "sha256": "d7c45ebbd014e17c076e769fe4d87b68fdd6d3ce966b4c5506c4bd64f8db9d47",
+          "size": 287,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/main/NOW.md",
-          "sha256": "35099ca968a3549870cd754e2ceae1ad9efd38d1d7807ac3da79df2265cff392",
-          "size": 288,
+          "path": "templates/omnicle-1/ops/bundle/tla/BundleShip.tla",
+          "sha256": "bacddb2d1976d6f50a5182700cb86e3dcbfdd163c0ec78a439bfac152677b74b",
+          "size": 13056,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/main/QUEUE.md",
-          "sha256": "b4a045a16627f53b70808af32cdf865bcc3279d63a8fa94f1349450e8534e1d8",
-          "size": 251,
+          "path": "templates/omnicle-1/ops/bundle/tla/BundleShip_AppsOlderMarker.cfg",
+          "sha256": "dae2ef22dc7cc23e2e56c9f19b056830f8514da18b663aea695d79b21758cd39",
+          "size": 315,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/main/README.md",
-          "sha256": "f8e689ae44a7fa03a31515080143a6784aaf6ca62ca7e9d46fdd822a968dc71d",
+          "path": "templates/omnicle-1/ops/bundle/tla/BundleShip_LedgerDrop.cfg",
+          "sha256": "556cb9bc325635a49fa817fcd60c649357ff366b4d8b3564579d2f86f76eab68",
+          "size": 223,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/bundle/tla/BundleShip_PushNoGreen.cfg",
+          "sha256": "6eef024e98fdffc662d6a5e1cdccf17456ccf5a9b8b7392b94b123e5313716ab",
+          "size": 223,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/bundle/tla/BundleShip_ShipWhileRed.cfg",
+          "sha256": "e63f616cad23ec1adf44178fa4b3e22bf186568690d9b63d80eef73d1bebb76d",
+          "size": 223,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/bundle/tla/BundleShip_UnlockBeforeDeploy.cfg",
+          "sha256": "95d1395eaacca4db6418ecb4de09afcdf55275acd0bc512495bf4baca12ec22c",
+          "size": 318,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/bundle/tla/check.sh",
+          "sha256": "2e98732d490076b65537a0ea8fc3a3ff7003624177a502eb44156416016ae858",
+          "size": 1543,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/fair-yield/tla/ThreadDoor.tla",
+          "sha256": "73c53d759a3d3cab54d366b67cf7ae7a89b3321694a7cb469e8ae4fac7846d28",
+          "size": 3782,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/fair-yield/tla/check.sh",
+          "sha256": "0e6a941b6b98c582c1b43a557ceaf4bc350fb34109166c867ad7e823d3376c30",
+          "size": 1437,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/fmt/format.sh",
+          "sha256": "731ca9f3932eb9062beca2480a94f319658790709c1284b4c166dbcdc7d05bed",
+          "size": 3799,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/git-hooks/commit-msg",
+          "sha256": "3501c2f7e66a9261201c6c5d98bbb1c1cacda493aed1bded4e751f7c886b0295",
+          "size": 2159,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/git-hooks/post-commit",
+          "sha256": "bdb831c66f72c83a31561f1382d5c24ddcca6769c652b58ca74f6ef8ae2a9fbe",
+          "size": 741,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/git-hooks/pre-commit",
+          "sha256": "30c84a8cbeedd16d32969ea7483f159c5db9786dd0a430d77951d1e18ba76da9",
+          "size": 2519,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/git-hooks/pre-push",
+          "sha256": "85a3728ab22bfa3f70f658d81221a9d58d18498658f67356f680b175779eedd6",
+          "size": 2016,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/keeper/install.sh",
+          "sha256": "d4c192f0342de0d3fe60021b2f2ee5ee32103d97407a18972d41e563866bd01a",
+          "size": 507,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/keeper/mdaai-main.service",
+          "sha256": "a383ae61d1e0814dd3f4fa1dbd186206e6722dd785a3b91c64296d2c88131599",
+          "size": 221,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/keeper/mdaai-main.timer",
+          "sha256": "b7548d1901eb1eb28f0903ba049b803be4a89d18c509c886a4df744625ca9ac3",
+          "size": 135,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/RUNBOOK.md",
+          "sha256": "8772ca186592d9a14e75d59dd5a273162bdb205e76d64890023f6b9fd5fbf75b",
+          "size": 5222,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/add-machine",
+          "sha256": "551a18c9ca20c992e4f285622f5f0ed1bdc930b35d9c49160ce0cc62876305d8",
+          "size": 54310,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/bootstrap.sh",
+          "sha256": "cee57bb379644a6fa1556c9df3cf16dd5db1ea3217d8160104cd3c293b58dacc",
+          "size": 6557,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/places",
+          "sha256": "eeb74ebd03edf89fbc9d8f5d2aab218238a6c94dbeac4fef0a726827e881f9e5",
+          "size": 27780,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/Dockerfile",
+          "sha256": "987610481eadf0e92165452bb97be323981e303b8d5474b553c95da8a6f28f3d",
+          "size": 56,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/askdisk.sh",
+          "sha256": "7ecc0b3836f964c9187ab7009633a7c3c3aa3d10aa05a71bff86a05e34045dec",
+          "size": 3115,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/boot.ipxe.tmpl",
+          "sha256": "ccc0430953612574ffd28c77dfdf9293a3a8b8edecc83cd31ec75b288c6fea66",
+          "size": 508,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/disks.py",
+          "sha256": "f10d3f1ed5c96f080888d0d12754bc2ed9dc2f4ec272c6057f69fb51f171574c",
+          "size": 1934,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/dnsmasq.conf.tmpl",
+          "sha256": "f07f14e06961a55021a9ba06ad156908065150296c47ddabf73bcbf4e94b808b",
+          "size": 672,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/fill.py",
+          "sha256": "2b40a779c2e94f7b9dc8dd83e3193139545c9177951e4664128a62df87407984",
+          "size": 593,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/late.sh",
+          "sha256": "137bef70cf8eba480f23372d99956946b4f2fd31565605eac0718f24dcefdc97",
+          "size": 1179,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/menu.ipxe",
+          "sha256": "aa5ce78b31da935450b09919fd237b41c025fb0f33c174e8443dfc4915505f00",
+          "size": 367,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/preseed.cfg.tmpl",
+          "sha256": "635dd64205110cc57361089cf0425f1c249b9510cd731267f5385c5f37baf35d",
+          "size": 2544,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/pxe_http.py",
+          "sha256": "1e4160a9c27d6408d33081ae519e45eccac5a77c96a43bb704a831008a0b1c77",
+          "size": 2897,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/pxe/setup.sh",
+          "sha256": "e6f684d2150c43e1fa73aae62925731800b9ebecf2803648c42957053f5203b2",
+          "size": 3974,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/newhost/settings.example.toml",
+          "sha256": "1ad614285f528aa38de08d1c9a47cdabb8038e981f192a72ba93c78cfbb38a9a",
+          "size": 2309,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/packs.json",
+          "sha256": "6ee2204588c0200d4fa9001e595496d8bf2efffea983c5b03eb92969784ba83b",
+          "size": 346,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/README.md",
+          "sha256": "3c7b40eea6804a2c134bf71d4df74f9dc8e20d31b163c8630d5fbd510346976c",
+          "size": 4556,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/cgroup.conf",
+          "sha256": "bdc4f040291f26d66af9da008335cf2ac97fa90e15eb451375aa6ae522b4a3e5",
+          "size": 261,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/job-epilog",
+          "sha256": "57b159f2bd1647c48ef6f70a91b7342c8233f3939f10f73cc148c661eb2febc3",
+          "size": 769,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/job-prolog",
+          "sha256": "208bdb3466c9172184e346b05146560366dabb3bcdd11b781d6e0bad59c01bc2",
+          "size": 796,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/lan.conf",
+          "sha256": "5eca8cce7400e240a59297b350dc94f5ca8131a335c19802c433aa873dccccc6",
+          "size": 108,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/slurm-run",
+          "sha256": "e06a3c5566da13c1b0dc8f2acb7b76f26562709ca5473bbd93e80cceea905a69",
+          "size": 5654,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/slurm-setup",
+          "sha256": "96bff23bf14763289a323a1b24ef96b43e291d86074c58575a3d9a6162573463",
+          "size": 5309,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/slurm-size",
+          "sha256": "1aac5ae68e75f87f2f44caa02d060fbb83286566036cab82c6b27d672e7312bc",
+          "size": 1296,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/slurm.conf",
+          "sha256": "88ceba2dd16a3915dbaf171c4205bef22281e334e938725ee93d6e0190f3be49",
+          "size": 2712,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/slurmctld-small.conf",
+          "sha256": "1e46adce375ca5bb5ff955a29b08a60d740414c04c87dbfedaa450e54a1070ee",
+          "size": 604,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/slurm/srun-lan",
+          "sha256": "770cd6c45fb38ac1094758b3cede84faf01eaed8f85c5aa54a7c26cd1a7099d4",
+          "size": 285,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-analyst.service",
+          "sha256": "d363e443166627cf40ea7ad93fea6f2ce8424bb86e1c1147b106e83b48f0c60a",
+          "size": 220,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-analyst.timer",
+          "sha256": "15d77623522c1e2c80d788b603888ecd81ba57f013ce58c699767481452f00b7",
+          "size": 227,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-autoland-dead.service",
+          "sha256": "bec43120855eb7f4c4f2c4199f95bd772e6815c6a5a4f974ec55c55cd6c7cb76",
+          "size": 254,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-brief-ready.service",
+          "sha256": "7990bed61adf65177e81eccfac800031d884d481b587ed3f05838b5c58860ad0",
+          "size": 438,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-cardtools.socket",
+          "sha256": "1f159b1036dc8be4deb39d394a952fc852ad8cafa096ce67a159f4f940f95f1e",
+          "size": 212,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-cardtools@.service",
+          "sha256": "cd1b1cdbbd83b050e1fdccf243ae75219de6548b36544299f63fa9ce7683919b",
+          "size": 228,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-ci-scaler.service",
+          "sha256": "cfb816a69266ed8a5ad44ba99a33a41ed45b586d4caafcb30f0298c11648484b",
+          "size": 605,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-ci-tools-alarm.service",
+          "sha256": "c03317f7caf0a9d1d15d81394da916176c42b9d6d13048c19ee5b07ff5ef3d47",
+          "size": 128,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-ci-tools-alarm.timer",
+          "sha256": "0c600b8eeb23bf39844d60441e41e6f0ce1871c04c78a4abefe252f2d7e3d2db",
+          "size": 140,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-crunch-check.service",
+          "sha256": "f181594c44e26500acef99b53bfceb503a5c833c5447f6b7134b9a162449a417",
+          "size": 232,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-crunch-check.timer",
+          "sha256": "2dd6d5747711bb943e2a14dde2f614783e721eead3bac524129549613b7b8059",
+          "size": 146,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-daily-ci.service",
+          "sha256": "815f2104b17a17ee619322cdbcce50018b177c216a6dfa8332073a527244e481",
+          "size": 966,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-daily-ci.timer",
+          "sha256": "a533d251358abfe1422a858c81eee4bb3ebfb08d3354205172deb57d85f59f50",
+          "size": 168,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-dep-launch.service",
+          "sha256": "277bc245aeccfe8f38c1af132317454d1ad4060a561b52ed1303bdb10a28b96e",
+          "size": 199,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-dep-launch.timer",
+          "sha256": "cb307ba2ac7d817892d925a75f08d33c3dacb78198ea99733aa47ed76ac74122",
+          "size": 173,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-folder-wait.service",
+          "sha256": "b1a3c64b3dcafec6a87b83a59146f3df1a831f1bb74d17f005314f9ed2af9a2c",
+          "size": 272,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-folder-wait.timer",
+          "sha256": "1fc50c9c7fca937b5dd7f8269bfb7e97171d4b18bc0cfbdbcf247505356ad7f4",
+          "size": 144,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-gc-handover.service",
+          "sha256": "ac29dc6d2d68e1a9b0c51d9401a857a224e4dc5e4dbe49b044ab6c382e6685f8",
+          "size": 169,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-gc-handover.timer",
+          "sha256": "a5bf4951c919e92a92fa3e88585fe61f0edf5abc5be894c8e1996cdd30072dd7",
+          "size": 155,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-hold-check.service",
+          "sha256": "f3c440fbc7cf898b5b384bcb0b0223967882ca877853c4444ad1ddc650e51ae2",
+          "size": 225,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-hold-check.timer",
+          "sha256": "f5dcf118717d49c60f7a1d07739cee0751fcbbcb146fbd584a713870b342995f",
+          "size": 223,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-idle-wait-watch.service",
+          "sha256": "35cf4cc76efc8d54d9cbe0500da6009662ff2e3d249b5f47ba9eb62afab581d7",
+          "size": 167,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-idle-wait-watch.timer",
+          "sha256": "27ee02902ebb4b74a314a34f028d419761a82cb86436346b8272da5340819774",
+          "size": 139,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-idle-wait.service",
+          "sha256": "0fa48d49a37d3b091fa6bd8ea3423efbdbf7eddfd58dd50dd4714bca34caeb9a",
+          "size": 158,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-idle-wait.timer",
+          "sha256": "a082a355ffea036b6fdf6ff135bd5c5a38ee4945c8dfbf08b2a5574e4bf5728d",
+          "size": 138,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-io-log.service",
+          "sha256": "550a9bca1bb56fe5f5c7fc01ffa98ad289d8f46d9dc81a5978bad4bd1e0515ce",
           "size": 365,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/programs/_template.md",
-          "sha256": "8a91cdb251bc887570e181a153546cc4576e17f440fbd2486daa14e292e0602e",
-          "size": 250,
+          "path": "templates/omnicle-1/ops/systemd/mdaai-issue-feeder.service",
+          "sha256": "46c86325397d05b57757259d121872457c8694edfb294a1675e8356350afa50b",
+          "size": 136,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/registry/REGISTRY.md",
-          "sha256": "2ed9d98810402f8ba7b9ff739a9b42188680d5a35a73e1729694246fc1d20e03",
-          "size": 871,
+          "path": "templates/omnicle-1/ops/systemd/mdaai-issue-feeder.timer",
+          "sha256": "9c53d81c567f88be58ac19ab732fb66f7b3a8ae35259c314b2331b9ae428f4c1",
+          "size": 146,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/rules/FACTORY.md",
-          "sha256": "e32d2b4dbdbef5f4ee4af912acdb458c36a9ba28830bbc2c414835e23315d9db",
-          "size": 2192,
+          "path": "templates/omnicle-1/ops/systemd/mdaai-lander.service",
+          "sha256": "c19da129a0ea66d5125813d0303df75cf03e7706db1b09ef60a5835f4b8a0128",
+          "size": 173,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/rules/IMPROVEMENTS.md",
-          "sha256": "07d17ae4c47e3282aa7242a2701977f2eba4351dd4f2793769b75523a33fb518",
-          "size": 498,
+          "path": "templates/omnicle-1/ops/systemd/mdaai-lander.timer",
+          "sha256": "5b8403b431763f982e6573dcf041762f4654daa529ebf6b213395dce4bdcf639",
+          "size": 156,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/rules/LESSONS.md",
-          "sha256": "59d3a70abc632945f8efc39ec05b36ab127fcbe4c1430a56b0e8ec48bbe87608",
-          "size": 234,
+          "path": "templates/omnicle-1/ops/systemd/mdaai-machines-ready.service",
+          "sha256": "a0cea9cf85e289a7116a63d3117cffb6e24448725b1574d357b6d8eec8e183fb",
+          "size": 192,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/rules/LIMITS.md",
-          "sha256": "83ea7e4d255241f98312195a92854099470732895a3a5980242b9fb046250167",
-          "size": 973,
+          "path": "templates/omnicle-1/ops/systemd/mdaai-machines-ready.timer",
+          "sha256": "448b16452105e0dbda8ed84a13f2462d3cf597b08f4331b3df9e0f918803d46a",
+          "size": 140,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/rules/MISTAKES.md",
-          "sha256": "a480bb59f0581c9f760646b384e0a22dc01301680f8ea40c9f68939d1962e4ba",
-          "size": 401,
+          "path": "templates/omnicle-1/ops/systemd/mdaai-speed-params.service",
+          "sha256": "5c015ff076b7303f6c17acfba6ed4403159ca03538f2b04cc77e5b67f57f6767",
+          "size": 463,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/rules/MODE",
-          "sha256": "629c29cc1fa2ad4a670580ef5ac69edf7906a8c10c57830dbfdd191cd9049e4a",
+          "path": "templates/omnicle-1/ops/systemd/mdaai-speed-params.timer",
+          "sha256": "82e603169c2af9048cacc378f749d74b6c631cad5775035ae58c110783d2964f",
+          "size": 163,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-stopped-cards.service",
+          "sha256": "c7c86a71a18d863a7f9118fa363d68e6743b5523bc7e6b59b8e9d39a153759e6",
+          "size": 261,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-stopped-cards.timer",
+          "sha256": "6a7ba0b068ff4c69a8557dee425f055416f81922d8d1b2e264190e604cb574a7",
+          "size": 130,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-tools-list.service",
+          "sha256": "2451b00459f4100a57cad27d6a289fefb770aef2c75fccb5b81d2e05ffb87fc0",
+          "size": 421,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/ops/systemd/mdaai-tools-list.timer",
+          "sha256": "641315bacb74e94e80d5b0db21f7fd5623d2ffde3f13b0d78d86429c6947a632",
+          "size": 215,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/scripts/format.sh",
+          "sha256": "48dbc016c07acb196c8f55ee72dca85df89311d7f090ffab3bf29cf9c95400cc",
+          "size": 4077,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/setup.example.toml",
+          "sha256": "f77eb4db9a6e9fd712796bacd0651f246570c8ced362c21a82b0beb01599bdad",
+          "size": 5895,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/setup/KNOWN.md",
+          "sha256": "c743be6d1b9705a29f69d3a2b7b6030025e04efaf2fed2f1b698bce5890df6dc",
+          "size": 5301,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/setup/WIZARD-WINDOWS.md",
+          "sha256": "a892f5d4a66c747dfc87e00ee6eb5b34b53605a529d50dc983b8807745f396e0",
+          "size": 7962,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/setup/WIZARD.md",
+          "sha256": "6bc0cb93ea450fcd9532a57760b611de83d44716fa7f57194b7d1735111f7f4a",
+          "size": 15897,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/setup/hooks.tsv",
+          "sha256": "7def67df1f26a1d568bf248783f17553cbb867bfd9a71845d1247766f7a72e81",
+          "size": 6659,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/setup/mdaai-setup",
+          "sha256": "93564cb1148405b109a3327f2e2b637b1c26c900abdc5ea29eec8d67a0a4fcc1",
+          "size": 51877,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/setup/timers.tsv",
+          "sha256": "1450c64cf98c879879f074df7a1607ff4e2adb8fc183fba3f2468e61883edbf4",
+          "size": 564,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/GOVERNANCE.md",
+          "sha256": "16129733b33e9b3b17792c7483d23d155a5f868c71bb7d9eee8d6a3fd0a5fc1d",
+          "size": 275,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/ISSUE-REPOS.tsv",
+          "sha256": "efcb2aeabaff998cb9798f343004a97826bde10b096e0c77f5f0f65f8fdc4a2e",
           "size": 30,
           "role": "required"
         },
         {
+          "path": "templates/omnicle-1/state/fleet/REGISTRY.md",
+          "sha256": "5a4ecf432c4ad729610eac7f80ec11e07f5a2954604368d47968bef36f152520",
+          "size": 80,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/packs/INDEX.tsv",
+          "sha256": "4ebf0b27c4204bd613da56af834c3340e37917fae588ecc692b016be489baa62",
+          "size": 1768,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/packs/cards-lanes.md",
+          "sha256": "1fb4ce29b3e3ac056818f727b8cb9cfededaf5bf1678110d9dd94472aa978a37",
+          "size": 4786,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/packs/handover-context.md",
+          "sha256": "ff5bd13281dd0e882c55b698259f9619a8d9c2e776c58eefeae0a349b153aa5a",
+          "size": 3066,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/packs/machines-cleanup.md",
+          "sha256": "2cf26cd6defd63c1fac6542c936fab32c4abc36fa84cd2a234fe70a2e0808fd7",
+          "size": 2611,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/packs/mistakes.md",
+          "sha256": "08c3893bd6397e13d184b07e037f07bf329da4047a65c2bf2cecb2219dc10a09",
+          "size": 4275,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/packs/models-budgets.md",
+          "sha256": "13b1aee11f63359d0bafcaefd286e0b2bfe558195ac3bbafcba0eab007750052",
+          "size": 2629,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/packs/public-release.md",
+          "sha256": "16cc6ef4acc6a53e75fd2df41ccfe671d1bbe1212233305849d85d3f5aa25159",
+          "size": 2482,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/packs/testing.md",
+          "sha256": "bb2e2375c3c94c2980083236fe4495c938b3b49704cbd00fc60ed21b282eb616",
+          "size": 3516,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/packs/web-deploy.md",
+          "sha256": "b6b309b02e26566a61c13d5e92c36751e0488614308edb08816c8c98d3f117cf",
+          "size": 3025,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/ADMIT.json",
+          "sha256": "97cb42bde140af11b5abf0c6c3525f3c995dcf1a3f49df3da3e961e9aae320be",
+          "size": 493,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/ADVISOR.md",
+          "sha256": "07b0cf13baed0aeae06a2f8a6e75a0bada555c78f94ce0b52cef4779222031ec",
+          "size": 1018,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/ANALYST",
+          "sha256": "ab94f8b662d6ff04341af3269dd5376e22c269d6d7e3664c3b9bf02c1e04d0d7",
+          "size": 1936,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/APP-DEV-STANDARD.md",
+          "sha256": "16a9be5c8e8ce5dfa48f8fead42da41ee26a352e1e8b3c9ef7a04c438dbd602c",
+          "size": 2577,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/BOOT.md",
+          "sha256": "e08cb1b1dbf2bc9e29238d0e3855d8c679f8464767ee3aa30e8567d2f5efc92c",
+          "size": 2525,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/CARD-CONTRACT.md",
+          "sha256": "4de27270294159597afd531730742e3b0e9bdb2ef7cfb94225ac6c2686795beb",
+          "size": 4512,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/CARD-LANES.tsv",
+          "sha256": "e0fee4e3a7ca1d1b71b184516602a4bebc9e87675eed4e3385e6ec522368f2aa",
+          "size": 260,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/CI-CAPACITY",
+          "sha256": "6ed976fa613b0c3e26b59740a966e68ee6aea6c57cdac136d7a51b8bff84dec8",
+          "size": 551,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/CI-EXCEPTIONS.tsv",
+          "sha256": "e0c7c550d9af4b518c40978bdcbcf3a53e1f16ebcf26255b71b52fb2cebae4c1",
+          "size": 250,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/CI-PART-INPUTS.tsv",
+          "sha256": "b4e3a121b2610d1a8e8944bf9c966e21e9187a518bb54706cd246925023b3ed5",
+          "size": 600,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/CI-PART-REUSE",
+          "sha256": "b6ac5bc39377e44ee783dff946f6703a994f5eb31a438e69dc0735b40060d2e8",
+          "size": 3,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/CI-RUNNERS",
+          "sha256": "e9425cfe043939723d7c5c905caffb1896c39227d920284ce98668703d21c8aa",
+          "size": 1147,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/CRUNCH",
+          "sha256": "05104902f482df459538cd9284f84eaadecd4d3a3aeb366e8c0c599f0bc134b1",
+          "size": 666,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/DOC-STANDARD.md",
+          "sha256": "77df3da527724c1f3367d4b4c7ce9413474e4b46c4290d0c58b06e294eaee1c6",
+          "size": 1774,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/FACTORY.md",
+          "sha256": "0e53a6b49d7b24277b5c418853394394a4f2eb1f85a06d060facfe18ffade41f",
+          "size": 1763,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/FLOW-STRICT-PATHS",
+          "sha256": "6d93fd9e5ab4628a66fefa565ceddd2e427cce1cf7a4f7d3fe85e4e39e5740f3",
+          "size": 1371,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/FLOW-TARGETS",
+          "sha256": "21183e9ac46c0156399d8143ffc60672b5a5b8fe74b294225f5dba5e49477335",
+          "size": 261,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/FLOW.tsv",
+          "sha256": "6a14b726023c8a13b539480ea36d6a268daa0ee6f11e9ab8971250176f590ecd",
+          "size": 961,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/GC-PLAYWRIGHT-PINS",
+          "sha256": "9064593b82840dfd0e2f5ab18c6217b8e23a0e7fa54317288e3940aada3a13d8",
+          "size": 248,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/GC.tsv",
+          "sha256": "8b2f56791a958fc84f6669cdf36fbb83a9ddbe5b507e6a33f1832e06b9a804d6",
+          "size": 921,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/GENERATED-FILES.tsv",
+          "sha256": "9177ffbf265ab272472f409806428d35a2aaa0bdfd8be416353cbfbfcff8fc49",
+          "size": 921,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/HEAVY-LOCK-CAP",
+          "sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+          "size": 2,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/HHS-CASES.tsv",
+          "sha256": "66a9ec746c936b186c7d8a32bead1afc5fe7d2ae8cf4c8e510a01b9dd4be0ca6",
+          "size": 578,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/JUDGE-TIERS.tsv",
+          "sha256": "3f01acdb162b824315c068df92647d062a56bb6217c5ed7a5dce2e2eb30ed5c1",
+          "size": 713,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/LADDER.md",
+          "sha256": "0cb09bd045d821d7aed566439d32f4ccab30cd95182f5179bfe97a2724b6692d",
+          "size": 1138,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/LESSONS.md",
+          "sha256": "6ee4e31480a9f8357c93a2635bfe43de82013862d0871ce1aeef99e60f43d72d",
+          "size": 8214,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/MACHINE-TOOLS.tsv",
+          "sha256": "1740b7c4ec6065872b2b57eff9d53a804c37f3ef8d6a3095ac4473d14e45bb22",
+          "size": 640,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/MACHINES.md",
+          "sha256": "421fde8d95540f9102de32ec45d3a84399715ac4cd15136a6a670e32a35c30d4",
+          "size": 2368,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/MAIN-FG-60S.md",
+          "sha256": "812d9b66b44848ec088a435b655e8a9c169cb9b99383e7480a47dac0be11c80f",
+          "size": 657,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/METHOD-HEADER.md",
+          "sha256": "1e89c92a890f1326a126f43495c60437ab5d73860141f7ebec8c4fcb0f91a1e3",
+          "size": 2455,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/MODE",
+          "sha256": "49cd75f6a4fcb2986f17a752b8acb6176d447a48c64a7317f4620b717f8541f1",
+          "size": 529,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/MODES.json",
+          "sha256": "baebad916e3eca34a750421f74f6ec42d2019b74a9c80f0d3229089163a892cc",
+          "size": 657,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/NIGHT-MODE.md",
+          "sha256": "b0b6b7d884e926829a384ea6f0ebdfc3f6e0b46232e749f8e0c26c858f503297",
+          "size": 2468,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/OWNCHECK-LINKS",
+          "sha256": "98eb983016eae1d8115251b76a4933a88a282c1aae725915fd04b651cdcb2443",
+          "size": 1071,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/OWNCHECK-SETUP.tsv",
+          "sha256": "9ffdca41203556f78f04476b00cbcd483c81c80b513cc4d13354477cdf2c5752",
+          "size": 233,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/PAUSED-UNITS.tsv",
+          "sha256": "330af4b40dac4b553f05bdecb741ad4a1edd76f2e54d410a32b5190ac58943cd",
+          "size": 193,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/PREJOIN",
+          "sha256": "fbd31f41509e4deb9c473b6810110a64243439a5292f0c52fd1e1343a33f3e53",
+          "size": 282,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/PROCESS-IMPROVEMENTS.md",
+          "sha256": "58bc06f7f86f5cab37e82a8ee1cc3de87b00ed289710573ef255a3c1233e6a38",
+          "size": 164,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/PROGRESS",
+          "sha256": "a7d4248fac9dc68e1a4a3923093f725f1b6b6803ca1de377e3f06c45044bc7ba",
+          "size": 619,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/PROJECT-PRIORITY",
+          "sha256": "5a0d68457eff5e53cfce9a055051b073968174a96a69b88b53aadd2f9a412593",
+          "size": 330,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/PROJECT-REPOS.tsv",
+          "sha256": "30e1f37d2448fec51f897bb52d509a643652df14060ed3e6461f9e1f13e5cc84",
+          "size": 378,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/PUBLIC-PUSH-ALLOW.tsv",
+          "sha256": "06fc690da4520fc1a0976a8e85a535d55e8eb2a001f21a6e5fe85826b063b561",
+          "size": 83,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/PUBLIC-REPOS.tsv",
+          "sha256": "21f70125346289a181b6b1230d0683e1de4084199ed42f504746fff7cba289f0",
+          "size": 182,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/QUEUE-SWITCH",
+          "sha256": "2b90b512234e7adcd46af7203265518825f2d4b578394c05fe6894ff5c52d750",
+          "size": 420,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/SANITIZE-RULES.md",
+          "sha256": "c74ec80639b791931a5f79bbcdfec4367f2722c193c89f5272017232f777c5c7",
+          "size": 1514,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/SCREENS-REPOS.tsv",
+          "sha256": "7a9929949d93436a2111602a7a6c878628551a2384c610e7711ff100477c51b2",
+          "size": 550,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/SHARED-WT-WRITE",
+          "sha256": "6a4dbb9670954ba572f8b067207098188a2a5e6dd56b0f6a8b2c9c3ed7cc8de5",
+          "size": 233,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/SPEED-PARAMS.tsv",
+          "sha256": "1141068dcdc4b7cc2df7694b6b9338d61e0f61bd15111a4ed4edee71bb6d47aa",
+          "size": 1056,
+          "role": "required"
+        },
+        {
           "path": "templates/omnicle-1/state/rules/STANDING.md",
-          "sha256": "1b5c91fb27bd722f561860d611a93df2c3fbea2e0415b6c1042f9f036b911d88",
-          "size": 422,
+          "sha256": "d670b8227c9643980b262a85b5baa384f9bdb5433498274de9268ad20d430ba9",
+          "size": 7929,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/workers/README.md",
-          "sha256": "f1b758173a0d8f2da95ecba3570ecbadd6ed303c08568c27ebeb069eeeff2d1b",
-          "size": 327,
+          "path": "templates/omnicle-1/state/rules/STOPPED-AUTO",
+          "sha256": "b6ac5bc39377e44ee783dff946f6703a994f5eb31a438e69dc0735b40060d2e8",
+          "size": 3,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/state/workers/results/.gitkeep",
-          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-          "size": 0,
+          "path": "templates/omnicle-1/state/rules/SUITE-PATTERNS.tsv",
+          "sha256": "e2ecdf1cef647f5511f17d86953e08000bd85f8404c43efc979d7984927dbb7d",
+          "size": 651,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/tools/guards/README.md",
-          "sha256": "269842b95f2942588e8be374297ec8a5e5ca62aaf34656dfd4525c5ae0c54be6",
-          "size": 1218,
+          "path": "templates/omnicle-1/state/rules/TOOL-REPO-STANDARD.md",
+          "sha256": "2c81cf546a6b225e35461dcced9f71ebb32e2f2215131cc87d052e7c37ce8261",
+          "size": 2354,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/tools/guards/check-card.sh",
-          "sha256": "273fa60a44cbe8667f291656e251e01d0fc392ba5c301c0f7bb42f066bd78047",
-          "size": 1319,
+          "path": "templates/omnicle-1/state/rules/TOOLS-UNGUARDED.txt",
+          "sha256": "5bb723256a27a5dc1d0e2e79b581ea95062522345ef8ddf6d474c13f1b0bc8d0",
+          "size": 1627,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/tools/guards/check-placeholders.sh",
-          "sha256": "7b93e65631421a1cd4c659acecc9ecd455423b89d6d3f342cce979aa37006a01",
-          "size": 794,
+          "path": "templates/omnicle-1/state/rules/UI-FILES.tsv",
+          "sha256": "95e2da4b483a94e9baed1942dba9d299b73aad4264d0b26a9afe1cf2a54533ac",
+          "size": 835,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/tools/guards/check-raw-immutable.sh",
-          "sha256": "fd7f4854b991cdaf771ff48d62e4258e9ccbc096f72ccb92e1dd9003b31ca0bc",
-          "size": 1011,
+          "path": "templates/omnicle-1/state/rules/WORK-STATE.tsv",
+          "sha256": "0207897564be6ebcc7ee57f92e02f993da5934f04ed388d949eb5beaca44c2c8",
+          "size": 761,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/tools/guards/check-structure.sh",
-          "sha256": "5d629c0caed4869376d0c8a7a8724f72c7a631881650f734f806b1a9a0a844f7",
-          "size": 1194,
+          "path": "templates/omnicle-1/state/rules/WORKER-LIMITS",
+          "sha256": "fbf50abd41c02068a970c2532467261b93996306d1f27e3588ca16f848cd849a",
+          "size": 1916,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/tools/guards/test-guards.sh",
-          "sha256": "ebca62d2c1dc9d315d4ee844b53fa6fc5c0ba2e3dbe7e9e583b10c6a7b6c62d0",
-          "size": 2370,
+          "path": "templates/omnicle-1/state/rules/WORKTREE-CAP",
+          "sha256": "239334c41baeb6013d73e7bf7758b840eb65a4d35f292433e36af2d844f243d1",
+          "size": 268,
           "role": "required"
         },
         {
-          "path": "templates/omnicle-1/tools/privacy-scan.sh",
-          "sha256": "84b9d1e3cb420592cb0e4926a85263778d144f2f097bfdbbeae76acd32457f4d",
-          "size": 2939,
+          "path": "templates/omnicle-1/state/rules/WT-INTEGRATION",
+          "sha256": "126a6e32718c25611d05196960a3049d2eaa9c304aa5c9bf326b8f0d6f13ef02",
+          "size": 324,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/WT-KEEP",
+          "sha256": "920bf7dbbb7f544210ad0410c48cd584c888303dae7ca3805a2d1c0ae72e5965",
+          "size": 452,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/ladder-history.tsv",
+          "sha256": "73ff1657f469275660962261faa1ba5d55cd42e082374f366e8f558d48714cc2",
+          "size": 64,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/machine-settings/README.md",
+          "sha256": "011efaf2492d6414723f0078b4c9291c9479728d2ed14f7bb72326b3b4c26f8a",
+          "size": 2223,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/machine-settings/write-queue.conf",
+          "sha256": "364afde5e8470ecc87961b804afcc7cf4edf78d7fcbcc9a79f8f970185995fc7",
+          "size": 425,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/repo-setup/README.md",
+          "sha256": "4c5ef46152c104fd190fc86d219f291adadc8e647f3623834eccafbd9ae32c3b",
+          "size": 402,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/tool-repo-templates/J.brief.md",
+          "sha256": "e2f89bdfc660a1fe3d15c67734146df2fe92608dd51bfec617ac39729de87814",
+          "size": 1203,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/tool-repo-templates/KB.brief.md",
+          "sha256": "3a726ff62e9b88df183600229998542b770dfbe6b7c36fd2d0d724967e9fefd6",
+          "size": 1202,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/tool-repo-templates/POL.brief.md",
+          "sha256": "4626d228807afd71e8545a951b9c6315347b6a3b9d47b6b3af72bf01135a6941",
+          "size": 928,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/tool-repo-templates/PUB.brief.md",
+          "sha256": "27797fb0ee830e1f748765146cd11a60f72fb37001dc7ccdd0a1dbcec24b2701",
+          "size": 1381,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/state/rules/tool-repo-templates/REPO.brief.md",
+          "sha256": "1e120cb9023275399ec1a612f889d3dfeeae3b44a62f94b16c2fb738a32c8db4",
+          "size": 1487,
+          "role": "required"
+        },
+        {
+          "path": "templates/omnicle-1/tests/main-ops/test_cutgate_plus_sep.py",
+          "sha256": "fd1d98a3df5401bd7d71b885fbec9cf811b8a5b7f871248f58b8b7a393d37a32",
+          "size": 756,
           "role": "required"
         }
       ],
-      "installCommand": "git clone --depth 1 --branch v0.1.2 https://github.com/Eris-Margeta/omnicle-template.git omnicle-template"
+      "installCommand": "git clone --depth 1 --branch v2026.12.27 https://github.com/Eris-Margeta/omnicle-template.git omnicle-template"
     }
   ]
 }

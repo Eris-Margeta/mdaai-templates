@@ -1,0 +1,9 @@
+[Unit]
+Description=idle capacity while cards wait, one check
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/bin/main-ops/crunch-check
+TimeoutStartSec=300

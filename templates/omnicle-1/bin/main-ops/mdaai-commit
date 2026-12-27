@@ -1,0 +1,68 @@
+#!/bin/bash
+# mdaai-commit: commits only the paths you name, one commit at a time, after a few safety checks.
+# Run by the main session and by programs that save state.
+# Without it, parallel work can end up mixed into someone else's commit.
+set -u
+REPO=${MDAAI_REPO:-/opt/mdaai/hq}
+LOCK=${MDAAI_COMMIT_LOCK:-$REPO/.git/mdaai-commit.lock}
+msg=${1:-}
+[ -n "$msg" ] && [ "${2:-}" = "--" ] && [ $# -ge 3 ] || {
+  echo "usage: mdaai-commit <message> -- <path>..." >&2; exit 2
+}
+shift 2
+cd "$REPO" || exit 2
+hook=$(git rev-parse --git-path hooks/commit-msg)
+if [ -x "$hook" ]; then
+  msgf=$(mktemp) || exit 2
+  printf '%s\n' "$msg" >"$msgf"
+  "$hook" "$msgf"
+  rc=$?
+  rm -f -- "$msgf"
+  [ $rc = 0 ] || exit 1
+fi
+exec 9>"$LOCK"
+flock -w 300 9 || {
+  echo "mdaai-commit: lock busy >300s" >&2; exit 3
+}
+addp=()
+for p in "$@"; do
+  if [ -e "$p" ] || [ -L "$p" ] || [ -n "$(git ls-files -- "$p")" ]; then
+    addp+=("$p")
+  elif [ -n "$(git ls-tree -r --name-only HEAD -- "$p")" ]; then
+    :
+  else
+    addp+=("$p")
+  fi
+done
+pre=$(git diff --cached --name-only -z | tr '\0' '\n')
+unstage_mine() {
+  local f
+  for f in "${addp[@]}"; do
+    git diff --cached --name-only -z -- "$f" | tr '\0' '\n' | while IFS= read -r q; do
+      [ -n "$q" ] && ! printf '%s\n' "$pre" | grep -qxF -- "$q" && git reset -q --no-refresh -- "$q"
+    done
+  done
+  return 0
+}
+fail() {
+  unstage_mine; exit "$1"
+}
+[ ${#addp[@]} -eq 0 ] || git add -A -- "${addp[@]}" || fail 1
+if [ -x scripts/format.sh ] && [ "${FMT_SKIP:-}" != 1 ]; then
+  GIT_INDEX_FILE=$(git rev-parse --git-path index) scripts/format.sh --staged-paths "$@" || {
+    echo "mdaai-commit: formatter failed" >&2
+    fail 1
+  }
+fi
+if [ -z "${TIMEOUT_OK:-}" ]; then
+  TL=$(python3 -I "${MDAAI_TIMEOUT_LINT:-$(dirname "$(readlink -f "$0")")/timeout-lint}" --root "$REPO" "$@" 2>&1) || {
+    echo "$TL" >&2
+    echo "mdaai-commit: REFUSED WHY:FIXED-TIMEOUT (override only with TIMEOUT_OK=<reason>)" >&2
+    fail 5
+  }
+fi
+git diff --cached --quiet -- "$@" && {
+  echo "mdaai-commit: nothing to commit for given paths" >&2; exit 4
+}
+FMT_SKIP=1 MDAAI_COMMIT=1 git commit -q -m "$msg" -- "$@" || fail 1
+git rev-parse --short HEAD

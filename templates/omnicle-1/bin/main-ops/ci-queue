@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+# ci-queue: shows which local CI runs are active or waiting on each machine.
+# Run by hand.
+# Without it, it is hard to tell whether a test run is stuck or just waiting its turn.
+import os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+def alive(tag):
+    try:
+        pid, st = tag.split(":")
+        return open("/proc/%s/stat" % pid).read().rsplit(")", 1)[1].split()[19] == st
+    except Exception:
+        return False
+
+
+def ids(d, idx):
+    out = []
+    if os.path.isdir(d):
+        for t in sorted(os.listdir(d)):
+            try:
+                if alive(open(os.path.join(d, t)).read().strip()):
+                    p = t.split("-", idx)
+                    out.append(
+                        p[-1]
+                        + ("*" if p[1:] and int(t.split("-")[0]) < 10**18 else "")
+                        + ("[H]" if idx == 3 and p[2] == "H" else "")
+                    )
+            except OSError:
+                pass
+    return out
+
+
+caps = {}
+try:
+    for l in open("/opt/mdaai/hq/state/rules/CI-CAPACITY"):
+        w = l.split("#")[0].split()
+        if len(w) == 2 and w[1].isdigit():
+            caps[w[0]] = int(w[1])
+except OSError:
+    pass
+parts = ["runs: " + (" ".join(ids("/tmp/ci-local-queue", 2)) or "-")]
+for h in ("host-main", "host-b"):
+    q = ids("/tmp/ci-local-hostq/" + h, 3)
+    n = caps.get(h, 1)
+    parts.append("%s[%d/%d]: %s" % (h, min(len(q), n), n, (" ".join(q) or "-")))
+print(" | ".join(parts) + "   (*=prio)")

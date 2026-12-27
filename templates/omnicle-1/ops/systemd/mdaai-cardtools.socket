@@ -1,0 +1,12 @@
+[Unit]
+Description=mdaai card tools socket (android-test, ci-local-card)
+
+[Socket]
+ListenStream=%t/mdaai-cardtools.sock
+SocketMode=0600
+Accept=yes
+MaxConnections=64
+Backlog=128
+
+[Install]
+WantedBy=sockets.target

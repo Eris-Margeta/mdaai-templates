@@ -1,0 +1,2 @@
+unit	paused_since	why	reads_per_s	sec_per_run	measured_on	source	allowed_by
+# A background job that is switched off on purpose, one row each: without a row enforce-doctor reports it as broken.

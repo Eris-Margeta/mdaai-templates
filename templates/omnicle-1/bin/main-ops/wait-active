@@ -1,0 +1,5 @@
+#!/bin/bash
+# wait-active: runs a slow command, and past its time limit lets it go on while it is still active.
+# Called by hand or by any program or session that starts a long step.
+# Without it, a fixed timeout kills work that is still running, or a stuck step hangs.
+exec python3 "$(dirname "$(readlink -f "$0")")/lib/wait_active.py" "$@"

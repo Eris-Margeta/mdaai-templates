@@ -1,0 +1,13 @@
+#!/bin/bash
+# abspath-link: links the shared helper programs into a worker folder that does not have them.
+# Called by claude-worker.sh before a worker starts.
+# Without it, commands written with relative paths fail inside that folder.
+D=${1:-.}
+T=/opt/mdaai/hq
+case "$(cd "$D" 2>/dev/null && pwd -P)" in "$T" | "$T"/* | "") exit 0 ;; esac
+[ -e "$D/bin/main-ops" ] || [ -L "$D/bin/main-ops" ] && exit 0
+g=$(git -C "$D" rev-parse --git-common-dir 2>/dev/null) || exit 0
+case "$g" in /*) ;; *) g="$(cd "$D" && pwd -P)/$g" ;; esac
+mkdir -p "$D/bin" "$g/info" && ln -s $T/bin/main-ops "$D/bin/main-ops" || exit 0
+grep -qxF '/bin/main-ops' "$g/info/exclude" 2>/dev/null || echo '/bin/main-ops' >>"$g/info/exclude"
+exit 0

@@ -1,0 +1,779 @@
+#!/usr/bin/env python3
+# places: updates, checks and removes a machine across SSH config, Slurm, rules and fleet lists.
+# Called by add-machine and by hand (places check) to catch drift between lists.
+# Without it, adding or removing a machine leaves stale entries in half the files.
+"""places: every place in which a machine is written down. One list for adding, removing and checking.
+
+  places show   --facts FILE                 what each place says today and what the recipe would write (changes nothing)
+  places write  --facts FILE --only a,b,..   writes what is missing; a line that is there stays, also with another value
+  places remove <name> [--only a,b,..]       takes the machine out
+  places where <name>                        the places it stands in, nothing = none
+  places check                               a machine in one place and missing in another = RED, rc 1
+  places ready <name>                        may the queue take a machine of this name? says what is missing in setup.toml
+  places setting <key> [default]             one value of the settings file (lists: one per line)
+  places settings                            all of them, one `key<tab>value` a line
+Places: ssh queue host threads speed limit capacity caches idle registry page console builders
+--facts is a JSON file from add-machine. Every write looks first and replaces the file in one move, so a run that broke off
+is simply started again.
+Settings: ADD_SETTINGS, else [newhost] of setup.toml, else settings.toml next to this file.
+Test hooks: ADD_ROOT (repo), ADD_SSH_DIR, ADD_NO_SYNC (does not wait for the disk)."""
+
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.environ.get("ADD_ROOT") or os.path.dirname(os.path.dirname(HERE))
+SSH = os.path.join(os.environ.get("ADD_SSH_DIR") or os.path.expanduser("~/.ssh"), "config")
+RULES = os.path.join(ROOT, "state/rules/MACHINES.md")
+CAPACITY = os.path.join(ROOT, "state/rules/CI-CAPACITY")
+IDLE = os.path.join(ROOT, ".htim/resources.tsv")
+REG = os.path.join(ROOT, "state/fleet/registry.json")
+PAGE = os.path.join(ROOT, "state/fleet/REGISTRY.md")
+MADE = os.path.join(ROOT, "state/slurm/conf")
+CONF, HOSTS, NAMES = (os.path.join(MADE, x) for x in ("slurm.conf", "hosts", "machines"))
+APPLY = os.path.join(ROOT, "setup/mdaai-setup")
+SETUP = os.path.join(ROOT, "setup.toml")
+
+
+def die(text, rc=1):
+    sys.stderr.write("places: %s\n" % text)
+    sys.exit(rc)
+
+
+def settings():
+    own = os.environ.get("ADD_SETTINGS")
+    for p in [own] if own else [SETUP, os.path.join(HERE, "settings.toml")]:
+        try:
+            with open(p, "rb") as f:
+                s = tomllib.load(f).get("newhost")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            die("%s cannot be read: %s" % (p, e), 2)
+        if s:
+            return s
+    die("no settings: copy ops/newhost/settings.example.toml to settings.toml and fill it in", 2)
+
+
+def read(p):
+    try:
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def write(p, text):
+    if text == read(p):
+        return
+    p = os.path.realpath(p)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    mode = os.stat(p).st_mode & 0o777 if os.path.exists(p) else 0o644
+    if p == os.path.realpath(SSH):
+        mode = 0o600
+    tmp = "%s.new.%d" % (p, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        if not os.environ.get("ADD_NO_SYNC"):
+            os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, p)
+
+
+def grep(p, rx):
+    return re.findall(r"(?m)^(?:%s).*$" % rx, read(p))
+
+
+def put_line(p, line, like):
+    rows = read(p).split("\n")
+    at = [i for i, r in enumerate(rows) if re.match(like, r)]
+    if at:
+        rows.insert(at[-1] + 1, line)
+    elif rows[-1]:
+        rows.append(line)
+    else:
+        rows.insert(-1, line)
+    write(p, "\n".join(rows))
+
+
+def drop(p, rx):
+    text = read(p)
+    if text:
+        new = re.sub(r"(?m)^(?:%s).*\n?" % rx, "", text)
+        write(p, new if text.endswith("\n") else new.rstrip("\n"))
+
+
+def take(rx, text):
+
+    def rest(m):
+        i = m.start()
+        own = m.group(0)[0] != "\n" or i == 0 or text[i - 1] == "\n" or m.end() == len(text)
+        return "" if own else "\n"
+
+    return re.sub(rx, rest, text)
+
+
+class Lines:
+
+    def __init__(self, path, find, make, like):
+        self.path, self.find, self.make, self.like = path, find, make, like
+
+    def have(self, name):
+        return grep(self.path, self.find % re.escape(name))
+
+    def want(self, f):
+        x = self.make(f)
+        return x if isinstance(x, list) else [x]
+
+    def put(self, f):
+        for line in self.want(f):
+            put_line(self.path, line, self.like)
+
+    def cut(self, name):
+        drop(self.path, self.find % re.escape(name))
+
+
+def node_size(line):
+    v = dict(x.split("=", 1) for x in line.split() if "=" in x)
+    return (
+        int(v["CPUs"]) - int(v.get("CoreSpecCount", 0)) * int(v.get("ThreadsPerCore", 1)),
+        int(v["RealMemory"]) - int(v.get("MemSpecLimit", 0)),
+    )
+
+
+def queue_of(text):
+    try:
+        return tomllib.loads(text).get("queue", {})
+    except ValueError as e:
+        die("%s cannot be read: %s" % (SETUP, e), 2)
+
+
+class Queue:
+
+    size = {"CPUs": "cpus", "ThreadsPerCore": "threads_per_core", "RealMemory": "memory_mb"}
+    size |= {"CoreSpecCount": "keep_cores", "MemSpecLimit": "keep_mb"}
+    base = {"threads_per_core": 1, "keep_cores": 0, "keep_mb": 0, "disk_jobs": 1, "kind": "ssd"}
+
+    def entry(self, f):
+        v = dict(x.split("=", 1) for x in f["queue_line"].split())
+        out = {"name": f["name"], "address": f["address"]}
+        out |= {new: int(v[old]) for old, new in self.size.items() if old in v}
+        return out | {"disk_jobs": int(v["Gres"].split(":")[1]), "kind": v["Feature"].split(",")[0]}
+
+    def line(self, m):
+        m = self.base | m
+        return "[[queue.machines]] " + " ".join("%s=%s" % (k, m[k]) for k in sorted(m))
+
+    def have(self, name):
+        got = [self.line(m) for m in queue_of(read(SETUP)).get("machines", []) if m.get("name") == name]
+        n = re.escape(name)
+        if grep(CONF, "NodeName=%s " % n):
+            got.append("a node of the queue")
+        if name in self.partition():
+            got.append("in the partition")
+        if grep(HOSTS, r"[0-9.]+ (?:\S+ )?%s$" % n):
+            got.append("in the hosts of the queue")
+        if name in read(NAMES).split():
+            got.append("in the machines of slurm-setup")
+        return got
+
+    def whole(self, name):
+        return len(self.have(name)) == 5
+
+    def want(self, f):
+        made = ["a node of the queue", "in the partition", "in the hosts of the queue"]
+        return [self.line(self.entry(f)), *made, "in the machines of slurm-setup"]
+
+    def nodes(self):
+        return [m for m in re.findall(r"(?m)^NodeName=(\S+) ", read(CONF)) if m != "no-tool"]
+
+    def partition(self):
+        m = re.search(r"(?m)^PartitionName=\S+ Nodes=(\S+)", read(CONF))
+        return m.group(1).split(",") if m else []
+
+    def wrong(self, text):
+        sys.dont_write_bytecode = True
+        load = importlib.machinery.SourceFileLoader("mdaai_setup", APPLY)
+        setup = importlib.util.module_from_spec(importlib.util.spec_from_loader("mdaai_setup", load))
+        load.exec_module(setup)
+        return setup.queue_problems({"queue": queue_of(text)})
+
+    def save(self, text, names):
+        old, new = tomllib.loads(read(SETUP)), tomllib.loads(text)
+        got = [m.get("name") for m in new.get("queue", {}).pop("machines", [])]
+        old.get("queue", {}).pop("machines", None)
+        old, new = ({k: v for k, v in x.items() if k != "queue" or v} for x in (old, new))
+        if old != new or got != names:
+            die("%s: the [[queue.machines]] block cannot be changed safely, do it by hand" % SETUP)
+        write(SETUP, text)
+
+    def apply(self):
+        p = subprocess.run([sys.executable, APPLY, "apply", "queue"], capture_output=True, text=True)
+        if p.returncode:
+            die("mdaai-setup apply queue: " + (p.stdout + p.stderr).strip()[-600:])
+
+    def names(self):
+        return [m.get("name") for m in queue_of(read(SETUP)).get("machines", [])]
+
+    def ready(self, name):
+        text = read(SETUP)
+        if not text:
+            return ["there is no setup.toml: run the wizard, or copy setup.example.toml"]
+        bad = []
+        if settings()["controller"] != "host-main":
+            bad.append('newhost.controller must be "host-main", the name of this machine in the queue')
+        if name not in self.names():
+            text = self.block(text, {"name": name, "address": "192.0.2.1", "cpus": 4, "memory_mb": 8000})
+            try:
+                tomllib.loads(text)
+            except ValueError:
+                return [*bad, "setup.toml has the machines of the queue in one line: write each as a [[queue.machines]] block"]
+        return bad + self.wrong(text)
+
+    def block(self, text, m, what="a new machine"):
+        rows = "".join("%s = %s\n" % (k, json.dumps(v)) for k, v in m.items())
+        end = "" if text.endswith("\n") or not text else "\n"
+        head = "\n# %s: %s (ops/newhost/add-machine).\n[[queue.machines]]\n" % (m["name"], what)
+        return text + end + head + rows
+
+    def put(self, f):
+        text = read(SETUP)
+        if f["name"] not in self.names():
+            text = self.block(text, self.entry(f), f["what"])
+            bad = self.ready(f["name"]) or self.wrong(text)
+            if bad:
+                die("; ".join(bad))
+            self.save(text, self.names() + [f["name"]])
+        self.apply()
+
+    def cut(self, name):
+        if name in self.names():
+            rows, out, i = read(SETUP).splitlines(True), [], 0
+            while i < len(rows):
+                if not re.match(r"\s*\[\[\s*queue\s*\.\s*machines\s*\]\]", rows[i]):
+                    out.append(rows[i])
+                    i += 1
+                    continue
+                n = i + 1
+                while n < len(rows) and not re.match(r"\s*\[", rows[n]):
+                    n += 1
+                while re.match(r"\s*(#|$)", rows[n - 1]):
+                    n -= 1
+                if queue_of("".join(rows[i:n]))["machines"][0].get("name") != name:
+                    out += rows[i:n]
+                elif out and re.match(r"# %s: .*\(ops/newhost/add-machine\)\.$" % re.escape(name), out[-1]):
+                    out.pop()
+                    if out and not out[-1].strip():
+                        out.pop()
+                i = n
+            self.save("".join(out), [n for n in self.names() if n != name])
+        self.apply()
+
+
+class Ssh:
+
+    def block(self, n):
+        return r"(?m)\n?^(?:# %s: .*\n)?Host %s[ \t]*\n(?:[ \t]+.*\n?)*" % (n, n)
+
+    def shared(self, name):
+        return [
+            r
+            for r in grep(SSH, r"Host [^\n]* ")
+            if {name, name + "-pve"} & set(r.split()[1:]) and len(r.split()) > 2
+        ]
+
+    def have(self, name):
+        got = []
+        for n in (name, name + "-pve"):
+            m = re.search(self.block(re.escape(n)), read(SSH))
+            if m:
+                a = re.search(r"HostName (\S+)", m.group(0))
+                got.append("Host %s %s" % (n, a.group(1) if a else "?"))
+        return got
+
+    def whole(self, name):
+        got = [x.split()[1] for x in self.have(name)]
+        return name in got and (name + "-pve" in got or not on_proxmox(name))
+
+    def want(self, f):
+        w = ["Host %s %s" % (f["name"], f["address"])]
+        return w + (
+            ["Host %s-pve %s" % (f["name"], f["host_address"])] if f["kind"] == "proxmox" else []
+        )
+
+    def put(self, f):
+        s, have = settings(), " ".join(self.have(f["name"])) + " "
+        for w in self.want(f):
+            _, n, a = w.split()
+            if "Host %s " % n not in have:
+                user = "root" if n.endswith("-pve") else s["user"]
+                write(
+                    SSH,
+                    read(SSH)
+                    + "\n# %s: %s (ops/newhost/add-machine)\nHost %s\n  HostName %s\n  User %s\n  IdentityFile %s\n  IdentitiesOnly yes\n"
+                    % (n, f["what"], n, a, user, s["key"]),
+                )
+
+    def cut(self, name):
+        text = read(SSH)
+        for n in (name + "-pve", name):
+            text = take(self.block(re.escape(n)), text)
+        for r in self.shared(name):
+            left = [x for x in r.split() if x not in (name, name + "-pve")]
+            text = re.sub(r"(?m)^%s$" % re.escape(r), " ".join(left), text)
+        if text or os.path.exists(SSH):
+            write(SSH, text)
+
+
+def on_proxmox(name):
+    return PLACES["registry"].load()[1].get("machines", {}).get(name, {}).get("kind") == "proxmox"
+
+
+def dump_like(old, d):
+    m = re.match(r"\{\n( *)\"", old)
+    return json.dumps(d, indent=len(m.group(1)) if m else 1, ensure_ascii=False) + (
+        "\n" if not old or old.endswith("\n") else ""
+    )
+
+
+class Registry:
+    def load(self):
+        text = read(REG)
+        return text, (json.loads(text) if text else {"machines": {}})
+
+    def have(self, name):
+        d = self.load()[1].get("machines", {})
+        return ["%s %s" % (n, d[n].get("ip")) for n in (name, name + "-pve") if n in d]
+
+    def whole(self, name):
+        got = [x.split()[0] for x in self.have(name)]
+        return name in got and (name + "-pve" in got or not on_proxmox(name))
+
+    def rows(self, f):
+        port = lambda p, bind, proc, unit, why: {
+            "port": p,
+            "proto": "tcp",
+            "bind": bind,
+            "proc": proc,
+            "unit": unit,
+            "purpose": why,
+            "doc": "ops/newhost/add-machine",
+        }
+        unit = lambda n: {"name": n, "state": "running", "doc": "ops/newhost/add-machine"}
+        base = {
+            "tailscale": False,
+            "containers": [],
+            "user_units": [],
+            "cron": [],
+            "folders": [],
+            "repos": [],
+        }
+        ports = [port(22, "0.0.0.0,[::]", "sshd", "ssh.service", "login with our key")]
+        units = ["ssh.service", "docker.service", "%s-cache-cap.timer" % f["tag"]]
+        if f.get("queue_line"):
+            ports.append(port(6818, f["address"], "slurmd", "slurmd.service", "queue"))
+            units += ["slurmd.service", "munge.service"]
+        out = {
+            f["name"]: dict(
+                base,
+                role=f["what"],
+                kind=f["kind"],
+                work=f["role"],
+                ip=f["address"],
+                ssh_alias=f["name"],
+                ports=ports,
+                units=[unit(u) for u in units],
+                folders=[{"path": f["work"], "purpose": "work disk, %s GB" % f["work_gb"]}],
+            )
+        }
+        if f["kind"] == "proxmox":
+            out[f["name"] + "-pve"] = dict(
+                base,
+                role="Proxmox below %s: %s" % (f["name"], f["hardware"]),
+                kind="proxmox-host",
+                ip=f["host_address"],
+                ssh_alias=f["name"] + "-pve",
+                units=[unit("pveproxy.service")],
+                ports=[
+                    ports[0],
+                    port(8006, "*", "pveproxy", "pveproxy.service", "Proxmox in the browser"),
+                ],
+            )
+        return out
+
+    def want(self, f):
+        return ["%s %s" % (n, r["ip"]) for n, r in self.rows(f).items()]
+
+    def put(self, f):
+        old, d = self.load()
+        for n, r in self.rows(f).items():
+            d.setdefault("machines", {}).setdefault(n, r)
+        write(REG, dump_like(old, d))
+
+    def cut(self, name):
+        old, d = self.load()
+        gone = [d.get("machines", {}).pop(n, None) for n in (name, name + "-pve")]
+        if any(g is not None for g in gone):
+            write(REG, dump_like(old, d))
+
+
+class Page:
+
+    row = r"\| %s(?:-pve)?(?: [^|]*)? \|"
+
+    def have(self, name):
+        n = re.escape(name)
+        return [x[:90] for x in grep(PAGE, self.row % n) + grep(PAGE, r"## %s(?: |$)" % n)]
+
+    def want(self, f):
+        a = f["address"] + (
+            " on Proxmox %s (%s-pve)" % (f["host_address"], f["name"])
+            if f["kind"] == "proxmox"
+            else ""
+        )
+        return [
+            "| %s | %s | %s | %s | ## %s |" % (f["name"], f["hardware"], a, f["what"], f["name"]),
+            "## %s (added by ops/newhost/add-machine, %s)" % (f["name"], f["date"]),
+        ]
+
+    def whole(self, name):
+        n = re.escape(name)
+        return bool(grep(PAGE, self.row % n) and grep(PAGE, r"## %s(?: |$)" % n))
+
+    def put_row(self, row):
+        rows = read(PAGE).split("\n")
+        i = next((i for i, r in enumerate(rows) if re.fullmatch(r"\|(?: *:?-+:? *\|){5}", r)), None)
+        if i is None:
+            return put_line(PAGE, row, r"(?!)")
+        while i + 1 < len(rows) and rows[i + 1].startswith("|"):
+            i += 1
+        rows.insert(i + 1, row)
+        write(PAGE, "\n".join(rows))
+
+    def put(self, f):
+        n = re.escape(f["name"])
+        row, head = self.want(f)
+        if not read(PAGE):
+            write(
+                PAGE,
+                "# Machines\n\n| name | hardware | address | what | section |\n|---|---|---|---|---|\n",
+            )
+        if not grep(PAGE, self.row % n):
+            self.put_row(row)
+        if not grep(PAGE, r"## %s(?: |$)" % n):
+            body = (
+                "- ssh `%s`; work disk %s, %s GB; limits of the caches: /etc/%s/cache-caps there, held every hour.\n"
+                % (
+                    f["name"],
+                    f["work"],
+                    f["work_gb"],
+                    f["tag"],
+                )
+                + "- Console password: %s (name only, in the secret store). Take it out: `ops/newhost/add-machine %s --remove`.\n"
+                % (
+                    "console-%s.env" % f["name"],
+                    f["name"],
+                )
+            )
+            write(PAGE, read(PAGE) + "\n%s\n%s" % (head, body))
+
+    def cut(self, name):
+        n = re.escape(name)
+        drop(PAGE, self.row % n)
+        text = read(PAGE)
+        while m := re.search(r"(?ms)^## %s(?: [^\n]*)?\n.*?(?=^##? |\Z)" % n, text):
+            before, after = text[: m.start()], text[m.end() :]
+            if not after and before.endswith(
+                "\n\n"
+            ):
+                before = before[:-1]
+            text = before + after
+        write(PAGE, text)
+
+
+class Console:
+
+    def path(self, name):
+        return os.path.join(os.path.expanduser(settings()["secrets"]), "console-%s.env" % name)
+
+    def have(self, name):
+        p = self.path(name)
+        return [os.path.basename(p)] if os.path.exists(p) else []
+
+    def want(self, f):
+        return ["console-%s.env" % f["name"]]
+
+    def put(self, f):
+        pass
+
+    def cut(self, name):
+        if self.have(name):
+            os.remove(self.path(name))
+
+
+class Builders:
+
+    rx = r"(?m)^(builders\s*=\s*\[)([^\]]*)(\])"
+
+    def names(self):
+        m = re.search(self.rx, read(SETUP))
+        return re.findall(r"\"([^\"]+)\"", m.group(2)) if m else None
+
+    def have(self, name):
+        return ["builders"] if name in (self.names() or []) else []
+
+    def want(self, f):
+        return ["builders"] if self.names() is not None else []
+
+    def save(self, names):
+        write(
+            SETUP,
+            re.sub(
+                self.rx,
+                lambda m: m.group(1) + ", ".join('"%s"' % n for n in names) + m.group(3),
+                read(SETUP),
+            ),
+        )
+
+    def put(self, f):
+        if self.names() is not None:
+            self.save(self.names() + [f["name"]])
+
+    def cut(self, name):
+        if self.have(name):
+            self.save([n for n in self.names() if n != name])
+
+
+def cache_lines(f):
+    n, w, c = f["name"], f["work"], f["caps"]
+    return [
+        "MACHINE %s ssh" % n,
+        "CACHE %s %s/ci-local/_cache rule=ci-cache max=%d" % (n, w, c["cache"]),
+        "CACHE %s %s/eph rule=own max=%d" % (n, w, c["eph"]),
+        "CACHE %s %s/sccache rule=own max=%d" % (n, w, c["sccache"]),
+        "WATCH %s %s/*cache* /home/%s/.cache/*" % (n, w, settings()["user"]),
+    ]
+
+
+class Caches(Lines):
+    def put(self, f):
+        have = self.have(f["name"])
+        for line in self.want(f):
+            key = (
+                line.split(" rule=")[0] if line.startswith("CACHE") else " ".join(line.split()[:2])
+            )
+            if not any(h.startswith(key) for h in have):
+                put_line(RULES, line, line.split()[0] + r" \S+ ")
+
+    def whole(self, name):
+        return {x.split()[0] for x in self.have(name)} == {"MACHINE", "CACHE", "WATCH"}
+
+
+PLACES = {
+    "ssh": Ssh(),
+    "queue": Queue(),
+    "host": Lines(RULES, "HOST %s ", lambda f: "HOST %s %s/eph" % (f["name"], f["work"]), "HOST "),
+    "threads": Lines(
+        RULES, "THREADS %s ", lambda f: "THREADS %s %d" % (f["name"], f["threads"]), "THREADS "
+    ),
+    "speed": Lines(
+        RULES,
+        "SPEED %s ",
+        lambda f: "SPEED %s %s" % (f["name"], f.get("speed") or "(measured)"),
+        "SPEED ",
+    ),
+    "limit": Lines(
+        RULES,
+        "LIMIT %s cpu_psi ",
+        lambda f: "LIMIT %s cpu_psi 20" % f["name"],
+        r"LIMIT \S+ cpu_psi ",
+    ),
+    "capacity": Lines(
+        CAPACITY, "%s ", lambda f: "%s %d" % (f["name"], f["checks"]), r"[a-z][\w-]* \d+$"
+    ),
+    "caches": Caches(RULES, "(?:MACHINE|CACHE|WATCH) %s ", cache_lines, ""),
+    "idle": Lines(
+        IDLE,
+        "%s\t",
+        lambda f: "%s\tci-runner\tbin/main-ops/idle-probe-runners %s\t\t5" % (f["name"], f["name"]),
+        r"\S+\tci-runner\t",
+    ),
+    "registry": Registry(),
+    "page": Page(),
+    "console": Console(),
+    "builders": Builders(),
+}
+JOBS = (
+    "queue host threads speed limit capacity idle builders".split()
+)
+
+
+def whole(place, name):
+    p = PLACES[place]
+    return p.whole(name) if hasattr(p, "whole") else bool(p.have(name))
+
+
+def applies(f, only=()):
+    return [
+        p for p in only or PLACES if (f.get("queue_line") or p not in JOBS) and PLACES[p].want(f)
+    ]
+
+
+def show(f):
+    for p in applies(f):
+        have, want = PLACES[p].have(f["name"]), PLACES[p].want(f)
+        if p == "page":
+            word = "same" if whole(p, f["name"]) else "missing"
+        elif have and (sorted(have) == sorted(want) or p == "speed" and not f.get("speed")):
+            word = "same"
+        else:
+            word = "other" if whole(p, f["name"]) else "missing"
+        print("  %-8s %s" % (p, word))
+        for line in want if word == "missing" else have:
+            print("           %s" % line)
+        if word == "other":
+            for line in want:
+                if line not in have:
+                    print("           the recipe: %s" % line)
+
+
+def put(f, only):
+    for p in applies(f, only):
+        if whole(p, f["name"]) and not (
+            p in ("registry", "page", "ssh")
+            and len(PLACES[p].have(f["name"])) < len(PLACES[p].want(f))
+        ):
+            print("  ok    %s" % p)
+            continue
+        PLACES[p].put(f)
+        if p != "console" and not whole(p, f["name"]):
+            die("%s: written, but not found there again" % p)
+        print("  do    %s" % p)
+
+
+def stands(p, name):
+    x = PLACES[p]
+    return x.have(name) + (x.shared(name) if hasattr(x, "shared") else [])
+
+
+def cut(name, only):
+    for p in only or PLACES:
+        if stands(p, name):
+            PLACES[p].cut(name)
+            if stands(p, name):
+                die("%s: still there: %s" % (p, stands(p, name)))
+            print("  away  %s" % p)
+
+
+def named():
+    q = PLACES["queue"]
+    out = set(q.nodes()) | set(q.partition())
+    addr = re.search(r"(?m)^SlurmctldHost=\S+\(([\d.]+)\)", read(CONF))
+    for a, n in re.findall(r"(?m)^([\d.]+) (?:\S+ )?(\S+)$", read(HOSTS)):
+        if not a.startswith("127.") and not (addr and a == addr.group(1)):
+            out.add(n)
+    out |= set(re.findall(r"(?m)^(?:HOST|THREADS|SPEED) ([a-z][\w-]*) ", read(RULES)))
+    out |= set(re.findall(r"(?m)^LIMIT ([a-z][\w-]*) cpu_psi ", read(RULES)))
+    out |= set(re.findall(r"(?m)^([a-z][\w-]*) \d+$", read(CAPACITY))) - {"crunch", "heavy"}
+    out |= set(re.findall(r"(?m)^(\S+)\tci-runner\t", read(IDLE)))
+    out |= set(PLACES["builders"].names() or [])
+    out |= {
+        n
+        for n, r in PLACES["registry"].load()[1].get("machines", {}).items()
+        if r.get("work") in ("tests", "gpu")
+    }
+    return sorted(out - {"no-tool", settings()["controller"]})
+
+
+def check():
+    rc = 0
+    for n in named():
+        by_recipe = PLACES["registry"].load()[1].get("machines", {}).get(n, {}).get("work")
+        need = [
+            p
+            for p in PLACES
+            if (p != "console" or by_recipe) and (p != "builders" or PLACES[p].names() is not None)
+        ]
+        gone = [p for p in need if not whole(p, n)]
+        if gone:
+            rc = 1
+            print(
+                "RED  %s stands in %s, missing in %s"
+                % (n, ", ".join(p for p in need if p not in gone) or "a part", ", ".join(gone))
+            )
+        else:
+            print("ok   %s stands in all %d places" % (n, len(need)))
+    for n, r in PLACES["registry"].load()[1].get("machines", {}).items():
+        if r.get("work") in ("storage", "control"):
+            gone = [p for p in PLACES if p not in JOBS and not whole(p, n)]
+            rc = 1 if gone else rc
+            print("RED  %s: missing in %s" % (n, ", ".join(gone)) if gone else "ok   %s" % n)
+    return rc
+
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if a else 64
+    cmd, a = a[0], a[1:]
+    if cmd == "setting" and 1 <= len(a) <= 2:
+        v = settings()
+        for k in a[0].split("."):
+            v = v.get(k) if isinstance(v, dict) else None
+        if v is None and len(a) == 1:
+            die("the settings file has no %s" % a[0], 2)
+        v = a[1] if v is None else v
+        print("\n".join(map(str, v)) if isinstance(v, list) else v)
+        return 0
+    if cmd == "settings" and not a:
+        for k, v in settings().items():
+            for x in (v or [""]) if isinstance(v, list) else [v]:
+                if not isinstance(x, dict):
+                    print("%s\t%s" % (k, x))
+        return 0
+    if cmd == "where" and len(a) == 1:
+        for p in PLACES:
+            for line in stands(p, a[0]):
+                print("  %-8s %s" % (p, line))
+        return 0
+    if cmd == "check" and not a:
+        return check()
+    if cmd == "ready" and len(a) == 1:
+        bad = PLACES["queue"].ready(a[0])
+        print("\n".join(bad) or "the queue can take %s" % a[0])
+        return 1 if bad else 0
+    opts = {}
+    while len(a) >= 2 and a[-2] in ("--facts", "--only"):
+        opts[a[-2]] = a[-1]
+        a = a[:-2]
+    only = [x for x in opts.get("--only", "").split(",") if x]
+    if set(only) - set(PLACES):
+        die("no such place: %s" % ", ".join(set(only) - set(PLACES)), 64)
+    with open(os.path.join(HERE, "places")) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cmd == "remove" and len(a) == 1 and "--facts" not in opts:
+            if a[0] == settings()["controller"]:
+                die("%s is the controller" % a[0], 2)
+            cut(a[0], only)
+            return 0
+        if cmd in ("show", "write") and not a and "--facts" in opts:
+            f = json.loads(read(opts["--facts"]))
+            if cmd == "show":
+                show(f)
+            else:
+                put(f, only)
+            return 0
+    print(__doc__)
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

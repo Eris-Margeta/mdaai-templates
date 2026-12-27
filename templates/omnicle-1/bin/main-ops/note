@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+# note: records a decision, a todo or a lasting lesson in the file where it belongs.
+# The main session runs it by hand whenever there is something to remember.
+# Without it, decisions live only in the chat and are gone after a handover.
+"""note: MAIN's ONE command for hand-written state. Everything else in
+private/main/ENTRY.md is derived from files; MAIN writes only decisions and todos.
+
+  note "<decision>"                 append 'DD.MM HH:MM vNN: <decision>' to state/main/NOW (local time time, vNN from
+                                    state/main/version)
+  note --todo "<trigger> -> <action>"   append '- <trigger> -> <action>' to state/main/QUEUE.md (must contain ' -> ')
+  note --done "<substring>"         remove the ONE QUEUE.md line containing <substring> (0 or >1 matches: refuse, list
+                                    them) and log 'vNN: QUEUE done: <line>' to NOW
+  note --lesson <topic|rule|mistake|fleet> "<text>"
+                                    KNOWLEDGE ROUTING: a lasting lesson goes to its home, never into ENTRY:
+                                    rule    -> state/rules/LESSONS.md (full) + one STANDING.md line (<= 200 chars, newest first)
+                                    mistake -> MAIN.md next 'MISTAKE #n' line after the last one (text must contain 'Guard:' and
+                                    'Scope: <projects and machines with the same weakness, covered>' or 'Scope: only <repo>,
+                                    because <reason>'); an older line with the same guard file or tool is named as a
+                                    possible repeat
+                                    fleet   -> state/fleet/REGISTRY.md section 'Lessons / machine facts'
+                                    <topic> (a topic of ops/packs.json, e.g. shopapp fleet cards-lanes) -> state/know/<topic>.md
+                                    (+ glob added to the topic in ops/packs.json, pack rebuilt by pack-build)
+                                    Logs 'lesson <kind> -> <file>' to NOW (a link, not the text).
+Prints one line 'NOTE ...' / 'TODO ...' / 'DONE ...' / 'LESSON ...'. File lock state/main/.note.lock; QUEUE rewrite is atomic.
+Test hooks: MDAAI_ROOT, NOTE_NOW (epoch).
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+import sys
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+ROOT = Path(os.environ.get("MDAAI_ROOT") or Path(__file__).resolve().parents[2])
+NOW_FILE = ROOT / "state/main/NOW"
+QUEUE = ROOT / "state/main/QUEUE.md"
+QUEUE_HEAD = (
+    '# QUEUE (MAIN todo; lines "- <trigger> -> <action>"; edit with bin/main-ops/note --todo/--done; '
+    "ENTRY section 4 shows it verbatim)\n"
+)
+
+
+def stamp():
+    t = float(os.environ.get("NOTE_NOW") or time.time())
+    return datetime.fromtimestamp(t, ZoneInfo(os.environ.get("TZ") or "UTC")).strftime("%d.%m %H:%M")
+
+
+def ver():
+    try:
+        return int((ROOT / "state/main/version").read_text().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def flat(s):
+    return " ".join(s.split())
+
+
+def decision(body):
+    line = f"{stamp()} v{ver()}: {flat(body)}\n"
+    NOW_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with (NOW_FILE.parent / ".NOW.lock").open(
+        "a"
+    ) as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        with NOW_FILE.open("a", encoding="utf-8") as f:
+            f.write(line)
+    return line.rstrip("\n")
+
+
+PLAIN_NAMES = {"index", "main", "lib", "mod", "run", "test", "note"}
+
+
+def mistakes(text):
+    pat = re.compile(r"^- MISTAKE #(\d+)\s*(?:\(([^)]*)\))?:?\s*(.*)$", re.M)
+    return [(int(m[1]), m[2] or "", m[3]) for m in pat.finditer(text)]
+
+
+def part(body, word):
+    m = re.search(word + r":(.*?)(?=\b(?:Guard|Scope):|$)", body, re.S)
+    return m[1].strip(" .;,") if m else ""
+
+
+def scope_problem(body):
+    s = part(body, "Scope")
+    if not s:
+        return "no scope"
+    if re.match(r"only\b", s, re.I) and not re.search(r"\bbecause\s+\S", s, re.I):
+        return "'only' without 'because <reason>'"
+    return None
+
+
+def tools(text):
+    here = Path(__file__).resolve().parent
+    out = set()
+    for w in re.findall(r"[\w./-]*\w", text):
+        name = w.rsplit("/", 1)[-1]
+        code = re.fullmatch(r"[\w.-]+\.(sh|py|m?js|tsx?|rs|zig|kt|swift|go|ya?ml)", name)
+        if code or re.search(r"(^|/)bin/", w) or ("-" in name and (here / name).is_file()):
+            name = re.sub(r"\.\w+$", "", name)
+            if len(name) > 1 and name not in PLAIN_NAMES:
+                out.add(name)
+    return out
+
+
+def repeat_of(body, older):
+    said = re.search(r"\brepeat of (?:MISTAKE )?#(\d+)", body, re.I)
+    if said and int(said[1]) in {n for n, _, _ in older}:
+        return int(said[1]), []
+    mine = tools(body.replace(part(body, "Scope") or "\0", " "))
+    if not mine:
+        return None
+    guards = [(n, tools(part(b, "Guard"))) for n, _, b in older]
+    often = {t: sum(t in g for _, g in guards) for t in mine}
+    best = max(
+        ((sum(1 / often[t] for t in mine & g), i) for i, (_, g) in enumerate(guards) if mine & g),
+        default=None,
+    )
+    return (guards[best[1]][0], sorted(mine & guards[best[1]][1])) if best else None
+
+
+def lesson(kind, body):
+    body = flat(body)
+    if not body:
+        return "REFUSE lesson: empty text"
+    d, hint = stamp(), ""
+    if kind == "rule":
+        lf = ROOT / "state/rules/LESSONS.md"
+        lf.parent.mkdir(parents=True, exist_ok=True)
+        with lf.open("a", encoding="utf-8") as f:
+            f.write(f"- {d} v{ver()}: {body}\n")
+        st = ROOT / "state/rules/STANDING.md"
+        lines = st.read_text(encoding="utf-8").splitlines(keepends=True) if st.exists() else []
+        i = next((n for n, l in enumerate(lines) if l.startswith("- ")), len(lines))
+        short = body if len(body) <= 160 else body[:157] + "..."
+        lines.insert(i, f"- {d} {short} -> state/rules/LESSONS.md\n")
+        atomic_write(st, "".join(lines))
+        dest = "state/rules/LESSONS.md + STANDING.md"
+    elif kind == "mistake":
+        if "Guard:" not in body:
+            return "REFUSE lesson mistake: a repeat error needs its guard; write '... Guard: <what stops it>'"
+        mf = ROOT / "MAIN.md"
+        text = mf.read_text(encoding="utf-8")
+        rep = repeat_of(body, mistakes(text))
+        if rep:
+            hint = f" (possible repeat of MISTAKE #{rep[0]}" + (
+                f", same tool: {' '.join(rep[1])})" if rep[1] else ")"
+            )
+        problem = scope_problem(body)
+        if problem:
+            return (
+                f"REFUSE lesson mistake: {problem}; a cure is made for all projects at once: write '... Scope: "
+                f"<projects and machines with the same weakness, covered>' or 'Scope: only <repo>, because <reason>'{hint}"
+            )
+        lines = text.splitlines(keepends=True)
+        nums = [int(m.group(1)) for l in lines for m in [re.match(r"- MISTAKE #(\d+)", l)] if m]
+        last = max(
+            (n for n, l in enumerate(lines) if l.startswith("- MISTAKE #")), default=len(lines) - 1
+        )
+        lines.insert(last + 1, f"- MISTAKE #{max(nums, default=0) + 1} ({d} v{ver()}): {body}\n")
+        atomic_write(mf, "".join(lines))
+        dest = f"MAIN.md MISTAKE #{max(nums, default=0) + 1}"
+    elif kind == "fleet":
+        rf = ROOT / "state/fleet/REGISTRY.md"
+        rf.parent.mkdir(parents=True, exist_ok=True)
+        txt = rf.read_text(encoding="utf-8") if rf.exists() else ""
+        head = "## Lessons / machine facts"
+        if head not in txt:
+            txt = txt.rstrip("\n") + ("\n\n" if txt else "") + head + "\n"
+        atomic_write(rf, txt.rstrip("\n") + f"\n- {d} v{ver()}: {body}\n")
+        dest = "state/fleet/REGISTRY.md"
+    else:
+        pj = ROOT / "ops/packs.json"
+        try:
+            cfg = json.loads(pj.read_text(encoding="utf-8"))
+            topics = cfg["topics"]
+        except (OSError, ValueError, KeyError):
+            return "REFUSE lesson: ops/packs.json unreadable"
+        if not re.fullmatch(r"[a-z0-9-]+", kind) or kind not in topics:
+            return f"REFUSE lesson: unknown kind '{kind}' (rule|mistake|fleet|{'|'.join(sorted(topics))})"
+        rel = f"state/know/{kind}.md"
+        kf = ROOT / rel
+        kf.parent.mkdir(parents=True, exist_ok=True)
+        new = not kf.exists()
+        with kf.open("a", encoding="utf-8") as f:
+            if new:
+                f.write(
+                    f"# know-how: {kind} (note --lesson {kind}; read via state/packs/{kind}.md)\n"
+                )
+            f.write(f"- {d} v{ver()}: {body}\n")
+        if rel not in topics[kind].setdefault("globs", []):
+            topics[kind]["globs"].append(rel)
+            atomic_write(pj, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+        pb = Path(__file__).resolve().parent / "pack-build"
+        if os.environ.get("NOTE_NO_PACKBUILD") != "1" and pb.exists():
+            env = dict(os.environ, MDAAI_ROOT=str(ROOT))
+            subprocess.run(
+                [sys.executable, str(pb), "build"], env=env, capture_output=True, timeout=120
+            )
+        dest = rel
+    decision(f"lesson {kind} -> {dest}")
+    return f"LESSON {kind} -> {dest}{hint}"
+
+
+def atomic_write(path, text):
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("text", nargs="?")
+    ap.add_argument("--todo")
+    ap.add_argument("--done")
+    ap.add_argument("--lesson", nargs=2, metavar=("KIND", "TEXT"))
+    a = ap.parse_args()
+    if sum(x is not None for x in (a.text, a.todo, a.done, a.lesson)) != 1:
+        ap.error('give exactly one of: "<decision>", --todo, --done, --lesson')
+    os.umask(0o022)
+    (ROOT / "state/main").mkdir(parents=True, exist_ok=True)
+    with open(ROOT / "state/main/.note.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if a.lesson:
+            msg = lesson(*a.lesson)
+            print(msg)
+            return 1 if msg.startswith("REFUSE") else 0
+        if a.text is not None:
+            if not flat(a.text):
+                print("REFUSE note: empty decision")
+                return 1
+            m = re.match(r"\s*(\d{1,2}):(\d{2})\s+v\d+", a.text)
+            if m:
+                now = datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC"))
+                d = abs((now.hour * 60 + now.minute) - (int(m.group(1)) * 60 + int(m.group(2))))
+                if min(d, 1440 - d) > 3:
+                    print(
+                        f"REFUSE note: stamp {m.group(1)}:{m.group(2)} but it is {now:%H:%M} (take the time from `date`)"
+                    )
+                    return 1
+            print("NOTE " + decision(a.text))
+            return 0
+        lines = (
+            QUEUE.read_text(encoding="utf-8").splitlines(keepends=True)
+            if QUEUE.exists()
+            else [QUEUE_HEAD]
+        )
+        if a.todo is not None:
+            body = flat(a.todo[2:] if a.todo.startswith("- ") else a.todo)
+            if " -> " not in body:
+                print("REFUSE todo: write '<trigger> -> <action>'")
+                return 1
+            if any(flat(l[2:]) == body for l in lines if l.startswith("- ")):
+                print("TODO already queued: " + body[:120])
+                return 0
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines.append(f"- {body}\n")
+            msg = "TODO " + body[:200]
+        else:
+            needle = flat(a.done)
+            hits = [
+                i
+                for i, l in enumerate(lines)
+                if l.startswith("- ") and needle and needle in flat(l)
+            ]
+            if len(hits) != 1:
+                print(
+                    f"REFUSE done: {len(hits)} QUEUE lines match '{needle[:60]}'"
+                    + "".join(f"\n  {flat(lines[i])[:160]}" for i in hits)
+                )
+                return 1
+            gone = flat(lines.pop(hits[0])[2:])
+            decision("QUEUE done: " + gone)
+            msg = f"DONE {gone[:200]} (queue {sum(1 for l in lines if l.startswith('- '))})"
+        tmp = QUEUE.with_name(f".QUEUE.md.{os.getpid()}.tmp")
+        tmp.write_text("".join(lines), encoding="utf-8")
+        os.replace(tmp, QUEUE)
+        print(msg)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

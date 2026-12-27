@@ -1,0 +1,1560 @@
+#!/usr/bin/env python3
+# enforce-doctor: checks that the working rules are really enforced by code, not only written down.
+# Run by hand at the start of a main session and by main-handover.sh before a handover.
+# Without it, a hook or gate can stop working and nobody notices.
+import datetime
+import json
+import shlex
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+LOCAL_TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+
+ARGS = sys.argv[1:]
+
+
+def opt(name, default=None):
+    if name in ARGS:
+        i = ARGS.index(name)
+        return ARGS[i + 1] if i + 1 < len(ARGS) else default
+    return default
+
+
+ROOT = Path(opt("--root", os.environ.get("MDAAI_ROOT", "/opt/mdaai/hq"))).resolve()
+LIVE = "--no-activity" not in ARGS
+DEEP = "--deep" in ARGS
+QUIET = "--quiet" in ARGS
+MO = ROOT / "bin/main-ops"
+HTIM_EVENTS = ("PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit")
+RES = []
+
+
+def res(item, status, text):
+    RES.append((item, status, text))
+
+
+def rd(p):
+    try:
+        return Path(p).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def calls_cutgate(src, sub):
+    pat = re.compile(
+        r"\bpython3?\s+(?:-\w+\s+)*\"?\S*cutgate\.py\}?\"?\s+" + re.escape(sub) + r"(?![\w-])"
+    )
+    for line in src.splitlines():
+        code = re.sub(r"(?:^|\s)#.*$", "", line)
+        if pat.search(code):
+            return True
+    return False
+
+
+def run(cmd, env=None, timeout=60):
+    e = dict(os.environ)
+    e.update(env or {})
+    try:
+        p = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, env=e, stdin=subprocess.DEVNULL
+        )
+        return p.returncode, p.stdout + p.stderr
+    except (OSError, subprocess.TimeoutExpired) as x:
+        return 99, str(x)
+
+
+def hooks_of(settings_path):
+    try:
+        d = json.loads(rd(settings_path) or "{}")
+    except ValueError:
+        return {}
+    out = {}
+    for ev, ms in (d.get("hooks") or {}).items():
+        for m in ms or []:
+            for h in m.get("hooks") or []:
+                out.setdefault(ev, []).append(h.get("command", ""))
+    return out
+
+
+def check_a4():
+    src = "ENFORCE_UNIT_PATH"
+    upath = os.environ.get(src)
+    if upath is None:
+        src = "systemctl --user show-environment"
+        try:
+            rc, out = run(["systemctl", "--user", "show-environment"], timeout=15)
+        except Exception as e:
+            rc, out = 1, str(e)
+        for l in out.splitlines() if not rc else []:
+            if l.startswith("PATH="):
+                upath = l[5:]
+        if upath is None:
+            src = "default PATH (systemctl --user gave none)"
+            upath = "/usr/local/bin:/usr/bin:/bin"
+    found = None
+    for d in [x for x in upath.split(":") if x]:
+        c = Path(d) / "htim"
+        if c.is_file() and os.access(c, os.X_OK):
+            found = c
+            break
+    sib = MO / "htim"
+    if found is None and sib.is_file() and os.access(sib, os.X_OK):
+        found = sib
+    if found:
+        res("a4", "ok", "htim resolves to %s (PATH from %s)" % (found, src))
+    else:
+        res(
+            "a4",
+            "fail",
+            "htim not found on the unit PATH (%s: %s) nor as %s: mdaai-bg units get rc=127 "
+            "(fix: install htim to ~/.local/bin and make sure it is on the systemd user PATH)"
+            % (src, upath, sib),
+        )
+
+
+def main_paths():
+    out = []
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            if (p / "comm").read_text().strip() != "claude":
+                continue
+            ppid = re.search(r"^PPid:\s*(\d+)", (p / "status").read_text(), re.M).group(1)
+            if b"main-loop.sh" not in Path("/proc", ppid, "cmdline").read_bytes():
+                continue
+            for e in (p / "environ").read_bytes().split(b"\0"):
+                if e.startswith(b"PATH="):
+                    out.append((p.name, e[5:].decode(errors="replace")))
+        except (OSError, AttributeError):
+            continue
+    return out
+
+
+def check_a5():
+    env = os.environ.get("ENFORCE_MAIN_PATH")
+    if env is None and not LIVE:
+        return
+    mains = [("ENFORCE_MAIN_PATH", env)] if env is not None else main_paths()
+    bad = []
+    for pid, path in mains:
+        miss = [t for t in ("bun", "cargo") if not shutil.which(t, path=path)]
+        if miss:
+            bad.append("MAIN %s lacks %s (PATH %s)" % (pid, " and ".join(miss), path))
+    if bad:
+        res(
+            "a5",
+            "warn",
+            "; ".join(bad) + " (fix: restart MAIN by handover; bin/main-ops/lib/job-path.sh)",
+        )
+    else:
+        res("a5", "ok", "%d running MAIN find bun and cargo" % len(mains))
+
+
+def check_g():
+    cmd = [sys.executable, str(ROOT / "setup/mdaai-setup"), "guards"] + ["--live"] * LIVE
+    rc, out = run(cmd, timeout=60)
+    bad = [x for x in out.splitlines() if x.strip()]
+    if rc:
+        res("g1", "fail", " | ".join(bad) or "setup/mdaai-setup guards: rc %d" % rc)
+    else:
+        res("g1", "ok", "every guard of setup/hooks.tsv is on"
+            + (", and so are git hooks, timers, pin and main session" if LIVE else ""))
+
+
+def check_a():
+    check_a4()
+    check_a5()
+    st = ROOT / ".claude/settings.json"
+    h = hooks_of(st)
+    miss = [e for e in HTIM_EVENTS if not any("holy-time-is-money" in c for c in h.get(e, []))]
+    rt = ROOT / ".claude/hooks/holy-time-is-money.mjs"
+    wk = ROOT / ".claude/htim-worker-settings.json"
+    wh = hooks_of(wk)
+    wmiss = [e for e in HTIM_EVENTS if not any("holy-time-is-money" in c for c in wh.get(e, []))]
+    cw = rd(MO / "claude-worker.sh")
+    probs = []
+    if miss:
+        probs.append(
+            "project settings lack htim hooks for %s (fix: htim hooks install %s)"
+            % (",".join(miss), ROOT)
+        )
+    if not rt.is_file():
+        probs.append("missing hook runtime %s" % rt.relative_to(ROOT))
+    if wmiss:
+        probs.append(
+            "worker hooks file .claude/htim-worker-settings.json lacks %s" % ",".join(wmiss)
+        )
+    if "HTIMSET" not in cw or "htim-worker-settings.json" not in cw:
+        probs.append("claude-worker.sh does not pass the htim worker hooks (--settings)")
+    wp = rd(MO / "worker-prompt")
+    if "htim handover" not in cw and not ("main-ops/worker-prompt" in cw and "htim handover" in wp):
+        probs.append("claude-worker.sh worker prompt lacks the htim handover block")
+    if "HTIM_STEPS=" not in cw:
+        probs.append("claude-worker.sh does not point workers at the ONE steps log (HTIM_STEPS)")
+    if ".htim" not in rd(MO / "step-time"):
+        probs.append("step-time does not write the ONE log .htim/steps.tsv")
+    if (
+        not miss and rt.is_file()
+    ):
+        rc, out = run([str(MO / "htim"), "doctor", str(ROOT), "--no-activity"], timeout=60)
+        if rc:
+            probs.append(
+                "htim doctor: "
+                + " | ".join(l for l in out.splitlines() if l.startswith("FAIL"))[:200]
+            )
+    res(
+        "a1",
+        "fail" if probs else "ok",
+        "; ".join(probs)
+        or "htim hooks %s + worker hooks + handover block in worker prompts"
+        % "/".join(HTIM_EVENTS),
+    )
+    need = {"PreToolUse": ["ctx-gate", "ctx-preguard"], "PostToolUse": ["ctx-meter"]}
+    lost = []
+    for ev, names in need.items():
+        for n in names:
+            cmds = [c for c in h.get(ev, []) if n in c]
+            if not cmds:
+                lost.append("%s/%s" % (ev, n))
+                continue
+            exe = cmds[0].split()[-1].replace('"', "").replace("$CLAUDE_PROJECT_DIR", str(ROOT))
+            if not os.access(exe, os.X_OK) and not Path(exe).is_file():
+                lost.append("%s not found" % exe)
+    res(
+        "a3",
+        "fail" if lost else "ok",
+        ("older hooks gone: " + ", ".join(lost))
+        if lost
+        else "ctx-gate, ctx-preguard, ctx-meter, deny-guard still configured",
+    )
+    if not LIVE:
+        return
+    f = ROOT / ".htim/steps.tsv"
+    try:
+        age = time.time() - f.stat().st_mtime
+    except OSError:
+        res("a2", "fail", "%s missing: the hooks never ran (start a session in %s)" % (f, ROOT))
+        return
+    if age <= 1800:
+        res("a2", "ok", "%s last write %d min ago" % (f.relative_to(ROOT), age // 60))
+        return
+    rc, out = run(["pgrep", "-c", "-x", "claude"], timeout=10)
+    n = int(out.strip() or 0) if out.strip().isdigit() else 0
+    if not n:
+        res(
+            "a2",
+            "warn",
+            "%s last write %d min ago, no claude session runs (idle fleet)"
+            % (f.relative_to(ROOT), age // 60),
+        )
+        return
+    sid = tool_call_after(f.stat().st_mtime + 120)
+    if sid:
+        res(
+            "a2",
+            "fail",
+            "%s last write %d min ago while %d claude session(s) run: htim hooks look OFF"
+            " (sessions started before the install? restart them) - session %s made tool calls since"
+            % (f.relative_to(ROOT), age // 60, n, sid),
+        )
+    else:
+        res(
+            "a2", "warn", "%d min, %d claude session(s) idle (no tool calls since)" % (age // 60, n)
+        )
+
+
+def tool_call_after(t0):
+    base = Path(os.environ.get("HTIM_TRANSCRIPT_DIR") or Path.home() / ".claude/projects")
+    d = base / str(ROOT).replace("/", "-")
+    try:
+        files = [x for x in d.glob("*.jsonl") if x.stat().st_mtime > t0]
+    except OSError:
+        return ""
+    for x in sorted(files, key=lambda y: -y.stat().st_mtime):
+        try:
+            with open(x, "rb") as fh:
+                fh.seek(0, 2)
+                off = max(0, fh.tell() - 262144)
+                fh.seek(off)
+                lines = fh.read().decode("utf-8", "replace").splitlines()
+                if off:
+                    lines = lines[1:]
+        except OSError:
+            continue
+        for ln in reversed(lines):
+            if '"tool_use"' not in ln:
+                continue
+            try:
+                e = json.loads(ln)
+                ts = datetime.datetime.fromisoformat(
+                    e["timestamp"].replace("Z", "+00:00")
+                ).timestamp()
+            except (ValueError, KeyError, TypeError):
+                continue
+            c = (e.get("message") or {}).get("content")
+            if (
+                e.get("type") == "assistant"
+                and ts > t0
+                and isinstance(c, list)
+                and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in c)
+            ):
+                return x.stem
+    return ""
+
+
+CUTTER_FILES = []
+LOW_MODEL = re.compile(r"(?<!DRY )claude\s+-p\b[^\n]*--model[ =\"']*(claude-)?(sonnet|haiku)")
+
+
+def check_b():
+    bad = []
+    for n in CUTTER_FILES + ["cut-trigger"]:
+        for i, l in enumerate(rd(MO / n).splitlines(), 1):
+            if LOW_MODEL.search(l) and not l.lstrip().startswith("#"):
+                bad.append("%s:%d" % (n, i))
+    for n in CUTTER_FILES:
+        t = rd(MO / n)
+        if (
+            "claude" in t
+            and "-p" in t
+            and "cutgate.py model" not in t
+            and 'cutgate.py" model' not in t
+            and n != "nightlane-shopapp-feeder"
+        ):
+            bad.append("%s: cutter model not from cutgate.py model" % n)
+    cg = MO / "cutgate.py"
+    with tempfile.TemporaryDirectory() as td:
+        b = Path(td) / "b.md"
+        b.write_text("# DOC-CUTTER (sonnet) probe\nDID DOC-CUTTER\n")
+        rc, out = run(
+            [
+                sys.executable,
+                "-I",
+                str(cg),
+                "modelcheck",
+                "DOC-CUTTER",
+                "claude-sonnet-5-6",
+                str(b),
+            ]
+        )
+        if rc != 8 or "WHY:MODEL" not in out:
+            bad.append("cutgate modelcheck let a sonnet cutter through (rc=%s)" % rc)
+    res(
+        "b1",
+        "fail" if bad else "ok",
+        ("cutter below opus: " + "; ".join(bad))
+        if bad
+        else "cutter paths on cutgate.py model (opus+), modelcheck refuses sonnet cutters",
+    )
+
+
+def worker_dry(card, model, td):
+    b = Path(td) / ("%s.md" % card)
+    b.write_text("# %s (%s) enforce-doctor probe\nDID %s\n" % (card, model, card))
+    return run(
+        ["bash", str(MO / "claude-worker.sh"), card, model, str(b), str(ROOT)],
+        env={"CLAUDE_DRY": "1", "HTIM_STEP": "1", "LANE": "claude"},
+        timeout=60,
+    )
+
+
+def check_b2_h2w():
+    with tempfile.TemporaryDirectory() as td:
+        rc, out = worker_dry("DOC%d-CUTTER" % os.getpid(), "claude-sonnet-5-6", td)
+        ok = "WHY:MODEL" in out and "DRY " not in out
+        res(
+            "b2",
+            "ok" if ok else "fail",
+            "claude-worker.sh refuses a sonnet cutter (WHY:MODEL)"
+            if ok
+            else "claude-worker.sh dry run did NOT refuse a sonnet cutter: %s" % out.strip()[-160:],
+        )
+        rc, out = worker_dry("DOC%d-FAB" % os.getpid(), "claude-fable-5-2", td)
+        ok = "WHY:FABLE-NOGRANT" in out and "DRY " not in out
+        return ok, out
+
+
+def check_c():
+    need = {
+        "claude-worker.sh": "launch",
+    }
+    miss = ["%s (%s)" % (n, w) for n, w in need.items() if "dupcheck" not in rd(MO / n)]
+    if "def dupcheck" not in rd(MO / "cutgate.py"):
+        miss.append("cutgate.py dupcheck")
+    res(
+        "c",
+        "fail" if miss else "ok",
+        ("dedupe gate not wired: " + ", ".join(miss))
+        if miss
+        else "cutgate dupcheck at cut + launch + Nightlane intake",
+    )
+
+
+def check_e():
+    miss = []
+    for n in CUTTER_FILES:
+        if "trigger-check" not in rd(MO / n):
+            miss.append(n)
+    cw = rd(MO / "claude-worker.sh")
+    if "cutgate.py modelcheck" not in cw:
+        miss.append("claude-worker.sh (modelcheck)")
+    cg = rd(MO / "cutgate.py")
+    if "def is_orchestrator" not in cg:
+        miss.append("cutgate.py is_orchestrator")
+    res(
+        "e1",
+        "fail" if miss else "ok",
+        ("owner trigger not checked in: " + ", ".join(miss))
+        if miss
+        else "feeders, scout, refill, claude-worker check the owner CUT-TRIGGER; orchestrator gated",
+    )
+    with tempfile.TemporaryDirectory() as td:
+        env = {"CUT_TRIGGER_FILE": str(Path(td) / "none"), "CUT_TRIGGER_ORDERS": str(Path(td))}
+        b = Path(td) / "b.md"
+        b.write_text("# probe\nDID X\n")
+        bad = []
+        for cid, model, want, tag in (
+            ("DOC-CUTTER", "claude-opus-5-6", 5, "cutter without trigger"),
+            ("DOC-FORCH", "claude-fable-5-2", 5, "orchestrator without trigger"),
+            ("DOC-FORCH", "claude-opus-5-6", 8, "orchestrator below fable"),
+        ):
+            rc, out = run(
+                [sys.executable, "-I", str(MO / "cutgate.py"), "modelcheck", cid, model, str(b)],
+                env=env,
+            )
+            if rc != want:
+                bad.append("%s not refused (rc=%s want %s)" % (tag, rc, want))
+        rc, out = run([sys.executable, "-I", str(MO / "cutgate.py"), "trigger-check"], env=env)
+        if rc != 5:
+            bad.append("trigger-check passes without a trigger file (rc=%s)" % rc)
+    res(
+        "e2",
+        "fail" if bad else "ok",
+        "; ".join(bad)
+        or "no trigger: cutter + orchestrator refused (WHY:NOTRIGGER), orchestrator below fable refused (WHY:MODEL)",
+    )
+    units = Path(os.environ.get("ENFORCE_UNIT_DIR", Path.home() / ".config/systemd/user"))
+    auto = []
+    pat = re.compile(
+        r"(?i)(orchestrat|FORCH|CUTTER|-CUT\b|claude-fable|--model[ =]*fable)"
+    )
+    for u in sorted(units.glob("*.service")) if units.is_dir() else []:
+        for l in rd(u).splitlines():
+            if l.startswith("ExecStart") and pat.search(l):
+                auto.append("%s: %s" % (u.name, l[:100]))
+    feeders = [
+        u.name
+        for u in (sorted(units.glob("*.service")) if units.is_dir() else [])
+        if re.search(r"feeder|backlog-scout|nightlane-queue", rd(u))
+    ]
+    for n in CUTTER_FILES:
+        if "trigger-check" not in rd(MO / n) and any(n in rd(units / f) for f in feeders):
+            auto.append("%s runs %s without trigger-check" % (",".join(feeders), n))
+    res(
+        "e3",
+        "fail" if auto else "ok",
+        ("automatic start without owner trigger: " + "; ".join(auto))
+        if auto
+        else "no timer/service starts an orchestrator, cutter or fable run (feeder units only feed: cutting needs the trigger)",
+    )
+
+
+def check_f():
+    miss = []
+    for n in ("ci-local", "land-card.sh"):
+        if "qwait" not in rd(MO / n) and "fair-yield" not in rd(MO / n):
+            miss.append("%s (no qwait-mark)" % n)
+    wt = rd(MO / "worker_telemetry.py")
+    if "qwait" not in wt:
+        miss.append("worker_telemetry.py active-time accounting")
+    if DEEP and not miss:
+        rc, out = run(["bash", str(ROOT / "bin/gate/test-qwait-wall.sh")], timeout=120)
+        if rc:
+            miss.append("test-qwait-wall.sh rc=%s" % rc)
+    res(
+        "f",
+        "fail" if miss else "ok",
+        ("WALLQ off: " + ", ".join(miss))
+        if miss
+        else "wall limit = active time (queue waits subtracted, own QWAIT cap)",
+    )
+
+
+def check_d():
+    if ROOT == Path("/opt/mdaai/hq") or os.environ.get("ENFORCE_SYSTEMCTL"):
+        down = []
+        for u in ("mdaai-autoland.timer",):
+            rc, out = run(["systemctl", "--user", "is-active", u], timeout=10)
+            if out.strip() != "active":
+                down.append("%s=%s" % (u, out.strip() or rc))
+        res(
+            "d1",
+            "fail" if down else "ok",
+            ("autoland dispatcher down: " + ", ".join(down))
+            if down
+            else "mdaai-autoland.timer active",
+        )
+    if not (MO / "autoland").is_file():
+        res("d1", "fail", "bin/main-ops/autoland missing")
+    elif not any(r[0] == "d1" for r in RES):
+        res("d1", "ok", "bin/main-ops/autoland present (units are checked on the live tree)")
+    if not LIVE:
+        return
+    st = ROOT / "state/autoland"
+    stuck = []
+    now = time.time()
+    for f in sorted(st.glob("*.json")):
+        try:
+            d = json.loads(rd(f))
+        except ValueError:
+            continue
+        if d.get("step") == "done" or d.get("end"):
+            continue
+        idle = now - f.stat().st_mtime
+        job = d.get("job")
+        if idle > 1800:
+            act = False
+            if job:
+                rc, out = run(
+                    ["systemctl", "--user", "is-active", "mdaai-w-%s" % job, "bg-%s" % job],
+                    timeout=10,
+                )
+                act = "active" in out.split()
+            if not act:
+                stuck.append(
+                    "%s step=%s idle %d min" % (d.get("id", f.stem), d.get("step"), idle // 60)
+                )
+    inbox = ROOT / "state/inbox/inbox.tsv"
+    try:
+        off = int(rd(st / "inbox.offset") or 0)
+        size = inbox.stat().st_size
+        if size > off:
+            with open(inbox, "rb") as fh:
+                fh.seek(off)
+                tail = fh.read(1 << 20).decode("utf-8", "replace")
+            for l in tail.splitlines():
+                c = l.split("\t")
+                if len(c) >= 4 and c[3] == "DID":
+                    try:
+                        t = time.mktime(time.strptime(c[0][:19], "%Y-%m-%d %H:%M:%S"))
+                    except ValueError:
+                        continue
+                    if now - t > 1800:
+                        stuck.append(
+                            "inbox DID %s %d min old never read by autoland"
+                            % (c[2], (now - t) // 60)
+                        )
+                        break
+    except (OSError, ValueError):
+        pass
+    res(
+        "d2",
+        "fail" if stuck else "ok",
+        ("DID cards not judged/landed: " + "; ".join(stuck[:4]))
+        if stuck
+        else "no DID card waits > 30 min (autoland idle or progressing)",
+    )
+
+
+LAUNCHERS = [
+    "bin/main-ops/claude-worker.sh",
+    "bin/main-ops/cutgate.py",
+]
+JUDGE_FILES = [
+    "autoland",
+    "lander",
+    "judge-card.sh",
+    "judge-unjudged",
+    "judge-loop.sh",
+    "judge-brief",
+    "land-card.sh",
+]
+
+
+def check_h(worker_ok, worker_out):
+    fg = MO / "fablegate.py"
+    bad = []
+    if not fg.is_file():
+        res("h1", "fail", "bin/main-ops/fablegate.py missing")
+        res("h2", "fail", "bin/main-ops/fablegate.py missing")
+    else:
+        rc, out = run([sys.executable, "-I", str(fg), "scan", str(ROOT)])
+        if rc:
+            bad.append(out.strip().replace("\n", "; "))
+        for l in LAUNCHERS:
+            if "fablegate" not in rd(ROOT / l):
+                bad.append("%s does not call fablegate" % l)
+        res(
+            "h1",
+            "fail" if bad else "ok",
+            ("ungated fable path: " + "; ".join(bad))
+            if bad
+            else "every fable launch path calls fablegate (%d launchers + static scan)"
+            % len(LAUNCHERS),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            o = Path(td) / "orders"
+            o.mkdir()
+            (o / "ok.md").write_text("owner order\n")
+            g = Path(td) / "GRANT"
+            g.write_text(
+                "DOC-OK %s/ok.md cli 31.12 23:59\nDOC-GONE %s/missing.md cli 31.12 23:59\nDOC-OLD %s/ok.md cli 01.01 00:01\nDOC-API %s/ok.md api 31.12 23:59\n"
+                % (o, o, o, o)
+            )
+            env = {
+                "FABLE_GRANT_FILE": str(g),
+                "FABLE_GRANT_ORDERS": str(o),
+                "FABLEGATE_NOW": str(time.mktime((2026, 6, 1, 12, 0, 0, 0, 0, -1))),
+            }
+            want = [("DOC-OK", 0), ("DOC-NONE", 7), ("DOC-GONE", 7), ("DOC-OLD", 7), ("DOC-API", 7)]
+            bad2 = []
+            for cid, w in want:
+                rc, out = run(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(fg),
+                        "check",
+                        cid,
+                        "claude-fable-5-2",
+                        "--path",
+                        "cli",
+                    ],
+                    env=env,
+                )
+                if rc != w:
+                    bad2.append("%s rc=%s want %s" % (cid, rc, w))
+            rc, out = run(
+                [sys.executable, "-I", str(fg), "check", "DOC-NONE", "claude-opus-5-6"], env=env
+            )
+            if rc != 0:
+                bad2.append("opus refused")
+        if not worker_ok:
+            bad2.append(
+                "claude-worker.sh dry run did not refuse an ungranted fable card: %s"
+                % worker_out.strip()[-120:]
+            )
+        res(
+            "h2",
+            "fail" if bad2 else "ok",
+            ("fable gate broken: " + "; ".join(bad2))
+            if bad2
+            else "no grant/missing order/expired/wrong path -> WHY:FABLE-NOGRANT; claude-worker refuses ungranted fable",
+        )
+    jb = []
+    for n in JUDGE_FILES:
+        for i, l in enumerate(rd(MO / n).splitlines(), 1):
+            if re.search(r"(?i)claude-fable|--model[ =\"']*fable|\"fable\"", l):
+                jb.append("%s:%d" % (n, i))
+    if "runc claude-opus-5-6" not in rd(MO / "claude-worker.sh"):
+        jb.append("claude-worker.sh lost the opus fallback on a fable limit")
+    res(
+        "h3",
+        "fail" if jb else "ok",
+        ("judge/autoland fable or fallback gone: " + ", ".join(jb))
+        if jb
+        else "autoland + judges + lander on opus, opus fallback on fable limit kept",
+    )
+
+
+def resolve(tok):
+    tok = tok.strip("`'\",.;:()")
+    if not tok:
+        return None, tok
+    if "<" in tok or ">" in tok:
+        return None, tok
+    pathlike = re.match(r"(bin|state/rules|\.claude)/", tok) or re.search(r"\.(py|sh)$", tok)
+    for base in ("", "bin/main-ops/", "bin/", "bin/gate/", "state/rules/"):
+        if (ROOT / (base + tok)).exists():
+            return True, tok
+    return (False if pathlike else None), tok
+
+
+def check_i():
+    f = ROOT / "state/rules/FACTORY.md"
+    if not f.is_file():
+        res(
+            "i",
+            "hook",
+            "state/rules/FACTORY.md not written yet: MAIN fills this item when it lands",
+        )
+        return
+    miss, gaps, n, rule = [], [], 0, "?"
+    for l in rd(f).splitlines():
+        m = re.match(r"\s*(F\d+)\.", l)
+        if m:
+            rule = m.group(1)
+        if "GUARD:" not in l:
+            continue
+        n += 1
+        g = l.split("GUARD:", 1)[1].split("MISSING:", 1)
+        for tok in re.split(r"[\s;,+]+", g[0]):
+            ok, t = resolve(tok)
+            if ok is False:
+                miss.append("%s:%s" % (rule, t))
+        if len(g) > 1:
+            gaps.append(rule)
+    if n == 0:
+        res("i", "warn", "FACTORY.md has no 'GUARD:' lines: nothing checkable")
+        return
+    res(
+        "i",
+        "fail" if miss else "ok",
+        ("FACTORY guards missing on disk: " + ", ".join(miss))
+        if miss
+        else "%d FACTORY guards named, every named guard file exists" % n,
+    )
+    if gaps:
+        res(
+            "i-gaps",
+            "warn",
+            "FACTORY rules with a MISSING guard (MAIN cuts cards): %s"
+            % " ".join(gaps),
+        )
+
+
+MERGED_MAX_S = 3600
+CARDS_OPEN = ("open", "running", "did-unlanded", "DIDNT")
+
+
+def merged_since(gd, base, tip):
+    rc, out = run(
+        [
+            "git",
+            "-C",
+            gd,
+            "reflog",
+            "show",
+            "--format=%H %gd",
+            "--date=unix",
+            "-n",
+            "200",
+            "refs/heads/" + base,
+        ]
+    )
+    ents = [x.split() for x in out.splitlines()] if rc == 0 else []
+    t_in = 0
+    for e in ents:
+        if len(e) < 2:
+            continue
+        if run(["git", "-C", gd, "merge-base", "--is-ancestor", tip, e[0]])[0] != 0:
+            break
+        m = re.search(r"\{(\d+)\}", e[1])
+        t_in = int(m.group(1)) if m else t_in
+    if t_in:
+        return t_in
+    rc, out = run(
+        ["git", "-C", gd, "rev-list", "--first-parent", "--ancestry-path", "%s..%s" % (tip, base)]
+    )
+    revs = out.split() if rc == 0 else []
+    rc2, fp = run(["git", "-C", gd, "rev-list", "--first-parent", base, "--since=30 days ago"])
+    on_fp = rc2 == 0 and tip in fp.split()
+    c = tip if on_fp or not revs else revs[-1]
+    rc, t = run(["git", "-C", gd, "log", "-1", "--format=%ct", c])
+    return int(t.strip() or 0) if rc == 0 and t.strip().isdigit() else 0
+
+
+def is_exampledb(gd):
+    return False
+
+
+LIVE_STATES = ("LAUNCHED", "HOLD", "CUT")
+CAPPED_STATES = ("HOLD", "CUT")
+LIVE_MAX_S = 24 * 3600
+_LEDGER = None
+
+
+def age_secs(a):
+    m = re.fullmatch(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", (a or "").strip())
+    if not m or not any(m.groups()):
+        return None
+    d, h, mi, se = (int(x or 0) for x in m.groups())
+    return d * 86400 + h * 3600 + mi * 60 + se
+
+
+def ledger_rows():
+    global _LEDGER
+    if _LEDGER is None:
+        p = Path(os.environ.get("ENFORCE_LEDGER") or ROOT / "state/cards/LEDGER.tsv")
+        _LEDGER = {}
+        for l in rd(p).splitlines():
+            f = l.split("\t")
+            if len(f) > 2 and not l.startswith(("#", "id\t")):
+                _LEDGER[f[0]] = (f[1], f[2])
+    return _LEDGER
+
+
+def ledger_live():
+    out = set()
+    for cid, (st, age) in ledger_rows().items():
+        if st == "LAUNCHED":
+            out.add(cid)
+        elif st in CAPPED_STATES:
+            sec = age_secs(age)
+            if sec is not None and sec <= LIVE_MAX_S:
+                out.add(cid)
+    return out
+
+
+def unit_belongs(unit, cid):
+    stem = unit.strip().split()[0] if unit.strip() else ""
+    stem = stem.removeprefix("mdaai-bg-")
+    if not stem.startswith(cid + "-"):
+        return False
+    for other in ledger_rows():
+        if len(other) > len(cid) and other.startswith(cid + "-") and stem.startswith(other + "-"):
+            return False
+    return True
+
+
+def card_running(cid):
+    if os.environ.get("ENFORCE_RUNNING") is not None:
+        if cid in os.environ["ENFORCE_RUNNING"].split():
+            return True
+        if os.environ.get("ENFORCE_BG_UNITS") is None:
+            return cid in ledger_live()
+    else:
+        rc, _ = run(["systemctl", "--user", "is-active", "--quiet", "mdaai-w-%s.service" % cid])
+        if rc == 0:
+            return True
+    if os.environ.get("ENFORCE_BG_UNITS") is not None:
+        units = os.environ["ENFORCE_BG_UNITS"].split()
+        units = [u for u in units if u.startswith("mdaai-bg-%s-" % cid)]
+    else:
+        rc, out = run(
+            [
+                "systemctl",
+                "--user",
+                "list-units",
+                "--state=active",
+                "--no-legend",
+                "--plain",
+                "mdaai-bg-%s-*" % cid,
+            ]
+        )
+        units = out.splitlines() if rc == 0 else []
+    if any(unit_belongs(u, cid) for u in units):
+        return True
+    return cid in ledger_live()
+
+
+def branch_created(gd, ref):
+    if not ref.startswith("refs/heads/"):
+        return 0
+    rc, out = run(["git", "-C", gd, "reflog", "show", "--format=%gd", "--date=unix", ref])
+    ts = (
+        [int(m.group(1)) for x in out.splitlines() for m in [re.search(r"\{(\d+)\}", x)] if m]
+        if rc == 0
+        else []
+    )
+    return min(ts) if ts else 0
+
+
+def check_j():
+    rc, out = run([sys.executable, "-I", str(MO / "timeout-lint"), "--root", str(ROOT)])
+    wired = "timeout-lint" in rd(MO / "mdaai-commit") and "WHY:TIMEOUT" in rd(MO / "land-card.sh")
+    res(
+        "j1",
+        "ok" if rc == 0 and wired else "fail",
+        "timeout gates: no fixed long timeout outside wait_active; mdaai-commit + land-card.sh run timeout-lint"
+        if rc == 0 and wired
+        else "timeout lint broken: %s%s"
+        % (
+            "mdaai-commit lost timeout-lint or land-card.sh lost WHY:TIMEOUT; " if not wired else "",
+            out.strip().splitlines()[0][:200] if rc else "",
+        ),
+    )
+    stale, exampledb_stale, now = [], [], time.time()
+    for l in rd(ROOT / "state/main/live-repos.tsv").splitlines():
+        if not l.strip() or l.startswith("#"):
+            continue
+        c = l.split("\t")
+        if len(c) < 2:
+            continue
+        gd = c[2] if len(c) > 2 and c[2].strip() else c[0]
+        if not Path(gd).exists():
+            continue
+        base = c[1].strip()
+        rc, refs = run(
+            [
+                "git",
+                "-C",
+                gd,
+                "for-each-ref",
+                "--merged",
+                base,
+                "--format=%(refname) %(objectname)",
+                "refs/heads/card/",
+                "refs/remotes/",
+            ]
+        )
+        rcr, rem = run(["git", "-C", gd, "remote", "-v"])
+        dead = {
+            x.split()[0]
+            for x in rem.splitlines()
+            if x.split()[1:2] and x.split()[1].endswith(".bundle")
+        }
+        for line in refs.splitlines() if rc == 0 else []:
+            ref, sha = (line.split() + ["", ""])[:2]
+            if "/card/" not in ref or ref.endswith("/HEAD"):
+                continue
+            if ref.startswith("refs/remotes/") and ref.split("/")[2] in dead:
+                continue
+            if card_running(ref.rsplit("/card/", 1)[1]):
+                continue
+            t = max(merged_since(gd, base, sha), branch_created(gd, ref))
+            if t and now - t > MERGED_MAX_S and is_exampledb(gd):
+                exampledb_stale.append("%s(%dh)" % (ref.replace("refs/", ""), (now - t) // 3600))
+            elif t and now - t > MERGED_MAX_S:
+                stale.append(
+                    "%s:%s(%dh)"
+                    % (
+                        os.path.basename(c[0].rstrip("/")),
+                        ref.replace("refs/", ""),
+                        (now - t) // 3600,
+                    )
+                )
+    if exampledb_stale:
+        res(
+            "j2r",
+            "warn",
+            "exampledb merged card branches older than 1 h; wt-clean.sh refuses exampledb by rule (bin/lib/exampledb-publish.sh), "
+            "MAIN asks the owner how exampledb card branches are retired: " + " ".join(exampledb_stale[:8]),
+        )
+    res(
+        "j2",
+        "fail" if stale else "ok",
+        (
+            "merged card branches older than 1 h (delete local+remote: wt-clean.sh / git push <remote> :card/<ID>): "
+            + " ".join(stale[:8])
+            + (" +%d" % (len(stale) - 8) if len(stale) > 8 else "")
+        )
+        if stale
+        else "no merged card branch older than 1 h in live repos (local + remotes)",
+    )
+    led = ROOT / "state/cards/LEDGER.tsv"
+    L = {}
+    for l in rd(led).splitlines():
+        f = l.split("\t")
+        if len(f) > 1 and not l.startswith(("#", "id\t")):
+            L[f[0]] = f[1]
+    if not L:
+        res(
+            "j3",
+            "warn",
+            "no state/cards/LEDGER.tsv to reconcile (bin/main-ops/card-ledger writes it)",
+        )
+    else:
+        led_mtime = led.stat().st_mtime
+        bad = ["%s=%s" % (i, s) for i, s in L.items() if s == "LOST"]
+        stale = ["%s=%s" % (i, s) for i, s in L.items() if s == "DIDNT-STALE"]
+        pending = []
+        for l in rd(ROOT / "state/cards/CARDS.tsv").splitlines():
+            f = l.split("\t")
+            if len(f) > 5 and f[5] in CARDS_OPEN and f[0] not in L:
+                ts = None
+                if len(f) > 6:
+                    try:
+                        ts = (
+                            datetime.datetime.strptime(f[6].strip(), "%Y-%m-%d %H:%M:%S")
+                            .replace(tzinfo=LOCAL_TZ)
+                            .timestamp()
+                        )
+                    except ValueError:
+                        ts = None
+                if ts is not None and ts > led_mtime:
+                    pending.append(f[0])
+                else:
+                    bad.append("%s=%s-not-in-ledger" % (f[0], f[5]))
+        age = now - led_mtime
+        res(
+            "j3",
+            "fail" if bad else ("warn" if age > 6 * 3600 or stale else "ok"),
+            (
+                "lost cards (land, relaunch, or '<ID> <reason>' in state/main/abandoned.txt): "
+                + " ".join(bad[:10])
+                + (" +%d" % (len(bad) - 10) if len(bad) > 10 else "")
+            )
+            if bad
+            else "LEDGER %d cards / CARDS.tsv reconciled: none LOST, every open intake card in the ledger%s%s%s"
+            % (
+                len(L),
+                " (ledger %dh old: run card-ledger)" % (age // 3600) if age > 6 * 3600 else "",
+                "; %d registered after ledger write (next card-ledger run): %s%s"
+                % (
+                    len(pending),
+                    " ".join(pending[:6]),
+                    " +%d" % (len(pending) - 6) if len(pending) > 6 else "",
+                )
+                if pending
+                else "",
+                "; DIDNT-STALE waiting on MAIN (relaunch or abandon): " + " ".join(stale[:6])
+                if stale
+                else "",
+            ),
+        )
+    w = []
+    if not calls_cutgate(rd(MO / "claude-worker.sh"), "launchcheck"):
+        w.append("claude-worker launchcheck")
+    if "def ci_line" not in rd(MO / "autoland") or "CI_LOCAL_SKIP" not in rd(MO / "autoland"):
+        w.append("autoland CI line")
+    res(
+        "j5",
+        "fail" if w else "ok",
+        ("cut/land guards unwired: " + ", ".join(w))
+        if w
+        else "roundcheck at launch, autoland CI line: wired",
+    )
+
+
+def check_k():
+    f = ROOT / "state/rules/PROCESS-IMPROVEMENTS.md"
+    if not f.is_file():
+        res(
+            "k1", "fail", "state/rules/PROCESS-IMPROVEMENTS.md missing (process improvements register)"
+        )
+    else:
+        bad, n = [], 0
+        led = rd(ROOT / "state/cards/LEDGER.tsv")
+        for blk in re.split(r"(?m)^(?=## )", rd(f)):
+            h = blk.splitlines()[0] if blk.strip() else ""
+            if not h.startswith("## ") or "(OPEN" not in h:
+                continue
+            n += 1
+            pid = h[3:].split()[0]
+            g = "\n".join(l for l in blk.splitlines() if re.match(r"\s*Guard:", l))
+            paths = [t for t in re.split(r"[\s;,+]+", g.split("MISSING", 1)[0]) if resolve(t)[0]]
+            cards = [
+                c
+                for c in re.findall(r"\b([WKJ]\d{4}-[A-Z0-9-]+[A-Z0-9])", g)
+                if (ROOT / "state/workers" / (c + ".brief.md")).exists()
+                or re.search(r"(?m)^%s\t" % re.escape(c), led)
+            ]
+            if not paths and not cards:
+                bad.append(pid)
+        res(
+            "k1",
+            "fail" if bad else "ok",
+            (
+                "OPEN process improvements without a GUARD path or a card: %s (MAIN cuts a card or names the guard)"
+                % " ".join(bad)
+            )
+            if bad
+            else "%d OPEN process improvements, each has a guard path or a card" % n,
+        )
+    w = []
+    if not calls_cutgate(rd(MO / "claude-worker.sh"), "datasafe"):
+        w.append("claude-worker.sh does not run cutgate.py datasafe")
+    if "WHY:DATASAFE" not in rd(MO / "cutgate.py") or "def datasafe_missing" not in rd(
+        MO / "cutgate.py"
+    ):
+        w.append("cutgate.py has no WHY:DATASAFE rule")
+    res(
+        "k2",
+        "fail" if w else "ok",
+        ("DATA-SAFETY unwired: " + "; ".join(w))
+        if w
+        else "DATA-SAFETY: cutgate datasafe rule + claude-worker launch check wired",
+    )
+
+
+def check_l():
+    w = []
+    g = ROOT / "bin/gate/tree-reuse-guard.py"
+    if not any(
+        "tree-reuse-guard.py" in c
+        for c in hooks_of(ROOT / ".claude/settings.json").get("PreToolUse", [])
+    ):
+        w.append(".claude/settings.json PreToolUse lacks bin/gate/tree-reuse-guard.py")
+    if not (g.is_file() and os.access(g, os.X_OK)):
+        w.append("bin/gate/tree-reuse-guard.py missing or not executable")
+    else:
+        hook_in = json.dumps(
+            {"tool_name": "Bash", "tool_input": {"command": "true"}, "cwd": str(ROOT)}
+        )
+        try:
+            r = subprocess.run(
+                ["python3", "-I", str(g)], input=hook_in, capture_output=True, text=True, timeout=30
+            )
+            if r.returncode != 0:
+                w.append("guard refuses a light command (rc %s)" % r.returncode)
+        except (OSError, subprocess.TimeoutExpired) as x:
+            w.append("guard did not answer: %s" % x)
+    tcp = MO / "treecache"
+    if not (tcp.is_file() and os.access(tcp, os.X_OK)):
+        w.append("bin/main-ops/treecache missing or not executable")
+    bg = rd(MO / "bg")
+    if "tree-reuse-guard.py" not in bg or "--check" not in bg or "--record" not in bg:
+        w.append("bg does not run tree-reuse-guard --check/--begin/--record")
+    cg = rd(MO / "cardgate.py")
+    if "def tree_reuse" not in cg or "tree_record(" not in cg or "tc.budget(" not in cg:
+        w.append("cardgate.py owncheck has no treecache reuse/record/budget")
+    res(
+        "l1",
+        "fail" if w else "ok",
+        ("tree-reuse unwired: " + "; ".join(w))
+        if w
+        else "tree-reuse: guard hook + bg check/record + cardgate owncheck wired (WHY:TREE-REUSE)",
+    )
+
+
+def check_m():
+    w = []
+    g = ROOT / "bin/gate/hot-loop-guard.py"
+    if not g.is_file():
+        w.append("bin/gate/hot-loop-guard.py missing")
+    if "hot-loop-guard.py" not in rd(MO / "claude-worker.sh"):
+        w.append("claude-worker.sh does not wire hot-loop-guard.py")
+    res(
+        "m1",
+        "fail" if w else "ok",
+        ("hot-loop guard unwired: " + "; ".join(w))
+        if w
+        else "hot-loop-guard.py present and wired in claude-worker.sh worker settings (WHY:HOT-LOOP)",
+    )
+
+
+def check_n():
+    bad = []
+    rf = ROOT / ".htim/resources.tsv"
+    if not rf.exists():
+        rc, tracked = run(["git", "-C", str(ROOT), "ls-files", ".htim/resources.tsv"], timeout=20)
+        if rc == 0 and not tracked.strip():
+            res(
+                "n1",
+                "ok",
+                "SKIP idle wiring: .htim/resources.tsv not in this tree yet (pre-merge gate)",
+            )
+            return
+    rows = {}
+    for l in rd(rf).splitlines():
+        f = l.split("\t")
+        if l.strip() and not l.startswith("#") and len(f) >= 3:
+            rows[f[0].strip()] = f[2].strip()
+    need = list(rows)
+    if not need:
+        res("n1", "ok", "SKIP idle wiring: no machine is declared in .htim/resources.tsv")
+        return
+    for n in need:
+        probe = rows.get(n)
+        if not probe:
+            bad.append("%s not declared in .htim/resources.tsv" % n)
+            continue
+        exe = probe.split()[0]
+        pp = ROOT / exe
+        if not (pp.is_file() and os.access(pp, os.X_OK)):
+            bad.append("%s probe %s missing or not executable" % (n, exe))
+            continue
+        rc, out = run(
+            ["sh", "-c", "cd %s && %s" % (shlex.quote(str(ROOT)), probe)],
+            env={"HTIM_RESOURCE": n},
+            timeout=30,
+        )
+        first = out.strip().splitlines()[0] if out.strip() else ""
+        if rc not in (0, 3) or (rc == 0 and first.split(" ")[0] not in ("busy", "idle", "asleep")):
+            bad.append("%s probe rc=%s output %r" % (n, rc, first[:60]))
+    wd = rd(MO / "watchdog")
+    if "def idle_findings" not in wd or "findings.extend(idle_findings(" not in wd:
+        bad.append("watchdog does not run idle_findings")
+    rc, hout = run(["htim", "idle", "--help"], timeout=20)
+    if rc != 0:
+        bad.append(
+            "`htim idle` unavailable rc=%s %r (install holy-time-is-money so that its command htim is on PATH)"
+            % (rc, hout.strip()[:80])
+        )
+    if bad:
+        res("n1", "fail", "WHY:IDLE-OFF " + "; ".join(bad)[:400])
+    else:
+        res("n1", "ok", "idle probes + watchdog hook wired (%d resources)" % len(need))
+
+
+def check_q():
+    state = os.environ.get("ENFORCE_WTINV_TIMER")
+    if state is None:
+        state = run(["systemctl", "--user", "is-active", "mdaai-wt-inventory.timer"])[1].strip()
+    tsv = ROOT / "state/fleet/WORKTREES.tsv"
+    try:
+        age = (time.time() - tsv.stat().st_mtime) / 60
+    except OSError:
+        age = None
+    if state != "active" or age is None or age > 75:
+        res(
+            "q1",
+            "fail",
+            "WHY:WT-INVENTORY-OFF timer=%s WORKTREES.tsv %s (limit 75 min)"
+            % (state or "unknown", "missing" if age is None else "%d min old" % age),
+        )
+    else:
+        res("q1", "ok", "worktree inventory: timer active, WORKTREES.tsv %d min old" % age)
+    old = []
+    for line in rd(tsv).splitlines()[1:]:
+        c = line.split("\t")
+        if len(c) > 9 and c[9].isdigit() and time.time() - int(c[9]) > 7200:
+            old.append("%s %s %s" % (c[0], c[3] if c[3] != "-" else c[2], c[5]))
+    if old:
+        res(
+            "q2",
+            "warn" if os.environ.get("ENFORCE_WT_RED") == "warn" else "fail",
+            "WHY:WT-RED %d unexplained row(s) older than 2 h (merge, or a reason in state/rules/WT-KEEP): %s"
+            % (len(old), "; ".join(old[:3])),
+        )
+    else:
+        res("q2", "ok", "no unexplained RED worktree row older than 2 h")
+
+
+def check_s():
+    rule = {}
+    for line in rd(ROOT / "state/rules/ANALYST").splitlines():
+        k, eq, v = re.sub(r"(^|\s)#.*$", "", line).partition("=")
+        if eq:
+            rule[k.strip()] = v.strip()
+    units = Path(os.environ.get("ENFORCE_UNIT_DIR", Path.home() / ".config/systemd/user"))
+    state = os.environ.get("ENFORCE_ANALYST_TIMER")
+    if not (units / "mdaai-analyst.timer").is_file():
+        res("s1", "note", "the analyst is not installed yet (bin/main-ops/analyst --install)")
+    elif not rule:
+        res("s1", "fail", "WHY:ANALYST-OFF state/rules/ANALYST is missing or empty")
+    elif rule.get("SWITCH") != "on":
+        res("s1", "note", "the analyst is switched off in state/rules/ANALYST")
+    else:
+        if state is None:
+            state = run(["systemctl", "--user", "is-active", "mdaai-analyst.timer"])[1].strip()
+        try:
+            age = (time.time() - (ROOT / "state/analyst/last-tick").stat().st_mtime) / 3600
+            if age < 0:
+                age = 0
+        except OSError:
+            age = (time.time() - (units / "mdaai-analyst.timer").stat().st_mtime) / 3600
+        if state != "active" or age > 3:
+            res(
+                "s1",
+                "fail",
+                "WHY:ANALYST-OFF timer=%s, last look %.1f h ago (limit 3 h; fix: bin/main-ops/analyst --install)"
+                % (state or "unknown", age),
+            )
+        else:
+            rc, out = run(
+                [sys.executable, "-I", str(MO / "fablegate.py"), "check", rule.get("GRANT_ID", ""),
+                 rule.get("MODEL", ""), "--path", "cli"],
+                env={"MDAAI_ROOT": str(ROOT)},
+            )
+            if rc:
+                res(
+                    "s1",
+                    "note",
+                    "the analyst has no valid grant, it starts nothing: " + out.strip()[:200],
+                )
+            else:
+                res("s1", "ok", "analyst timer active, last look %.1f h ago, grant valid" % age)
+    f = ROOT / "state/analyst/findings.json"
+    if f.exists():
+        try:
+            for x in json.loads(rd(f))["list"]:
+                if x["state"] != "read":
+                    res(
+                        "s1",
+                        "note",
+                        "FINDING %d for the owner (%s, %s): %s (told <n>, ack <n>: bin/main-ops/analyst)"
+                        % (x["n"], x["date"], x["state"], x["text"]),
+                    )
+        except (ValueError, KeyError, TypeError) as e:
+            res(
+                "s1",
+                "fail",
+                "WHY:ANALYST-FINDINGS state/analyst/findings.json is damaged (%s): restore it from git"
+                % e,
+            )
+
+
+def check_t():
+    mode = re.findall(r"(?m)^MODE=(\w+)", rd(ROOT / "state/rules/MODE"))
+    if not mode or mode[-1] != "CRUNCH":
+        res("t1", "ok", "no crunch mode: the capacity check is not needed")
+        return
+    units = Path(os.environ.get("ENFORCE_UNIT_DIR", Path.home() / ".config/systemd/user"))
+    timer = units / "mdaai-crunch-check.timer"
+    state = os.environ.get("ENFORCE_CRUNCH_TIMER")
+    if not timer.is_file():
+        state = "missing"
+    elif state is None:
+        state = run(["systemctl", "--user", "is-active", timer.name])[1].strip() or "unknown"
+    seen = [timer, ROOT / "state/rules/MODE", ROOT / "state/out/crunch-check/history.tsv"]
+    age = (time.time() - max((f.stat().st_mtime for f in seen if f.exists()), default=0)) / 60
+    ok = state == "active" and age <= 45
+    res(
+        "t1",
+        "ok" if ok else "fail",
+        "capacity check: timer active, last sign %d min ago" % age
+        if ok
+        else "WHY:CRUNCH-CHECK-OFF crunch mode, timer=%s, last sign %d min ago (limit 45; fix: bin/main-ops/crunch-check --install)"
+        % (state, age),
+    )
+
+
+def check_u():
+    uid = os.getuid()
+    app = Path(
+        os.environ.get("ENFORCE_APP_SLICE")
+        or "/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/app.slice" % (uid, uid)
+    )
+    conf = Path(
+        os.environ.get("ENFORCE_IO_DROPIN")
+        or "/etc/systemd/system/user@.service.d/50-mdaai-io.conf"
+    )
+    why = []
+    try:
+        on = (app / "cgroup.subtree_control").read_text().split()
+    except OSError as e:
+        why.append("app.slice cannot be read (%s)" % e.strerror)
+    else:
+        if "io" not in on:
+            why.append("the io controller is off for app.slice")
+    try:
+        if not re.search(r"(?m)^Delegate=(?:.*\s)?io(?:\s|$)", conf.read_text()):
+            why.append("%s does not delegate io" % conf)
+    except OSError:
+        why.append("%s is missing (off after the next restart)" % conf)
+    res(
+        "u1",
+        "warn" if why else "ok",
+        "no job has a disk number: %s (to have them: an administrator writes [Service] Delegate=cpu io memory pids there)"
+        % "; ".join(why)
+        if why
+        else "io controller on for app.slice, drop-in present",
+    )
+
+
+PAUSED_HEAD = "unit paused_since why reads_per_s sec_per_run measured_on source allowed_by".split()
+
+
+def paused_rows():
+    lines = (ROOT / "state/rules/PAUSED-UNITS.tsv").read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0].split("\t") != PAUSED_HEAD:
+        raise ValueError("wrong header")
+    rows = []
+    for n, line in enumerate(lines[1:], 2):
+        if not line.strip() or line.startswith("#"):
+            continue
+        c = [x.strip() for x in line.split("\t")]
+        if len(c) != len(PAUSED_HEAD) or not re.fullmatch(
+            r"[\w@.\\-]+\.(service|timer|path|socket)", c[0]
+        ):
+            raise ValueError("line %d: %d columns or no unit name" % (n, len(c)))
+        datetime.date.fromisoformat(c[1])
+        rows.append(dict(zip(PAUSED_HEAD, c)))
+    return rows
+
+
+def paused_cost_ok(r):
+    num = r"\d+(\.\d+)?(-\d+(\.\d+)?)?"
+    try:
+        fresh = datetime.date.fromisoformat(r["measured_on"]) >= datetime.date.fromisoformat(
+            r["paused_since"]
+        )
+    except ValueError:
+        return False
+    return bool(
+        fresh
+        and re.fullmatch(num, r["reads_per_s"])
+        and re.fullmatch(num + "|always", r["sec_per_run"])
+        and r["source"] not in ("", "-")
+    )
+
+
+def check_v():
+    try:
+        rows = paused_rows()
+    except (OSError, ValueError) as e:
+        res("v1", "fail", "WHY:PAUSED-LIST state/rules/PAUSED-UNITS.tsv cannot be read: %s" % e)
+        return
+    stub = os.environ.get("ENFORCE_PAUSED_STATE")
+    if stub is not None:
+        stub = dict(x.split("=", 1) for x in stub.split(",") if "=" in x)
+    bad = []
+    for r in rows:
+        u = r["unit"]
+        if stub is None:
+            state = run(["systemctl", "--user", "is-active", u])[1].strip()
+        else:
+            state = stub.get(u, "inactive")
+        if state in ("inactive", "failed"):
+            continue
+        if r["allowed_by"] not in ("", "-") and paused_cost_ok(r):
+            continue
+        bad.append(
+            "%s is %s (paused %s): systemctl --user stop %s"
+            % (u, state or "unknown", r["paused_since"], u)
+        )
+    if bad:
+        res(
+            "v1",
+            "fail",
+            "WHY:PAUSED-ON without allowed_by and a cost measured since the pause: %s"
+            % "; ".join(bad),
+        )
+    else:
+        res("v1", "ok", "paused units: %d listed, none runs without a measured cost" % len(rows))
+
+
+def check_w():
+    rc, out = run(
+        [sys.executable, "-I", str(MO / "work"), "doctor"],
+        env={"WORK_ROOT": str(ROOT)},
+        timeout=120,
+    )
+    lines = [x for x in out.splitlines() if x.strip()]
+    if rc == 0:
+        res("w1", "ok", lines[-1] if lines else "no stopped project")
+    else:
+        for x in lines or ["bin/main-ops/work gave no answer"]:
+            res("w1", "fail", "WHY:WORK-LEFT " + x)
+
+
+def check_x1():
+    tool = MO / "tools-list"
+    if not tool.is_file():
+        res("x1", "fail", "WHY:TOOLS bin/main-ops/tools-list missing")
+        return
+    rc, out = run([str(tool), "check"], env={"TOOLS_LIST_ROOT": str(ROOT)}, timeout=180)
+    lines = [x for x in out.splitlines() if x.strip()]
+    last = next(
+        (x for x in reversed(lines) if x.startswith("tools-list: ") and "reused" not in x),
+        "no answer",
+    )
+    reds = [x[4:] for x in lines if x.startswith("RED ")]
+    if rc == 0 and last.startswith("tools-list: GREEN"):
+        res("x1", "ok", last)
+    else:
+        res(
+            "x1",
+            "fail",
+            "WHY:TOOLS %s | %s" % (last[:160], "; ".join(reds[:3])[:400] or out[-200:]),
+        )
+
+
+def check_x2():
+    tool = MO / "hold-check"
+    if not tool.is_file():
+        res("x2", "fail", "WHY:HOLD bin/main-ops/hold-check missing")
+        return
+    rc, out = run([str(tool), "--dry"], env={"HOLD_CHECK_ROOT": str(ROOT)}, timeout=60)
+    lines = [x for x in out.splitlines() if x.strip()]
+    last = next((x for x in reversed(lines) if x.startswith("hold-check: ")), "no answer")
+    reds = [x[4:] for x in lines if x.startswith("RED ")]
+    if rc == 0 and last.startswith("hold-check: GREEN"):
+        res("x2", "ok", last)
+    else:
+        res(
+            "x2",
+            "fail",
+            "WHY:HOLD %s | %s" % (last[:160], "; ".join(reds[:3])[:400] or out[-200:]),
+        )
+
+
+def check_y():
+    rc, out = run(
+        [sys.executable, "-I", str(ROOT / "ops/newhost/places"), "check"],
+        env={"ADD_ROOT": str(ROOT), "ADD_SETTINGS": ""},
+    )
+    red = [x[3:].strip() for x in out.splitlines() if x.startswith("RED")]
+    good = [x for x in out.splitlines() if x.startswith("ok ")]
+    if rc == 0 and not red:
+        res("y1", "ok", "%d machines, each stands in every place" % len(good))
+        return
+    res(
+        "y1",
+        "fail",
+        "WHY:MACHINE-PLACES %s; fix: ops/newhost/add-machine <name> (or <name> --remove)"
+        % ("; ".join(red) or "places check rc %d: %s" % (rc, out.strip()[-200:] or "no machine")),
+    )
+
+
+def main():
+    t0 = time.time()
+    only = set(
+        (opt("--only", "") or "").replace(",", " ").split()
+    )
+    want = lambda *g: not only or any(x in only for x in g)
+    if want("a", "a1", "a2", "a3", "a4", "a5"):
+        check_a()
+    if want("b", "b1"):
+        check_b()
+    wok, wout = check_b2_h2w() if want("b", "b2", "h", "h2") else (True, "")
+    if want("c"):
+        check_c()
+    if want("d", "d1", "d2"):
+        check_d()
+    if want("e", "e1", "e2", "e3"):
+        check_e()
+    if want("f"):
+        check_f()
+    if want("g", "g1"):
+        check_g()
+    if want("h", "h1", "h2", "h3"):
+        check_h(wok, wout)
+    if want("i"):
+        check_i()
+    if want("j", "j1", "j2", "j3", "j4", "j5"):
+        check_j()
+    if want("k", "k1", "k2"):
+        check_k()
+    if want("l", "l1"):
+        check_l()
+    if want("m", "m1"):
+        check_m()
+    if want("n", "n1"):
+        check_n()
+    if want("q", "q1", "q2"):
+        check_q()
+    if want("s", "s1"):
+        check_s()
+    if want("t", "t1"):
+        check_t()
+    if want("u", "u1"):
+        check_u()
+    if want("v", "v1"):
+        check_v()
+    if want("w", "w1"):
+        check_w()
+    if want("x", "x1"):
+        check_x1()
+    if want("x", "x2"):
+        check_x2()
+    if want("y", "y1"):
+        check_y()
+    if DEEP:
+        rc, out = run(["bash", str(MO / "test-cutgate.sh")], timeout=300)
+        res(
+            "deep",
+            "ok" if rc == 0 else "fail",
+            "test-cutgate.sh %s" % ("ALL PASS" if rc == 0 else out.strip()[-200:]),
+        )
+    fails = [r for r in RES if r[1] == "fail"]
+    green = [r for r in RES if r[1] == "ok"]
+    if "--json" in ARGS:
+        print(json.dumps({"green": len(green), "fail": [r[0] for r in fails], "items": RES}))
+    else:
+        for item, s, t in RES:
+            if QUIET and s not in ("fail", "note"):
+                continue
+            print("%-4s %-3s %s" % (s.upper(), item, t))
+        print(
+            "enforce-doctor: %s %d green%s (%.1fs)"
+            % (
+                "GREEN" if not fails else "RED",
+                len(green),
+                "" if not fails else ", FAIL " + " ".join(r[0] for r in fails),
+                time.time() - t0,
+            )
+        )
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

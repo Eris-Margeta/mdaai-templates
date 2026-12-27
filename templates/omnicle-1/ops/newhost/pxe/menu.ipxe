@@ -1,0 +1,7 @@
+#!ipxe
+# goes out as menu.ipxe and autoexec.ipxe (newer iPXE looks for the second by itself, before it has an address)
+isset ${netX/ip} || dhcp || echo no address from the router
+echo add-machine: asking @HTTP@ what this machine should do
+chain @HTTP@/boot.ipxe?mac=${netX/mac}&product=${product:uristring} || echo the machine starts from its own disk
+sleep 3
+exit 1

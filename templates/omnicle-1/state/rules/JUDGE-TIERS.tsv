@@ -1,0 +1,24 @@
+# JUDGE-TIERS.tsv: paths that ALWAYS get the opus judge, whatever the size.
+# Columns: tier (opus) <TAB> path glob (no "/" = basename at any depth; ** = any dirs). UI-FILES.tsv rows and ci_local_core FULL_PATHS are added by bin/main-ops/judge_tier.py.
+opus	**/*payment*
+opus	**/*checkout*
+opus	**/*billing*
+opus	**/*sync*
+opus	**/*auth*
+opus	**/*login*
+opus	**/*session*
+opus	**/migrations/**
+opus	**/migration/**
+opus	*.sql
+opus	bin/main-ops/autoland
+opus	bin/main-ops/lander
+opus	bin/main-ops/land-card.sh
+opus	bin/main-ops/cardgate.py
+opus	bin/main-ops/ci_local_core.py
+opus	**/*payment*/**
+opus	**/*checkout*/**
+opus	**/*billing*/**
+opus	**/*sync*/**
+opus	**/*auth*/**
+opus	**/*login*/**
+opus	**/*session*/**

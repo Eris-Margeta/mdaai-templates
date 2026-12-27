@@ -1,0 +1,117 @@
+#!/usr/bin/python3 -I
+# remind-at: sets a reminder for an exact time; at that minute one line stands in the inbox of the
+# main session.
+# Run by hand with a time, a name and a text; needs systemd user timers.
+# Without it, a promise with a time depends on somebody looking at the clock.
+import fcntl, os, re, subprocess, sys
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+LOCAL_TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+INBOX = os.environ.get("REMIND_INBOX", "/opt/mdaai/hq/state/inbox/inbox.tsv")
+SELF = os.path.abspath(__file__)
+ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def die(msg, rc=2):
+    print("remind-at: " + msg, file=sys.stderr)
+    sys.exit(rc)
+
+
+def now():
+    f = os.environ.get("REMIND_NOW")
+    if f:
+        return datetime.strptime(f, "%Y-%m-%d %H:%M").replace(tzinfo=LOCAL_TZ)
+    return datetime.now(LOCAL_TZ)
+
+
+def emit(rid, text):
+    line = "%s\tremind\t%s\tREMIND\t-\t%s\t-\n" % (
+        datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        rid,
+        text.replace("\n", " ").replace("\t", " ")[:120],
+    )
+    os.makedirs(os.path.dirname(INBOX), exist_ok=True)
+    with open(INBOX, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(line)
+        f.flush()
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def sc(*a):
+    return subprocess.run(["systemctl", "--user", *a], capture_output=True, text=True)
+
+
+def main(argv):
+    if argv and argv[0] == "--emit":
+        emit(argv[1], " ".join(argv[2:]))
+        return 0
+    if argv == ["--list"]:
+        r = sc("list-timers", "--all", "--no-legend", "--no-pager", "mdaai-remind-*")
+        print(r.stdout.strip() or "(none)")
+        return 0
+    if argv and argv[0] == "--cancel":
+        if len(argv) != 2 or not ID_RE.match(argv[1]):
+            die("usage: --cancel <id>")
+        for u in ("mdaai-remind-%s.timer" % argv[1], "mdaai-remind-%s.service" % argv[1]):
+            sc("stop", u)
+        print("REMIND-CANCELLED", argv[1])
+        return 0
+    tomorrow = False
+    if argv and argv[0] == "--tomorrow":
+        tomorrow, argv = True, argv[1:]
+    if not argv:
+        die("usage: remind-at [--tomorrow] <HH:MM | DD.MM HH:MM> <id> <text...>")
+    n = now()
+    m = re.match(r"^(\d{1,2}):(\d{2})$", argv[0])
+    try:
+        if m:
+            argv = argv[1:]
+            t = n.replace(hour=int(m[1]), minute=int(m[2]), second=0, microsecond=0)
+            if tomorrow:
+                t = (t + timedelta(days=1)).replace(hour=int(m[1]), minute=int(m[2]))
+        else:
+            m = re.match(r"^(\d{1,2})\.(\d{1,2})\.?$", argv[0])
+            m2 = re.match(r"^(\d{1,2}):(\d{2})$", argv[1]) if len(argv) > 1 and m else None
+            if not m2:
+                die("bad time: " + argv[0])
+            t = datetime(n.year, int(m[2]), int(m[1]), int(m2[1]), int(m2[2]), tzinfo=LOCAL_TZ)
+            argv = argv[2:]
+    except ValueError:
+        die("bad time")
+    if len(argv) < 2:
+        die("need <id> <text...>")
+    rid, text = argv[0], " ".join(argv[1:])
+    if not ID_RE.match(rid):
+        die("bad id (allowed [A-Za-z0-9._-]+): " + rid)
+    test_in = os.environ.get("REMIND_TEST_IN")
+    if not test_in and t <= n:
+        die(
+            "time %s is in the past (now %s)"
+            % (t.strftime("%Y-%m-%d %H:%M"), n.strftime("%Y-%m-%d %H:%M"))
+        )
+    cal = t.strftime("%Y-%m-%d %H:%M:00 ") + (os.environ.get("TZ") or "UTC")
+    unit = "mdaai-remind-" + rid
+    if os.environ.get("REMIND_DRY"):
+        print("ONCALENDAR " + cal)
+        return 0
+    cmd = [
+        "systemd-run",
+        "--user",
+        "--unit=" + unit,
+        "--timer-property=AccuracySec=1s",
+        "--collect",
+        "--setenv=REMIND_INBOX=" + INBOX,
+        "--quiet",
+    ]
+    cmd += ["--on-active=" + test_in] if test_in else ["--on-calendar=" + cal]
+    cmd += ["/usr/bin/python3", "-I", SELF, "--emit", rid, text]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        die("systemd-run failed: " + r.stderr.strip(), 1)
+    print("REMIND-SET %s %s unit=%s.timer" % (rid, t.strftime("%Y-%m-%d %H:%M"), unit))
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))

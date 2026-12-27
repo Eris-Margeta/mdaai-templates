@@ -1,0 +1,1018 @@
+#!/usr/bin/env bash
+# add-machine: the one way a machine comes to us, and the one way it leaves. Run on the controller.
+#   add-machine <name> [--for tests|storage|control|gpu] [--kind proxmox|debian] [--at <address>] [--plan]
+#   add-machine <name> --remove [--gone] [--plan]     out of every place again (--gone: the machine no longer exists)
+# --for   what it is for (default tests); this also chooses the kind: Proxmox, and Debian only where the work needs the bare machine
+# --at    address the machine has or is to get; without it the first free one of the settings
+# --plan  shows everything, changes nothing
+# Further: --ip <address of the VM> | --mac <card that may start over the network> | --leave-disk <disk>:<serial number> (never touched)
+#   --erase <disk>:<serial number>  the yes for one disk with data on it; it is asked for by name, nothing is erased without it
+#   --plan --hw <file>              the plan for hardware written in a file, no machine needed
+# Nobody answers at the address: the machine is installed over the network. Then, each step looks first and does only what is
+# add-machine: adds a new Proxmox or Debian machine from bare hardware to the queue and all lists.
+# Run on the controller with --plan first, then without it; --remove takes the machine out again.
+# Without it, each new machine is set up by hand and easily missed in one of the lists.
+set -euo pipefail
+ROOT=${ADD_ROOT:-$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)}
+HERE=$ROOT/ops/newhost
+export ADD_ROOT=$ROOT ADD_SSH_DIR=${ADD_SSH_DIR:-$HOME/.ssh}
+SSH_DIR=$ADD_SSH_DIR
+SLURM_SETUP=${ADD_SLURM_SETUP:-$ROOT/ops/slurm/slurm-setup}
+MADE=$ROOT/state/slurm/conf
+READY=${ADD_READY:-$ROOT/bin/main-ops/machines-ready}
+PXE=${ADD_PXE:-$HERE/pxe/setup.sh}
+NAME='' AT='' PLAN=0 HW='' IP='' LEAVE=' ' ERASE=' ' ROLE=tests TYPE='' MAC='' REMOVE=0 GONE=0
+say() { echo "add-machine: $*"; }
+no() {
+  echo "REFUSED: $*" >&2
+  exit 2
+}
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+usage() {
+  sed -n '3,11s/^# \{0,1\}//p' "$0" >&2
+  exit 64
+}
+while [ $# -gt 0 ]; do
+  case $1 in
+  --plan) PLAN=1 ;;
+  --remove) REMOVE=1 ;;
+  --gone) GONE=1 ;;
+  --at | --hw | --ip | --leave-disk | --for | --kind | --mac | --erase)
+    [ $# -gt 1 ] || usage
+    case $1 in
+    --at) AT=$2 ;; --hw) HW=$2 ;; --ip) IP=$2 ;; --for) ROLE=$2 ;; --kind) TYPE=$2 ;; --mac) MAC=$2 ;;
+    --erase) ERASE+="${2#/dev/} " ;; *) LEAVE+="${2#/dev/} " ;;
+    esac
+    shift
+    ;;
+  -*) usage ;;
+  *) [ -z "$NAME" ] && NAME=$1 || usage ;;
+  esac
+  shift
+done
+[[ $NAME =~ ^[a-z][a-z0-9-]{1,26}$ && $NAME != *-pve ]] || usage
+[[ -z $MAC || $MAC =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || usage
+ERASE_SAID=$ERASE LEAVE_SAID=$LEAVE
+is_ip() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+for a in "$AT" "$IP"; do [ -z "$a" ] || is_ip "$a" || usage; done
+[ -z "$HW" ] || { [ $PLAN = 1 ] && [ -r "$HW" ]; } || usage
+case $ROLE in
+tests) KIND_FOR=proxmox WHY='the jobs run in a VM: made again in minutes, the machine below stays clean' ;;
+control) KIND_FOR=proxmox WHY='a VM can be saved, moved and put back when the control program breaks' ;;
+storage) KIND_FOR=debian WHY='the disks must be seen directly: their health, their sleep, and a pool any other Debian can read' ;;
+gpu) KIND_FOR=debian WHY='the job needs the graphics card itself; this recipe does not pass a card into a VM' ;;
+*) usage ;;
+esac
+case $TYPE in
+'') TYPE=$KIND_FOR ;;
+"$KIND_FOR") ;;
+proxmox | debian) WHY="chosen by --kind; for $ROLE the recipe takes $KIND_FOR" ;;
+*) usage ;;
+esac
+
+places() { python3 -I "$HERE/places" "$@"; }
+declare -A SET
+ALL=$(places settings) || exit $?
+while IFS=$'\t' read -r k v; do SET[$k]=${SET[$k]+${SET[$k]}$'\n'}$v; done <<<"$ALL"
+setting() {
+  if [ -n "${SET[$1]+x}" ]; then printf '%s\n' "${SET[$1]}"; elif [ $# -gt 1 ]; then printf '%s\n' "$2"; else
+    echo "add-machine: the settings file has no $1" >&2; return 2
+  fi
+}
+CONTROLLER=$(setting controller)
+KEY=$(setting key) && KEY=${KEY/#\~/$HOME}
+[ "$ADD_SSH_DIR" = "$HOME/.ssh" ] || KEY=$ADD_SSH_DIR/${KEY##*/}
+USR=$(setting user) WORK=$(setting work) TAG=$(setting tag) SRC=$(setting copy_from '')
+SECRETS=$(setting secrets) && SECRETS=${SECRETS/#\~/$HOME}
+[ "$NAME" != "$CONTROLLER" ] || no "$NAME is the controller"
+
+SSHO=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o StrictHostKeyChecking=accept-new -i "$KEY")
+on_host() { ssh "${SSHO[@]}" "root@$AT" "$@"; }
+on_vm() { ssh "${SSHO[@]}" "$USR@$IP" "$@"; }
+
+WANT='
+set -uo pipefail
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+LOG=/var/log/$TAG-add-machine.log
+# without pipefail: "sshd -T | grep -q" ends sshd by SIGPIPE when grep has its line, and a good state would count as missing
+is_so() { (set +o pipefail; eval "$1") >/dev/null 2>&1; }
+want() {
+  if is_so "$2"; then echo "ok    $1"; return; fi
+  if [ "$PLAN" = 1 ]; then echo "would $1"; return; fi
+  echo "do    $1"
+  { echo "== $(date -Is) $1"; eval "$3"; } >>$LOG 2>&1 </dev/null && is_so "$2" && return
+  echo "FAIL  $1; last lines of $LOG:"; tail -n 15 $LOG; exit 1
+}
+'
+PROBE='
+disk_state() { # empty | system | work | used:<what>
+  case " $SYS " in *" $1 "*) echo system; return ;; esac
+  if pvs --noheadings -o vg_name "/dev/$1" 2>/dev/null | grep -qw "${TAG}work"; then echo work; return; fi
+  x=$(disk_used "/dev/$1")
+  if [ -z "$x" ]; then echo empty; else echo "used:$x" | tr " " "_"; fi
+}
+export LC_ALL=C
+echo "NAME=$(hostname -s)"
+echo "THREADS=$(nproc --all)"
+echo "PER_CORE=$(lscpu | sed -n "s/^Thread(s) per core: *//p")"
+echo "MEM_MB=$(awk "/^MemTotal/{print int(\$2/1024)}" /proc/meminfo)"
+echo "CPU=$(sed -n "s/^model name[^:]*: //p" /proc/cpuinfo | head -n 1 | tr -cd "A-Za-z0-9 ()@.-")"
+echo "GPU=$(grep -lE "^PCI_CLASS=3" /sys/bus/pci/devices/*/uevent 2>/dev/null | xargs -r grep -hcE "^PCI_ID=(10DE|1002):" | grep -c 1 || true)"
+echo "DEBIAN=$(. /etc/os-release; [ "$ID" = debian ] && echo "$VERSION_ID")"
+R=$(findmnt -nro SOURCE / | xargs lvs --noheadings -o vg_name 2>/dev/null | xargs)
+[ -z "$R" ] || echo "VG_FREE_GB=$(vgs --noheadings --units b --nosuffix -o vg_free "$R" | awk "{print int(\$1/1073741824)}")"
+w=$(blkid -L "${TAG}work") && echo "WORK_HAVE=$(($(lsblk -bdno SIZE "$w") / 1073741824))"
+echo "VIRT=$(grep -m1 -oE "\b(vmx|svm)\b" /proc/cpuinfo || echo none)"
+[ ! -d /etc/pve ] || [ -d /sys/class/net/vmbr0 ] || echo BRIDGE=none
+echo "PVE=$(dpkg-query -W -f "\${Version}" pve-manager 2>/dev/null)" # pveversion fails when a source list is broken
+pvesm status 2>/dev/null | awk "\$2==\"lvmthin\" && \$3==\"active\" && \$1!=\"work\"{print \"POOL=\" \$1; print \"POOL_GB=\" int(\$4/1048576); exit}"
+# groups the machine lives on: the one of the system, of the work disk, of anything mounted or used for swap. Every other one is data.
+VGS=$({ lsblk -nro NAME,TYPE,MOUNTPOINT | awk "\$2==\"lvm\" && \$3!=\"\"{print \"/dev/mapper/\" \$1}"; echo "$w"; } | sort -u | while read -r l; do
+  [ -z "$l" ] || lvs --noheadings -o vg_name "$l" 2>/dev/null
+done | xargs)
+SYS=$(pvs --noheadings -o pv_name,vg_name 2>/dev/null | awk -v w="${TAG}work" -v g=" $R $VGS " "\$2!=w && \$2!=\"\" && index(g, \" \" \$2 \" \"){print \$1}")
+SYS=$(for d in $SYS $(findmnt -nro SOURCE / /boot/efi 2>/dev/null); do lsblk -nsro NAME,TYPE "$d" 2>/dev/null; done | awk "\$2==\"disk\"{print \$1}" | sort -u | xargs)
+lsblk -dnbro NAME,TYPE,SIZE,ROTA,TRAN | while read -r n t size rota tran; do
+  [ "$t" = disk ] && [ "$size" -gt 20000000000 ] && [ "$tran" != usb ] || continue
+  case $n in zd* | nbd* | rbd*) continue ;; esac
+  kind=ssd; [ "$rota" = 0 ] || kind=hdd; case $n in nvme*) kind=nvme ;; esac
+  x=$(cat "/sys/block/$n/device/serial" "/sys/block/$n/serial" 2>/dev/null | head -n 1 | tr -d " ")
+  [ -n "$x" ] || x=$(udevadm info -q property -n "/dev/$n" | sed -n "s/^ID_SERIAL_SHORT=//p")
+  echo "SERIAL=$n $(echo "${x:-noserial}" | tr -c "A-Za-z0-9._:=,\n-" _)"
+  echo "DISK=$n $((size / 1000000000)) $kind $(disk_state "$n")"
+done
+echo "GW=$(ip -4 route show default | awk "{print \$3; exit}")"
+echo "DNS=$(awk "\$1==\"nameserver\"{print \$2; exit}" /etc/resolv.conf)"
+echo END=1
+'
+HOST_PART='
+B=/root/$TAG-newhost
+if [ "$PLAN" != 1 ]; then
+  mkdir -p $B; echo "$BOOT64" | base64 -d >$B/bootstrap.sh.new
+  cmp -s $B/bootstrap.sh.new $B/bootstrap.sh && rm $B/bootstrap.sh.new || mv $B/bootstrap.sh.new $B/bootstrap.sh
+  [ -s /root/add-machine.pub ] || echo "$PUB" >/root/add-machine.pub
+fi
+want "processor can run VMs" "[ -c /dev/kvm ]" "bash $B/bootstrap.sh kvm"
+want "Proxmox updates (free source)" "[ -e $B/updated ]" "bash $B/bootstrap.sh repos && touch $B/updated"
+want "login only with our key" "[ -f /etc/ssh/sshd_config.d/10-$TAG-keyonly.conf ]" "KEY_TESTED=1 bash $B/bootstrap.sh key"
+[ -z "$CI_DISKS" ] || want "pool work on $CI_DISKS" "pvesm status --storage work" "bash $B/bootstrap.sh storage"
+! qm status $VMID >/dev/null 2>&1 || grep -qx "name: $VM_NAME" <<<"$(qm config $VMID)" || { echo "FAIL  VM $VMID is there and is not $VM_NAME"; exit 1; }
+want "VM $VMID $VM_NAME: $CORES processors, $((RAM_MB / 1024)) GB, $WORK $CACHE_GB GB" "qm status $VMID" "bash $B/bootstrap.sh vm"
+want "VM $VMID runs" "qm status $VMID | grep -q running" "qm start $VMID"
+'
+PACKAGES='bc bubblewrap build-essential bzip2 ca-certificates clang cmake curl docker.io docker-cli docker-buildx docker-compose
+ ffmpeg git jq less libcurl4-openssl-dev libexpat1-dev libsqlite3-dev libssl-dev lld lsof mold nftables ninja-build nodejs npm
+ openjdk-21-jdk-headless pkg-config psmisc python3 rsync socat sqlite3 strace unzip uuid-runtime xauth xvfb
+ xz-utils zip zsh zstd fonts-freefont-ttf fonts-liberation fonts-noto-color-emoji fonts-unifont libasound2t64
+ libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64
+ libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-xcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0
+ libxrandr2 libxshmfence1'
+PACKAGES=$(xargs <<<"$PACKAGES")
+BASE_PART='
+cloud-init status --wait >/dev/null 2>&1 # the first start is over
+D=$(blkid -L "${TAG}work" || lsblk -dnpo NAME,SERIAL | awk -v w="${TAG}work" "\$2==w{print \$1}")
+[ -b "$D" ] || { echo "FAIL  no work disk (label or serial ${TAG}work) here"; exit 1; }
+want "name $VM_NAME" "[ \$(hostname -s) = $VM_NAME ]" "hostnamectl set-hostname $VM_NAME"
+want "packages" "[ -z \"\$(dpkg-query -W -f \"\\\${Status}\n\" $PACKAGES 2>&1 | grep -v \"^install ok installed\")\" ]" "apt-get -o DPkg::Lock::Timeout=600 update -q && apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends $PACKAGES"
+want "work disk has a file system" "blkid -L ${TAG}work" "[ -z \"\$(wipefs -n --noheadings $D)\" ] && mkfs.ext4 -q -L ${TAG}work -m 1 $D && udevadm settle"
+want "work disk in fstab" "grep -q ^LABEL=${TAG}work /etc/fstab" "echo \"LABEL=${TAG}work $WORK ext4 noatime,discard,nofail 0 2\" >>/etc/fstab"
+# without its disk the folder cannot be written: jobs fail at once and do not fill the system disk
+want "$WORK is the work disk" "mountpoint -q $WORK" "mkdir -p $WORK && chattr +i $WORK; systemctl daemon-reload; mount $WORK"
+want "folders" "[ \$(stat -c %U $WORK) = $USR ] && [ -d $WORK/ci-local/_cache/tc ] && [ -d $WORK/eph ] && [ -k $WORK/tmp ]" "install -d -o $USR -g $USR $WORK $WORK/ci-local $WORK/ci-local/_cache $WORK/ci-local/_cache/tc $WORK/eph && install -d -m 1777 $WORK/tmp"
+want "scratch in $WORK/tmp" "grep -qx TMPDIR=$WORK/tmp /etc/environment" "echo TMPDIR=$WORK/tmp >>/etc/environment"
+want "compiler cache at most $CAP_SCCACHE GB" "grep -qx SCCACHE_CACHE_SIZE=${CAP_SCCACHE}G /etc/environment" "sed -i /^SCCACHE_/d /etc/environment; printf \"SCCACHE_DIR=$WORK/sccache\nSCCACHE_CACHE_SIZE=${CAP_SCCACHE}G\n\" >>/etc/environment; install -d -o $USR -g $USR $WORK/sccache"
+put() { mkdir -p "$(dirname "$1")"; printf "%s" "$2" | base64 -d >"$1"; chmod "$3" "$1"; }
+same() { printf "%s" "$2" | base64 -d | cmp -s - "$1"; }
+want "Docker on the work disk" "same /etc/docker/daemon.json $DOCKER64 && systemctl is-active docker" "put /etc/docker/daemon.json $DOCKER64 644; systemctl enable docker; systemctl restart docker"
+want "$USR may use Docker" "id -nG $USR | grep -qw docker" "usermod -aG docker $USR"
+want "system log at most 1 GB" "[ -f /etc/systemd/journald.conf.d/$TAG.conf ]" "mkdir -p /etc/systemd/journald.conf.d; printf \"[Journal]\nSystemMaxUse=1G\n\" >/etc/systemd/journald.conf.d/$TAG.conf; systemctl restart systemd-journald"
+want "cache limits (table)" "same /etc/$TAG/cache-caps $CAPS64" "put /etc/$TAG/cache-caps $CAPS64 644"
+want "cache limits (program)" "same /usr/local/sbin/$TAG-cache-cap $CAP64" "put /usr/local/sbin/$TAG-cache-cap $CAP64 755"
+want "cache limits (every hour)" "systemctl is-active $TAG-cache-cap.timer" "printf \"[Unit]\nDescription=cache limits\n[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\nExecStart=/usr/local/sbin/$TAG-cache-cap\n\" >/etc/systemd/system/$TAG-cache-cap.service; printf \"[Timer]\nOnCalendar=hourly\nPersistent=true\n[Install]\nWantedBy=timers.target\n\" >/etc/systemd/system/$TAG-cache-cap.timer; systemctl daemon-reload; systemctl enable --now $TAG-cache-cap.timer"
+want "time is right" "timedatectl show -p NTPSynchronized --value | grep -qx yes" "[ -e /lib/systemd/systemd-timesyncd ] || apt-get install -y -q --no-install-recommends systemd-timesyncd; timedatectl set-ntp true; for i in \$(seq 60); do timedatectl show -p NTPSynchronized --value | grep -qx yes && break; sleep 2; done"
+'
+PVE1_PART='
+K=/usr/share/keyrings/proxmox-archive-keyring.gpg
+S=136673be77aba35dcce385b28737689ad64fd785a797e57897589aed08db6e45 # shown on pve.proxmox.com and in the package itself
+want "name $VM_NAME-pve" "[ \$(hostname -s) = $VM_NAME-pve ]" "hostnamectl set-hostname $VM_NAME-pve"
+want "own name leads to $AT" "[ \"\$(getent ahostsv4 $VM_NAME-pve | cut -d\  -f1 | sort -u)\" = $AT ]" "sed -i -e \"/^127.0.1.1/d\" -e \"/ $VM_NAME-pve\$/d\" /etc/hosts; echo \"$AT $VM_NAME-pve.lan $VM_NAME-pve\" >>/etc/hosts"
+want "key of Proxmox" "dpkg -s proxmox-archive-keyring || echo $S $K | sha256sum -c" "curl -fsSL -o $K https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg"
+want "source of Proxmox" "[ -f /etc/apt/sources.list.d/pve-no-subscription.sources ]" "printf \"Types: deb\nURIs: http://download.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-no-subscription\nSigned-By: $K\n\" >/etc/apt/sources.list.d/pve-no-subscription.sources"
+want "kernel of Proxmox" "dpkg-query -W -f \"\\\${Status}\" proxmox-default-kernel | grep -q \"ok installed\"" "apt-get -o DPkg::Lock::Timeout=600 update -q && apt-get -y -q full-upgrade && apt-get install -y -q proxmox-default-kernel"
+'
+PVE2_PART='
+want "Proxmox" "dpkg-query -W -f \"\\\${Status}\" proxmox-ve | grep -q \"ok installed\"" "echo postfix postfix/main_mailer_type select Local only | debconf-set-selections; dpkg --configure -a; apt-get -o DPkg::Lock::Timeout=600 install -y -q proxmox-ve postfix open-iscsi chrony"
+want "only the kernel of Proxmox" "! dpkg-query -W -f \"\\\${Status} \\\${Package}\n\" \"linux-image-*\" os-prober 2>/dev/null | grep -q \"^install ok installed\"" "apt-get purge -y -q linux-image-amd64 \"linux-image-6*\" os-prober; update-grub"
+# Proxmox leaves its own version as interfaces.new and puts it in place at the next start: the bridge would be gone then
+want "no other network settings wait for the next start" "[ ! -e /etc/network/interfaces.new ]" "rm -f /etc/network/interfaces.new"
+want "bridge vmbr0 with $AT" "ip -4 addr show vmbr0 | grep -qw $AT && grep -q \"^iface vmbr0 \" /etc/network/interfaces" "C=\$(ip -o -4 route show default | sed -n \"s/.* dev \([^ ]*\).*/\1/p\" | head -n 1); [ -n \"\$C\" ] && [ \"\$C\" != vmbr0 ] && G=\$(ip -o -4 route show default | sed -n \"s/.* via \([^ ]*\).*/\1/p\" | head -n 1) && cp -n /etc/network/interfaces /root/interfaces.before-pve && printf \"auto lo\niface lo inet loopback\n\niface \$C inet manual\n\nauto vmbr0\niface vmbr0 inet static\n    address $AT/$BITS\n    gateway \$G\n    bridge-ports \$C\n    bridge-stp off\n    bridge-fd 0\n\" >/etc/network/interfaces && ifreload -a; sleep 3"
+R=$(findmnt -nro SOURCE / | xargs lvs --noheadings -o vg_name | xargs)
+want "pool for disks of VMs" "lvs $R/data" "lvcreate -qq -y --type thin-pool -l 95%FREE -n data $R"
+want "pool known to Proxmox" "pvesm status --storage local-lvm" "pvesm add lvmthin local-lvm --vgname $R --thinpool data --content images,rootdir"
+'
+BARE_PART='
+want "name $VM_NAME" "[ \$(hostname -s) = $VM_NAME ]" "hostnamectl set-hostname $VM_NAME; grep -q \" $VM_NAME\$\" /etc/hosts || echo 127.0.1.1 $VM_NAME >>/etc/hosts"
+want "sudo, rsync" "command -v sudo && command -v rsync" "apt-get -o DPkg::Lock::Timeout=600 update -q && apt-get -o DPkg::Lock::Timeout=600 install -y -q --no-install-recommends sudo rsync smartmontools"
+want "user $USR" "id $USR" "useradd -m -s /bin/bash $USR"
+want "user $USR may do everything" "[ -s /etc/sudoers.d/90-$USR ]" "echo \"$USR ALL=(ALL) NOPASSWD:ALL\" >/etc/sudoers.d/90-$USR; chmod 440 /etc/sudoers.d/90-$USR"
+want "our key for $USR" "grep -qxF \"$PUB\" /home/$USR/.ssh/authorized_keys" "install -d -m 700 -o $USR -g $USR /home/$USR/.ssh; echo \"$PUB\" >>/home/$USR/.ssh/authorized_keys; chown $USR:$USR /home/$USR/.ssh/authorized_keys; chmod 600 /home/$USR/.ssh/authorized_keys"
+want "login only with our key" "sshd -T | grep -qx \"passwordauthentication no\"" "printf \"PasswordAuthentication no\nPermitRootLogin prohibit-password\n\" >/etc/ssh/sshd_config.d/10-$TAG-keyonly.conf; systemctl reload ssh"
+if ! blkid -L "${TAG}work" >/dev/null; then
+  R=$(findmnt -nro SOURCE / | xargs lvs --noheadings -o vg_name 2>/dev/null | xargs)
+  [ -n "$R" ] || { echo "FAIL  the system is not on LVM: install over the network, or make a file system with the label ${TAG}work by hand"; exit 1; }
+  for d in $CI_DISKS; do
+    want "$d belongs to the group of the system" "[ \"\$(pvs --noheadings -o vg_name $d | xargs)\" = $R ]" "x=\$(disk_used $d); [ -z \"\$x\" ] && vgextend -qq -y $R $d"
+  done
+  # several disks of about one size work side by side, else one after the other
+  F=$(pvs --noheadings --units m --nosuffix -S vg_name=$R -o pv_free | awk "{f=int(\$1)} f>1024{n++; s+=f; if(!m || f<m) m=f} END{if(n>1 && m*n>=s*0.75) print \"-i\", n, \"-L\", int(m*n*0.95) \"m\"; else print \"-l 95%FREE\"}")
+  want "work disk ($F)" "lvs $R/work" "lvcreate -qq -y -Wy $F -n work $R"
+  want "work disk has a file system" "blkid -L ${TAG}work" "mkfs.ext4 -q -L ${TAG}work -m 1 /dev/$R/work && udevadm settle"
+fi
+'
+WIPE_PART='
+for x in $WIPE; do
+  d=${x%%:*} s=${x#*:} same=
+  for n in $(lsblk -dnro NAME,TYPE | awk "\$2==\"disk\"{print \$1}"); do
+    now=$(cat /sys/block/$n/device/serial /sys/block/$n/serial 2>/dev/null | head -n 1 | tr -d " ")
+    [ -n "$now" ] || now=$(udevadm info -q property -n /dev/$n | sed -n "s/^ID_SERIAL_SHORT=//p")
+    [ "$(echo "${now:-noserial}" | tr -c "A-Za-z0-9._:=,\n-" _)" != "$s" ] || same="$same $n"
+  done
+  [ "$s" != noserial ] && [ "$(echo $same | wc -w)" -le 1 ] || { echo "FAIL  $d has no serial number of its own: nothing is erased"; exit 1; }
+  [ "$same" = " $d" ] || { echo "FAIL  $d has another serial number now"; exit 1; }
+  [ -z "$(lsblk -nro MOUNTPOINT /dev/$d | tr -d "\n")" ] || { echo "FAIL  $d is in use"; exit 1; }
+  for v in $(lsblk -nro NAME /dev/$d | while read -r p; do pvs --noheadings -o vg_name /dev/$p 2>/dev/null; done | sort -u); do vgchange -an $v >/dev/null; done
+  want "$d ($s) emptied, as you said" "[ -z \"\$(disk_used /dev/$d)\" ]" "for p in \$(lsblk -nrpo NAME,TYPE /dev/$d | awk \"\\\$2==\\\"part\\\"{print \\\$1}\") /dev/$d; do wipefs -a -f \$p && dd if=/dev/zero of=\$p bs=1M count=8 conv=fsync; done; blockdev --rereadpt /dev/$d; udevadm settle"
+done
+'
+CAP_PROGRAM=$(
+  cat <<'CAP'
+#!/usr/bin/env bash
+set -uo pipefail
+BASE=${CAP_BASE:-@WORK@}
+rc=0
+[ "$BASE" != @WORK@ ] || mountpoint -q @WORK@ || exit 0
+open_paths() { find /proc/[0-9]*/cwd /proc/[0-9]*/exe /proc/[0-9]*/fd -maxdepth 1 -type l -printf '%l\n' 2>/dev/null | sort -u; }
+kb() { du -sk "$1" 2>/dev/null | cut -f1; }
+while read -r gb dir depth keep; do
+  case $gb in '' | *[!0-9]*) continue ;; esac
+  root=$(realpath -e -- "$dir" 2>/dev/null) || continue
+  case $root in "$BASE"/?*) ;; *) continue ;; esac
+  used=$(kb "$root")
+  cap=$((gb * 1048576))
+  [ "$used" -gt "$cap" ] || continue
+  open=$(open_paths)
+  while IFS=$'\t' read -r _ e; do
+    [ "$used" -gt "$cap" ] || break
+    [[ -z $keep || ! ${e#"$root"/} =~ $keep ]] || continue
+    grep -qE "^$(printf %s "$e" | sed 's/[][\.*^$+?(){}|/]/\\&/g')(/|\$)" <<<"$open" && continue
+    [ -z "$(find "$e" -mmin -60 -print -quit 2>/dev/null)" ] || continue
+    n=$(kb "$e")
+    rm -rf --one-file-system -- "$e" && used=$((used - n)) && echo "removed $e ($((n / 1024)) MB)"
+  done < <(find "$root" -mindepth "$depth" -maxdepth "$depth" -printf '%T@\t%p\n' | sort -n)
+  [ "$used" -le "$cap" ] || {
+    echo "ABOVE LIMIT: $root $((used / 1048576)) GB of $gb"
+    rc=1
+  }
+done <"${CAP_TABLE:-/etc/@TAG@/cache-caps}"
+if [ "$BASE" = @WORK@ ] && command -v docker >/dev/null; then
+  docker image prune -af --filter until=168h >/dev/null 2>&1
+fi
+exit $rc
+CAP
+)
+CAP_PROGRAM=${CAP_PROGRAM//@TAG@/$TAG} CAP_PROGRAM=${CAP_PROGRAM//@WORK@/$WORK}
+
+named_at() {
+  awk -v n="$1" '$1=="Host"{h=0; for(i=2;i<=NF;i++) if($i==n) h=1} h && tolower($1)=="hostname"{print $2; exit}' "$SSH_DIR/config" 2>/dev/null || true
+}
+free_ip() {
+  local a lo hi
+  { read -r lo && read -r hi; } < <(setting addresses)
+  [ "${lo%.*}" = "${hi%.*}" ] || fail "settings: addresses must lie in one /24"
+  for a in $(seq "${lo##*.}" "${hi##*.}"); do
+    a=${lo%.*}.$a
+    [ "$a" != "$AT" ] && [ "$a" != "$IP" ] || continue
+    ! grep -qwF -- "$a" "$ROOT/state/fleet/REGISTRY.md" "$MADE/hosts" "$SSH_DIR/config" 2>/dev/null || continue
+    [ -n "$HW" ] || ! ping -c 1 -W 1 "$a" >/dev/null 2>&1 || continue
+    echo "$a"; return
+  done
+  no "no free address between $lo and $hi: choose others in the settings, or give one with ${1:---ip}"
+}
+addresses() {
+  local old host
+  old=$(named_at "$NAME") host=$(named_at "$NAME-pve")
+  if grep -q " $NAME\$" "$MADE/hosts" 2>/dev/null; then
+    if [ -n "$HW" ]; then [ -n "$AT" ] || no "$NAME is a machine that is in use"; else
+      [ -z "$AT" ] || [ "$AT" = "$host" ] || { [ "$AT" = "$old" ] && [ -z "$host" ]; } || no "$NAME is a machine that is in use, at ${host:-$old}"
+    fi
+  fi
+  if [ "$TYPE" = proxmox ]; then
+    [ -z "$old" ] || [ -z "$IP" ] || [ "$IP" = "$old" ] || no "$NAME has the address $old in $SSH_DIR/config"
+    [ -z "$old" ] || [ -n "$host" ] || no "$NAME is a bare machine at $old, not Proxmox: --kind debian"
+    [ -z "$AT" ] || [ -z "$host" ] || [ "$AT" = "$host" ] || no "$NAME-pve has the address $host in $SSH_DIR/config"
+    IP=${IP:-$old} AT=${AT:-$host}
+    [ -n "$AT" ] || [ -n "$HW" ] || AT=$(free_ip --at) || exit $?
+    [ -n "$IP" ] || IP=$(free_ip) || exit $?
+  else
+    [ -z "$IP" ] || no "--ip is for the VM on Proxmox; a bare machine has only --at"
+    [ -z "$host" ] || no "$NAME runs on Proxmox at $host: --kind proxmox"
+    [ -z "$old" ] || [ -z "$AT" ] || [ "$AT" = "$old" ] || no "$NAME has the address $old in $SSH_DIR/config"
+    AT=${AT:-$old}
+    [ -n "$AT" ] || AT=$(free_ip --at) || exit $?
+    IP=$AT
+  fi
+}
+HOST_NAME=$NAME
+[ "$TYPE" = debian ] || HOST_NAME=$NAME-pve
+RUN=${ADD_RUN:-$HOME/.cache/add-machine}/$NAME
+st() { python3 -I "$HERE/pxe/disks.py" "$RUN/state.json" "$@"; }
+follow() {
+  awk -v said="$*" '{n[$2]++; at[$2] = $1}
+    END {k = split(said, t, " "); for (i = 1; i <= k; i++) {
+      c = index(t[i], ":"); x = substr(t[i], c + 1)
+      printf "%s ", c && x != "noserial" && n[x] == 1 ? at[x] ":" x : t[i]}}'
+}
+own() {
+  awk -v s="$1" '$2 == s {n++} END {exit !(s != "" && s != "noserial" && n == 1)}'
+}
+NO_YES='has no serial number of its own, and names like sda change places at a start: a yes could hit another disk'
+yes_counts() {
+  local d now
+  now=$(cat)
+  for d; do
+    ! awk -v s="${d#*:}" '$2 == s {f = 1} END {exit !(f || s == "noserial")}' <<<"$now" || own "${d#*:}" <<<"$now" ||
+      no "--erase $d: ${d%%:*} $NO_YES. Nothing is erased. Leave it alone: --leave-disk $d; or empty it yourself, or take it out"
+  done
+}
+choose_disk() {
+  local name gb kind serial on yes open=''
+  ERASE=" $(follow $ERASE_SAID < <(st list | awk '{print $1, $4}'))" LEAVE=" $(follow $LEAVE_SAID < <(st list | awk '{print $1, $4}'))"
+  yes_counts $ERASE < <(st list | awk '{print $1, $4}')
+  while read -r name gb kind serial on; do
+    [ "$on" != - ] || {
+      echo "  disk $name: $gb GB $kind, serial $serial, empty"; continue
+    }
+  done < <(st list)
+  while read -r -u 7 name gb kind serial on; do
+    [ "$on" != - ] || continue
+    echo "  disk $name: $gb GB $kind, serial $serial, HAS DATA: $on"
+    case $LEAVE in *" $name "* | *" $name:$serial "*)
+      echo "    left as it is"; continue
+      ;;
+    esac
+    own "$serial" < <(st list | awk '{print $1, $4}') || {
+      echo "    it $NO_YES. It is never erased here: empty it yourself or take it out"
+      echo "    leave it alone: --leave-disk $name:$serial"
+      open+="$name "; continue
+    }
+    case $ERASE in *" $name:$serial "*)
+      echo "    your yes: everything on it is erased"; continue
+      ;;
+    esac
+    if [ -t 0 ]; then
+      read -r -p "    Erase EVERYTHING on $name? Type $name for yes, only Enter to leave it alone: " yes
+      if [ "$yes" = "$name" ]; then ERASE+="$name:$serial "; else LEAVE+="$name:$serial "; fi
+    else
+      echo "    yes, erase it: --erase $name:$serial   no, leave it alone: --leave-disk $name:$serial"
+      open+="$name "
+    fi
+  done 7< <(st list)
+  [ -z "$open" ] || no "data on: ${open% }. Say yes or no for each of them (only no where no yes is shown): the same command again with the words shown above; the machine waits"
+  SYSTEM=$(st choose $([ "$TYPE" = proxmox ] && echo 200 280 || echo 120 205) "$LEAVE" "$ERASE") || no "$SYSTEM"
+}
+step_install() {
+  local seen='' old
+  mkdir -p "$RUN" && chmod 700 "$RUN"
+  export PXE_NAME=$HOST_NAME PXE_CONTROLLER=$CONTROLLER PXE_CONTROLLER_ADDRESS PXE_IFACE PXE_NET PXE_MAC=${MAC:-*:*:*:*:*:*} PXE_MIRROR PXE_TIMEZONE \
+    PXE_SYSTEM_GB=80 PXE_ADDRESS=$AT PXE_BITS=$BITS PXE_KEYS PXE_CACHE=${ADD_RUN:-$HOME/.cache/add-machine}/files PXE_CONSOLE
+  PXE_CONTROLLER_ADDRESS=$(setting controller_address) PXE_IFACE=$(setting interface) PXE_NET=${AT%.*}.0
+  PXE_MIRROR=$(setting mirror deb.debian.org) PXE_TIMEZONE=$(setting timezone UTC) PXE_KEYS=$(cat "$KEY.pub" && setting admin_keys '')
+  PXE_CONSOLE=$(setting console 'console=tty0')
+  [ "$TYPE" = debian ] || PXE_SYSTEM_GB=40
+  trap '"$PXE" down "$RUN"; rm -rf "$TMP"' EXIT
+  "$PXE" up "$RUN" || fail "the network installer does not start on $CONTROLLER"
+  say "waiting: plug $NAME into the network, switch it on, choose \"network\" in its boot menu (F11, F12 or F8)"
+  while ! on_host true 2>/dev/null </dev/null; do
+    if [ "$(st get installed)" != '' ]; then
+      [ "$seen" = installed ] || say "installed ($(date +%H:%M:%S)), it starts from its own disk now"
+      seen=installed
+    elif [ "$(st get "done")" = True ] && [ ! -e "$RUN/answer" ]; then
+      say "$(st get product) is here ($(st get mac)); its disks:"
+      choose_disk
+      say "Debian goes onto $SYSTEM ($(date +%H:%M:%S)), about 10 minutes"
+      echo "disk ${SYSTEM/:/ }" >"$RUN/answer.new" && mv "$RUN/answer.new" "$RUN/answer"
+      for old in "$AT" "$IP"; do ssh-keygen -f "$SSH_DIR/known_hosts" -R "$old" >/dev/null 2>&1 || true; done
+    fi
+    sleep "${ADD_WAIT:-3}"
+  done
+  "$PXE" down "$RUN"
+  trap 'rm -rf "$TMP"' EXIT
+  mv -f "$RUN/state.json" "$RUN/state.last" 2>/dev/null || true
+  rm -f "$RUN/answer"
+  say "$NAME answers at $AT with our key ($(date +%H:%M:%S))"
+}
+boot_id() { "$1" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null </dev/null || true; }
+back() {
+  local i now
+  for i in $(seq 200); do
+    now=$(boot_id "$1")
+    [ -z "$now" ] || [ "$now" = "$2" ] || return 0
+    sleep "${ADD_WAIT:-3}"
+  done
+  fail "$NAME did not come back after its restart ($i looks)"
+}
+step_pve() {
+  local id
+  remote host pve1 "$PVE1_PART"
+  if ! on_host 'uname -r | grep -q pve' </dev/null; then
+    echo "  do    restart into the kernel of Proxmox"
+    id=$(boot_id on_host)
+    on_host 'systemctl reboot' </dev/null || true
+    back on_host "$id"
+  fi
+  remote host pve2 "$PVE2_PART"
+}
+
+val() { sed -n "s/^$1=//p" <<<"$FACTS" | head -n 1; }
+read_machine() {
+  if [ -n "$HW" ]; then
+    FACTS=$(cat "$HW")
+  else
+    FACTS=$({
+      printf 'TAG=%q\n' "$TAG"
+      sed -n '/^disk_used()/,/^}/p' "$HERE/bootstrap.sh"
+      echo "$PROBE"
+    } | on_host bash -s) || fail "no login at root@$AT with our key: RUNBOOK.md, \"If it does not go on\""
+  fi
+  [ "$(val END)" = 1 ] || fail "the machine did not answer every question"
+  THREADS=$(val THREADS) MEM_MB=$(val MEM_MB) POOL=$(val POOL) POOL_GB=$(val POOL_GB) PER_CORE=$(val PER_CORE)
+  [[ $THREADS =~ ^[0-9]+$ && $MEM_MB =~ ^[0-9]+$ ]] || fail "processors or memory not readable"
+}
+ours() {
+  case $(val NAME) in "$NAME" | "$NAME-pve") ;; *) no "at $AT runs $(val NAME), a machine of another name: nothing is changed there. Start it over the network, or give it the name $HOST_NAME" ;; esac
+}
+decide() {
+  local d gb kind state best='' bad=() sys_kind=ssd s now
+  now=$(sed -n 's/^SERIAL=//p' <<<"$FACTS")
+  ERASE=$(follow $ERASE <<<"$now") LEAVE=$(follow $LEAVE <<<"$now")
+  yes_counts $ERASE <<<"$now"
+  for d in $LEAVE; do
+    s=${d#*:}
+    if [[ $d == *:* ]] && ! own "$s" <<<"$now" && awk -v s="$s" '$2 == s {f = 1} END {exit !f}' <<<"$now"; then
+      for d in $(awk -v s="$s" '$2 == s {print $1}' <<<"$now"); do
+        FACTS=$(sed -E "s/^(DISK=$d .*) (empty|used:[^ ]*)$/\1 left/" <<<"$FACTS")
+      done
+      continue
+    fi
+    [[ $d != *:* ]] || grep -qxF "SERIAL=${d%%:*} ${d#*:}" <<<"$FACTS" || no "--leave-disk $d: there is no such disk with this serial number"
+    d=${d%%:*}
+    grep -q "^DISK=$d " <<<"$FACTS" || no "--leave-disk $d: no such disk"
+    FACTS=$(sed -E "s/^(DISK=$d .*) (empty|used:[^ ]*)$/\1 left/" <<<"$FACTS")
+  done
+  WIPE=''
+  for d in $ERASE; do
+    s=${d#*:} d=${d%%:*}
+    grep -qxF "SERIAL=$d $s" <<<"$FACTS" || no "--erase $d:$s: there is no such disk with this serial number"
+    grep -qE "^DISK=$d .* used:[^ ]*$" <<<"$FACTS" || continue
+    WIPE+="${WIPE:+ }$d:$s"
+    FACTS=$(sed -E "s/^(DISK=$d .*) used:[^ ]*$/\1 empty/" <<<"$FACTS")
+  done
+  CI_DISKS='' WORK_GB=0 UNUSED='' NEW_POOL=''
+  while read -r d gb kind state; do
+    [ "$state" != system ] || sys_kind=$kind
+    [[ $state == used:* ]] || continue
+    s=$(sed -n "s/^SERIAL=$d //p" <<<"$FACTS")
+    if own "$s" <<<"$now"; then bad+=("$d ($gb GB, ${state#used:}), yes = --erase $d:$s"); else
+      bad+=("$d ($gb GB, ${state#used:}), no yes possible, it $NO_YES; no = --leave-disk $d:$s")
+    fi
+  done < <(sed -n 's/^DISK=//p' <<<"$FACTS")
+  [ ${#bad[@]} = 0 ] || no "not empty: ${bad[*]}. Nothing is erased without a yes for this disk; to leave it alone: --leave-disk <disk>:<serial number>"
+  if [ "$TYPE" = proxmox ]; then
+    [ "$(val VIRT)" != none ] || no "virtualization is OFF in the BIOS (Intel Virtualization Technology / SVM Mode): switch it on"
+    if [ -z "$(val PVE)" ]; then
+      [ "$(val DEBIAN)" = 13 ] || no "no Proxmox VE and no Debian 13 on this machine: start it over the network"
+      ours
+      POOL=local-lvm POOL_GB=$(($(val VG_FREE_GB) * 95 / 100))
+    fi
+    [[ $POOL_GB =~ ^[0-9]+$ ]] || no "no LVM thin pool: Proxmox must be installed with the file system ext4 (the default)"
+  else
+    [ -z "$(val PVE)" ] || no "Proxmox runs on this machine: --kind proxmox"
+    [ "$(val DEBIAN)" = 13 ] || no "no Debian 13 on this machine: start it over the network"
+    ours
+    [ "$ROLE" != gpu ] || [ "$(val GPU)" != 0 ] || no "--for gpu: this machine has no graphics card that can compute"
+  fi
+  for kind in nvme ssd hdd; do
+    [ -z "$best" ] || break
+    grep -qE "^DISK=[^ ]+ [0-9]+ $kind (empty|work)$" <<<"$FACTS" && best=$kind
+    [ "$kind" != "$sys_kind" ] || [ "$ROLE" = storage ] || break
+  done
+  while read -r d gb kind state; do
+    case $state in
+    work) CI_DISKS+="${CI_DISKS:+ }/dev/$d" WORK_GB=$((WORK_GB + gb)) ;;
+    empty)
+      if [ "$kind" = "$best" ] && ! grep -qE '^DISK=.* work$|^WORK_HAVE=' <<<"$FACTS"; then
+        NEW_POOL=" (new pool on /dev/$d)" CI_DISKS+="${CI_DISKS:+ }/dev/$d" WORK_GB=$((WORK_GB + gb))
+      else UNUSED+=" $d($gb GB $kind, empty)"; fi
+      ;;
+    left) UNUSED+=" $d(as it is)" ;;
+    esac
+  done < <(sed -n 's/^DISK=//p' <<<"$FACTS")
+  VM_NAME=$NAME
+  if [ "$TYPE" = proxmox ]; then sizes_vm "${best:-$sys_kind}" "$sys_kind"; else sizes_bare "${best:-$sys_kind}"; fi
+  CAP_CACHE=$((CACHE_GB * 40 / 100)) CAP_EPH=$((CACHE_GB * 15 / 100)) CAP_DOCKER=$((CACHE_GB * 10 / 100))
+  CAP_SCCACHE=$((CACHE_GB * 10 / 100)) CAP_TMP=$((CACHE_GB * 5 / 100))
+  JOBS=$((CORES / 4)) JOBS_MEM=$((RAM_MB / 6144)) SHORT=processors
+  [ $JOBS -le $JOBS_MEM ] || { JOBS=$JOBS_MEM SHORT=memory; }
+  HARDWARE="$(val CPU), $THREADS threads, $((MEM_MB / 1024)) GB, disks: $(sed -n 's/^DISK=\([^ ]*\) \([0-9]*\) \([a-z]*\) .*/\2 GB \3/p' <<<"$FACTS" | xargs | sed 's/\(nvme\|ssd\|hdd\) /\1 + /g')"
+}
+sizes_vm() {
+  SYS_GB=80
+  if [ "$WORK_GB" -gt 0 ]; then
+    CACHE_STORAGE=work CACHE_GB=$((WORK_GB * 1000 / 1074 * 85 / 100)) KIND=$1
+  else
+    CACHE_STORAGE=$POOL CACHE_GB=$(((POOL_GB - SYS_GB) * 85 / 100)) KIND=$2
+  fi
+  [ -z "$NEW_POOL" ] || NEW_POOL=" (new pool on $CI_DISKS)"
+  [ "$POOL_GB" -ge 100 ] && [ "$CACHE_GB" -ge 100 ] || no "disk too small: pool $POOL_GB GB, $WORK would have $CACHE_GB GB, 100 GB each is the least"
+  CORES=$((THREADS - THREADS / 16))
+  local keep=$((MEM_MB / 16)) n=${NAME//[!0-9]/}
+  [ $keep -ge 4096 ] || keep=4096
+  RAM_MB=$(((MEM_MB - keep) / 1024 * 1024))
+  [ "$CORES" -ge 4 ] && [ $RAM_MB -ge 8192 ] || no "too small: $THREADS threads, $MEM_MB MB"
+  VMID=$((10#${n:-8} * 100 + 1))
+  [ $VMID -ge 101 ] && [ $VMID -lt 100000000 ] || VMID=801
+}
+sizes_bare() {
+  KIND=$1 POOL=none SYS_GB=0 VMID=bare CACHE_STORAGE="the machine itself"
+  WORK_GB=$(val WORK_HAVE)
+  [ -n "$WORK_GB" ] || {
+    WORK_GB=0
+    local d
+    for d in $CI_DISKS; do WORK_GB=$((WORK_GB + $(sed -n "s|^DISK=${d#/dev/} \([0-9]*\) .*|\1|p" <<<"$FACTS") * 1000 / 1074)); done
+    [ -z "$CI_DISKS" ] || NEW_POOL=" (with $CI_DISKS)"
+    d=$(val VG_FREE_GB)
+    WORK_GB=$(((WORK_GB + ${d:-0}) * 95 / 100))
+  }
+  CACHE_GB=$WORK_GB CORES=$THREADS RAM_MB=$MEM_MB
+  [ "$CACHE_GB" -ge 100 ] || no "disk too small: $WORK would have $CACHE_GB GB, 100 GB is the least"
+  [ "$CORES" -ge 4 ] && [ "$RAM_MB" -ge 7500 ] || no "too small: $THREADS threads, $MEM_MB MB"
+}
+slurm_line() {
+  local gres=4 feat=ssd mem=$(($2 / 500 * 500)) t=1
+  case $KIND in ssd) gres=2 ;; hdd) gres=1 feat=hdd ;; esac
+  [ "$TYPE" = proxmox ] || t=${PER_CORE:-1}
+  echo "NodeName=$NAME NodeAddr=$IP CPUs=$1 SocketsPerBoard=1 CoresPerSocket=$(($1 / t)) ThreadsPerCore=$t CoreSpecCount=$(($1 / t / 4)) RealMemory=$mem MemSpecLimit=$((mem / 4)) Gres=disk:$gres Feature=$feat State=UNKNOWN"
+}
+takes_jobs() { [ "$ROLE" = tests ] || [ "$ROLE" = gpu ]; }
+facts() {
+  local keep=0 q=''
+  [ "$TYPE" = proxmox ] || keep=$(($1 / 12))
+  [ "$TYPE" = proxmox ] || [ $keep -gt 0 ] || keep=1
+  ! takes_jobs || q=$(slurm_line "$1" "$2")
+  F_name=$NAME F_kind=$TYPE F_role=$ROLE F_address=$IP F_host_address=$AT F_hardware=$HARDWARE F_queue_line=$q F_tag=$TAG F_work=$WORK \
+    F_work_gb=$CACHE_GB F_threads=$(($1 - keep)) F_checks=$(($2 / 1024 / $(setting gb_per_check 24))) F_speed=${3:-} F_date=$(date +%d.%m.%Y) \
+    F_what="$([ "$TYPE" = proxmox ] && echo "VM $VMID on $AT" || echo "Debian on the machine itself"), for $ROLE" \
+    F_cache=$CAP_CACHE F_eph=$CAP_EPH F_sccache=$CAP_SCCACHE python3 -I -c '
+import json, os
+f = {k[2:]: v for k, v in os.environ.items() if k.startswith("F_")}
+for k in "work_gb threads checks cache eph sccache".split(): f[k] = int(f[k])
+f["checks"] = max(1, f["checks"])
+f["caps"] = {k: f.pop(k) for k in "cache eph sccache".split()}
+json.dump(f, open(os.environ["OUT"], "w"))'
+}
+show_plan() {
+  echo "$NAME for $ROLE: $([ "$TYPE" = proxmox ] && echo Proxmox || echo "Debian on the machine itself"), because $WHY"
+  echo "  machine     $(val CPU), at $AT"
+  if [ "$TYPE" = proxmox ]; then
+    cat <<T
+  processors  $THREADS threads: VM $CORES, Proxmox $((THREADS - CORES))
+  memory      $MEM_MB MB: VM $RAM_MB, Proxmox $((MEM_MB - RAM_MB))
+  VM          $VMID, address $IP, system disk $SYS_GB GB on $POOL
+T
+  else
+    echo "  processors  $THREADS threads"
+    echo "  memory      $MEM_MB MB"
+  fi
+  cat <<T
+  $WORK   $CACHE_GB GB on $CACHE_STORAGE$NEW_POOL, $KIND
+  not used   ${UNUSED:- nothing}
+  erased     ${WIPE:- nothing}
+  limits      ci-local cache $CAP_CACHE GB, test caches $CAP_EPH GB, Docker $CAP_DOCKER GB, compiler $CAP_SCCACHE GB, scratch $CAP_TMP GB, log 1 GB
+  jobs        $JOBS at once (4 processors, 6 GB each); the limit is $SHORT
+T
+}
+
+remote() {
+  local v who=on_host sh=(bash -s)
+  [ "$1" = host ] || { who=on_vm sh=(sudo bash -s); }
+  {
+    echo "# part $2 plan=$PLAN"
+    for v in PLAN TAG WORK USR AT BITS VMID CORES RAM_MB VM_STORAGE CACHE_STORAGE CACHE_GB VM_NAME VM_IP VM_GW VM_DNS VM_DISK VM_OPTIONS CI_DISKS WIPE \
+      CAP_SCCACHE BOOT64 PUB DOCKER64 CAPS64 CAP64 PACKAGES; do
+      printf 'export %s=%q\n' "$v" "${!v:-}"
+    done
+    [ "$1" != host ] || sed -n '/^disk_used()/,/^}/p' "$HERE/bootstrap.sh"
+    [ "$1" != host ] || echo 'export -f disk_used'
+    echo "$WANT$3"
+    echo 'echo "end   '"$2"'"'
+  } | $who "${sh[@]}" | tee "$TMP/$2.out" | sed -u "s/^/  /"
+  grep -qx "end   $2" "$TMP/$2.out" || fail "step $2 did not reach its end"
+}
+names() {
+  if [ $PLAN = 1 ]; then return; fi
+  OUT=$TMP/names F_n=$NAME F_a=$IP F_h=$AT F_k=$TYPE F_w="$([ "$TYPE" = proxmox ] && echo "VM on $AT" || echo "Debian on the machine itself")" python3 -I -c '
+import json, os
+e = os.environ
+json.dump({"name": e["F_n"], "address": e["F_a"], "host_address": e["F_h"], "kind": e["F_k"], "what": e["F_w"]}, open(e["OUT"], "w"))'
+  places write --facts "$TMP/names" --only ssh
+}
+wipe_first() {
+  [ -z "$WIPE" ] || remote host wipe "$WIPE_PART"
+}
+step_host() {
+  VM_STORAGE=$POOL VM_IP=$IP/$BITS VM_GW=$(val GW) VM_DNS=$(val DNS) VM_DISK=${SYS_GB}G BOOT64=$(base64 -w0 "$HERE/bootstrap.sh") VM_OPTIONS=$(setting vm_options '')
+  local _
+  wipe_first
+  remote host host "$HOST_PART"
+  [ $PLAN = 0 ] || return 0
+  for _ in $(seq 200); do
+    on_vm true 2>/dev/null </dev/null && return 0
+    sleep "${ADD_WAIT:-3}"
+  done
+  fail "the VM $NAME ($IP) gives no login; its screen: Proxmox, VM $VMID, Console"
+}
+step_bare() {
+  wipe_first
+  remote host bare "$BARE_PART"
+  [ $PLAN = 0 ] || return 0
+  on_vm true </dev/null || fail "no login as $USR at $IP"
+  read_machine
+  decide
+}
+step_base() {
+  local own=qemu-guest-agent
+  [ "$TYPE" = proxmox ] || own=smartmontools
+  PACKAGES="${PACKAGES% "$own"} $own"
+  DOCKER64=$(printf '{\n  "data-root": "%s/docker",\n  "log-opts": { "max-size": "20m", "max-file": "3" },\n  "builder": { "gc": { "enabled": true, "defaultKeepStorage": "%sGB" } }\n}\n' "$WORK" "$CAP_DOCKER" | base64 -w0)
+  CAPS64=$(printf "%s $WORK/%s\n" "$CAP_CACHE" 'ci-local/_cache 2 ^(node|bun|pg18|tc|toolcache|mirror\.git|locks|debs|home|rust-tools)/' \
+    "$CAP_EPH" 'eph 2 ^(_pg18|_rust|_bin|_git)/|^[^_]' "$CAP_TMP" 'tmp 1' | base64 -w0) CAP64=$(printf '%s\n' "$CAP_PROGRAM" | base64 -w0)
+  remote vm base "$BASE_PART"
+}
+step_console() {
+  local f=$SECRETS/console-$NAME.env
+  if [ -s "$f" ]; then
+    echo "  ok    password for the screen: ${f##*/} in the secret store"; return
+  fi
+  (umask 077 && mkdir -p "$SECRETS")
+  (umask 077 && printf 'CONSOLE_USER=root\nCONSOLE_PASS=%s\n' "$(openssl rand -hex 12)" >"$f.new")
+  sed -n 's/^CONSOLE_PASS=//p' "$f.new" | openssl passwd -6 -stdin | sed 's/^/root:/' >"$TMP/hash"
+  [ "$TYPE" = debian ] || on_host 'chpasswd -e' <"$TMP/hash" || fail "password for the screen of Proxmox"
+  on_vm 'sudo chpasswd -e' <"$TMP/hash" || fail "password for the screen of $NAME"
+  rm -f "$TMP/hash"
+  mv "$f.new" "$f"
+  echo "  do    password for the screen: ${f##*/} in the secret store"
+}
+rules_with_it() {
+  local p=$ROOT/state/rules/MACHINES.md
+  cat "$p" 2>/dev/null
+  grep -q "^HOST $NAME " "$p" 2>/dev/null || echo "HOST $NAME $WORK/eph"
+}
+ready() {
+  rules_with_it >"$TMP/rules"
+  READY_RULES=$TMP/rules "$READY" --no-inbox "$NAME" >"$TMP/ready" 2>&1
+}
+HALF=$WORK/.add-machine-copy
+copy_begin() { on_vm "echo '$1' >$HALF.new && mv $HALF.new $HALF" </dev/null; }
+copy_end() { on_vm "rm -f $HALF" </dev/null; }
+copy_clean() {
+  on_vm "HALF=$HALF W=$WORK"'
+    test -s $HALF || exit 0
+    d=$(cat $HALF)
+    case $d in "\$HOME"/*) d=$HOME/${d#*/} ;; esac
+    case $d in
+    *..*) exit 1 ;;
+    "$W"/ci-local/_cache/?* | "$W"/eph/_?* | "$HOME"/opt/?* | "$HOME"/.rustup/toolchains/?* | "$HOME"/.cargo/bin) ;;
+    *) exit 1 ;;
+    esac
+    echo "  do    half a copy away: $d"
+    rm -rf -- "$d" && rm -f $HALF'
+}
+bring() {
+  local to rc=0
+  to=$(sed -n 's/.*mkdir -p "\([^"]*\)".*/\1/p' <<<"$1")
+  [ -z "$to" ] || copy_begin "$to"
+  bash -o pipefail -c "$1" >"$TMP/cure.log" 2>&1 </dev/null || rc=$?
+  if [ $rc != 0 ]; then
+    grep -q '^tar: .*: File removed before we read it$' "$TMP/cure.log" || return 1
+    ! grep -vE '^tar: .*: File removed before we read it$|^tar: Exiting with failure status' "$TMP/cure.log" || return 1
+  fi
+  [ -z "$to" ] || copy_end
+}
+own_commands() {
+  local c n=0
+  while read -r -u 8 c; do
+    [ -n "$c" ] || continue
+    n=$((n + 1))
+    c=${c//\{machine\}/$NAME}
+    if [ $PLAN = 1 ]; then
+      echo "  would $c"; continue
+    fi
+    echo "  $2: $c ($(date +%H:%M:%S))"
+    rules_with_it >"$TMP/rules"
+    (cd "$ROOT" && PLACE_RULES=$TMP/rules bash -c "$c") >"$TMP/own.log" 2>&1 </dev/null || {
+      tail -n 15 "$TMP/own.log"
+      fail "$2 is not green: $c"
+    }
+    tail -n 2 "$TMP/own.log" | cut -c1-200 | sed 's/^/        /'
+  done 8< <(setting "$1" '')
+  [ $n -gt 0 ] || echo "  ok    $2: none in the settings"
+}
+cargo_from_makers() {
+  on_vm 'set -e; T=x86_64-unknown-linux-gnu; d=$(mktemp -d); cd "$d"
+    curl -fsSL -O https://static.rust-lang.org/rustup/dist/$T/rustup-init; curl -fsSL -O https://static.rust-lang.org/rustup/dist/$T/rustup-init.sha256
+    [ "$(sha256sum rustup-init | cut -d" " -f1)" = "$(cut -d" " -f1 rustup-init.sha256)" ]
+    chmod +x rustup-init; ./rustup-init -y -q --no-modify-path --profile minimal --default-toolchain none
+    curl -fsSL https://get.nexte.st/latest/linux | tar -xz -C ~/.cargo/bin' </dev/null >"$TMP/cure.log" 2>&1
+}
+step_tools() {
+  local n rc cmd
+  [ -x "$READY" ] || {
+    echo "  ok    no list of tools in this installation"
+    own_commands extra "own extra"; return
+  }
+  copy_clean || fail "half a copy on $NAME: see $HALF there"
+  if on_vm 'test -x ~/.cargo/bin/cargo-nextest && test -x ~/.cargo/bin/rustup'; then echo "  ok    Cargo and its programs"; else
+    echo "  do    Cargo and its programs from ${SRC:-their makers}"
+    copy_begin '$HOME/.cargo/bin'
+    if [ -n "$SRC" ]; then
+      ssh -o BatchMode=yes "$SRC" 'tar -C ~/.cargo -chf - bin' | on_vm 'mkdir -p ~/.cargo && tar -C ~/.cargo -xf -' || fail "copy of Cargo's programs"
+    else
+      cargo_from_makers || {
+        tail -n 5 "$TMP/cure.log"
+        fail "Cargo's programs from their makers"
+      }
+    fi
+    copy_end
+  fi
+  for n in 1 2 3 4; do
+    rc=0
+    ready || rc=$?
+    [ $rc = 1 ] && [ $n -lt 4 ] || break
+    grep -A1 '^RED ' "$TMP/ready" | grep '^     ' | sed 's/^     //' >"$TMP/cures" || true
+    while read -r cmd <&3; do
+      case $cmd in "bash -c '"* | "ssh "*) ;; *)
+        [ $n = 3 ] && fail "by hand: $cmd"
+        sleep "$((${ADD_WAIT:-3} * 5))"
+        continue
+        ;;
+      esac
+      echo "  do    ${cmd:0:110}"
+      bring "$cmd" || {
+        tail -n 5 "$TMP/cure.log"
+        fail "this tool did not come (start again: half a copy is taken away first)"
+      }
+    done 3<"$TMP/cures"
+  done
+  sed 's/^/  /' "$TMP/ready"
+  [ $rc = 0 ] || fail "machines-ready is not green for $NAME (rc $rc)"
+  if on_vm '.cargo/bin/rustc --version' >/dev/null 2>&1; then echo "  ok    a default Rust"; else
+    echo "  do    a default Rust"
+    on_vm '.cargo/bin/rustup default "$(ls ~/.rustup/toolchains | sort -V | tail -n 1)"' >/dev/null 2>&1 || fail "rustup default"
+  fi
+  own_commands extra "own extra"
+}
+queue_state() { scontrol -o show node "$NAME" 2>/dev/null | grep -oE ' State=[^ ]+' | cut -d= -f2; }
+queue_says() { sudo -n -u slurm scontrol update nodename="$NAME" "$@"; }
+seen_sizes() { read -r CPUS MB < <(on_vm 'echo $(nproc) $(free -m | awk "/^Mem/{print \$2}")' </dev/null) || fail "sizes of $NAME"; }
+others() { tr ' ' '\n' <"$MADE/machines" | grep -vxF -e "$NAME" -e "$CONTROLLER" -e '' || true; }
+setup() {
+  "$SLURM_SETUP" "$@" >"$TMP/slurm" 2>&1 || {
+    tail -n 15 "$TMP/slurm"
+    fail "slurm-setup $*"
+  }
+}
+step_slurm() {
+  local line
+  seen_sizes
+  OUT=$TMP/facts facts "$CPUS" "$MB"
+  places write --facts "$TMP/facts" --only queue
+  line=$(grep "^NodeName=$NAME " "$MADE/slurm.conf")
+  [[ $line == *" CPUs=$CPUS "* ]] || echo "  NOTE  setup.toml has other processors than the machine ($CPUS): change it there"
+  case $(queue_state) in
+  IDLE* | MIXED* | ALLOCATED*) echo "  ok    the queue has $NAME" ;;
+  *)
+    echo "  do    queue on $NAME, new list to the others (their jobs go on)"
+    setup install "$NAME"
+    setup config "$CONTROLLER" $(others)
+    ;;
+  esac
+}
+queue_ready() {
+  local _
+  for _ in $(seq 60); do
+    case $(queue_state) in IDLE | MIXED | ALLOCATED) return ;; esac
+    sleep "${ADD_WAIT:-2}"
+  done
+  fail "the queue does not see $NAME: $(queue_state) (sinfo -R)"
+}
+PROOF=/etc/$TAG/proof
+proof_put() { on_vm "echo '$1' | sudo tee $PROOF.new >/dev/null && sudo mv $PROOF.new $PROOF" </dev/null; }
+JOB='set -e; docker run --rm debian:13-slim true; d=$(mktemp -d); trap "rm -rf $d" EXIT; cd "$d"
+printf "#include <stdio.h>\nint main(void){puts(\"green\");return 0;}\n" >a.c; cc -O2 a.c -o a; [ "$(./a)" = green ]
+dd if=/dev/urandom of=x bs=1M count=512 status=none; a=$(sha256sum <x); sync x; dd if=x of=y bs=1M iflag=direct status=none; [ "$a" = "$(sha256sum <y)" ]'
+step_proof() {
+  local p id j state t
+  p=$(on_vm "cat $PROOF 2>/dev/null" </dev/null || true)
+  case $p in green*)
+    echo "  ok    restart and one job: $p"; return
+    ;;
+  esac
+  if [[ $p != back* ]]; then
+    ! takes_jobs || queue_says state=drain reason=add-machine || fail "scontrol: drain $NAME"
+    ! takes_jobs || [ -z "$(squeue -h -w "$NAME" 2>/dev/null)" ] || fail "jobs run on $NAME: the restart comes later, start the same command again"
+    t=$(date +%s) id=$(boot_id on_vm)
+    if [ "$TYPE" = proxmox ]; then
+      p=$(boot_id on_host)
+      on_host 'systemctl reboot' </dev/null || true
+      back on_host "$p"
+    else
+      on_vm 'sudo systemctl reboot' </dev/null || true
+    fi
+    back on_vm "$id"
+    on_vm "S='$(takes_jobs && echo "slurmd munge")' W=$WORK T=$TAG"'
+      for i in $(seq 60); do
+        systemctl is-active -q docker ssh "$T-cache-cap.timer" $S && mountpoint -q "$W" && exit 0
+        sleep 2
+      done
+      systemctl is-active docker ssh "$T-cache-cap.timer" $S; mountpoint "$W"; exit 1' </dev/null || fail "after the restart not everything came back by itself on $NAME"
+    proof_put "back $(date -Is)" || fail "note on $NAME"
+    echo "  do    restart: everything is back by itself after $(($(date +%s) - t)) s"
+  fi
+  if takes_jobs; then
+    queue_ready_after_drain
+    j=$(sbatch --parsable -w "$NAME" -c 4 --mem=4000 -t 20 -D "$WORK/tmp" -o "$WORK/tmp/add-machine-job.log" --wrap "bash -c $(printf %q "$JOB")") || fail "sbatch"
+    while squeue -h -j "$j" 2>/dev/null | grep -q .; do sleep "${ADD_WAIT:-2}"; done
+    state=$(scontrol -o show job "$j" | grep -oE 'JobState=[^ ]+' | cut -d= -f2)
+    [ "$state" = COMPLETED ] || {
+      on_vm "tail -n 5 $WORK/tmp/add-machine-job.log" </dev/null || true
+      fail "the first job of the queue ended $state"
+    }
+    echo "  do    first job of the queue: number $j, $state"
+  else
+    on_vm "TMPDIR=$WORK/tmp bash -s" <<<"$JOB" || fail "the first job on $NAME"
+    echo "  do    first job: container, compiler, 512 MB written and read back"
+  fi
+  proof_put "green $(date -Is)" || fail "note on $NAME"
+}
+queue_ready_after_drain() {
+  case $(queue_state) in *DRAIN*) queue_says state=resume || true ;; esac
+  queue_ready
+}
+step_trial() {
+  if grep -q "^HOST $NAME " "$ROOT/state/rules/MACHINES.md" 2>/dev/null; then
+    echo "  ok    $NAME is in the list of the merge check"; return
+  fi
+  own_commands trial "trial of the merge check"
+}
+BENCH='d=$(mktemp -d); trap "rm -rf $d" EXIT; cd "$d"; for i in $(seq 16); do { echo "#include <regex>"; echo "#include <map>"; echo "#include <string>"; echo "std::map<std::string,int> m$i; bool f$i(const std::string&s){return std::regex_match(s,std::regex(\"a$i.*b+\"));}"; } >$i.cc; done
+b=; for r in 1 2 3; do t=$(date +%s%N); seq 16 | xargs -P 4 -I{} g++ -O2 -c {}.cc -o {}.o || exit 1; t=$((($(date +%s%N) - t) / 1000000)); [ -n "$b" ] && [ $b -le $t ] || b=$t; done; echo $b'
+measure() {
+  local ref new old
+  ref=$(setting speed_reference '')
+  if [ -z "$ref" ] || [ "$ref" = "$NAME" ]; then
+    echo 1.0; return
+  fi
+  new=$(on_vm 'bash -s' <<<"$BENCH") && old=$(ssh -o BatchMode=yes "$ref" 'bash -s' <<<"$BENCH") || return 1
+  [[ $new =~ ^[0-9]+$ && $old =~ ^[0-9]+$ ]] || return 1
+  awk -v n="$new" -v o="$old" 'BEGIN{printf "%.1f\n", o/n}'
+  echo "        speed: $new ms here, $old ms on $ref" >&2
+}
+step_places() {
+  local speed=''
+  seen_sizes
+  if takes_jobs; then
+    ready_again
+    grep -q "^SPEED $NAME " "$ROOT/state/rules/MACHINES.md" 2>/dev/null || speed=$(measure) || fail "speed of $NAME against the machine with speed 1"
+  fi
+  OUT=$TMP/facts facts "$CPUS" "$MB" "$speed"
+  places write --facts "$TMP/facts" || fail "not every place is written"
+  ! places check | grep "^RED  $NAME" || fail "$NAME is missing in a place"
+}
+ready_again() {
+  [ -x "$READY" ] || return 0
+  ready || {
+    cat "$TMP/ready"
+    fail "machines-ready is not green for $NAME"
+  }
+}
+
+remove() {
+  local a had
+  had=$(places where "$NAME")
+  if [ -z "$had" ]; then
+    say "$NAME stands in no place"; return
+  fi
+  echo "$had"
+  AT=$(named_at "$NAME-pve") IP=$(named_at "$NAME")
+  if [ $PLAN = 1 ]; then
+    say "plan only, nothing changed"; return
+  fi
+  if grep -qs " $NAME\$" "$MADE/hosts"; then
+    [ $GONE = 1 ] || [ -z "$(squeue -h -w "$NAME" -t R,CG,S,CF 2>/dev/null)" ] || no "jobs run on $NAME: wait or cancel them"
+    [ -z "$(queue_state)" ] || queue_says state=drain reason=remove || true
+  fi
+  places remove "$NAME" --only host,capacity,idle,speed,threads,limit,builders,caches
+  if grep -qs " $NAME\$" "$MADE/hosts" || [ -n "$(queue_state)" ]; then
+    if [ $GONE = 0 ]; then
+      ssh -o BatchMode=yes -o ConnectTimeout=8 "$NAME" true </dev/null || fail "$NAME does not answer; if it is gone for good: --remove --gone"
+      if ssh -o BatchMode=yes "$NAME" 'test -s /etc/slurm/packages-added' </dev/null; then
+        setup remove "$NAME"
+        echo "  away  queue programs on $NAME"
+      fi
+    fi
+    places remove "$NAME" --only queue
+    setup config "$CONTROLLER" $(others)
+    echo "  do    the queue has the new list"
+  fi
+  places remove "$NAME"
+  for a in "$AT" "$IP" "$NAME" "$NAME-pve"; do [ -z "$a" ] || ssh-keygen -f "$SSH_DIR/known_hosts" -R "$a" >/dev/null 2>&1 || true; done
+  had=$(places where "$NAME")
+  [ -z "$had" ] || {
+    echo "$had"
+    fail "$NAME still stands somewhere"
+  }
+  say "$NAME is out of every place. On the machine itself nothing was erased."
+  grep -nwF -- "$NAME" "$ROOT/state/rules/MACHINES.md" "$ROOT/state/fleet/REGISTRY.md" "$ROOT/setup.toml" 2>/dev/null |
+    sed "s|^$ROOT/||" | cut -c1-140 | sed 's/^/  text by hand, look: /' || true
+}
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/add-machine.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+BITS=$(setting netmask_bits 24)
+if [ $PLAN = 0 ]; then
+  exec 9>"${TMPDIR:-/tmp}/add-machine-$NAME.lock"
+  flock -n 9 || fail "add-machine $NAME runs already"
+fi
+if [ $REMOVE = 1 ]; then
+  remove
+  exit
+fi
+addresses
+if takes_jobs && ! said=$(places ready "$NAME" 2>&1); then
+  [ $PLAN = 1 ] || no "the queue cannot take $NAME yet, nothing was changed: $said"
+  echo "  NOTE  before the real run: $said"
+fi
+if takes_jobs; then PLAN_STEPS="base console tools slurm proof trial places"; else PLAN_STEPS="base console proof places"; fi
+if [ "$TYPE" = proxmox ]; then PLAN_STEPS="host $PLAN_STEPS"; else PLAN_STEPS="bare $PLAN_STEPS"; fi
+STEPS=${ADD_STEPS:-$PLAN_STEPS}
+if [ -z "$HW" ] && ! on_host true 2>/dev/null </dev/null; then
+  if [ $PLAN = 1 ]; then
+    say "$NAME for $ROLE: $TYPE, because $WHY"
+    say "nobody answers at $AT with our key: a real run installs the machine over the network, asks before a disk with data, then: $STEPS"
+    exit 0
+  fi
+  ! ping -c 1 -W 1 "$AT" >/dev/null 2>&1 || [ -e "$RUN/state.json" ] || no "$AT answers, but not to our key: another machine, or our key is missing there"
+  names
+  say "step install ($(date +%H:%M:%S))"
+  step_install
+fi
+read_machine
+if [ $PLAN = 0 ] && [ "$TYPE" = proxmox ] && { [ -z "$(val PVE)" ] || [ -z "$(val POOL)" ] || [ "$(val BRIDGE)" = none ]; } && [ "$(val DEBIAN)" = 13 ] && [ "$(val NAME)" = "$NAME-pve" ]; then
+  [ "$(val VIRT)" != none ] || no "virtualization is OFF in the BIOS (Intel Virtualization Technology / SVM Mode): switch it on"
+  VM_NAME=$NAME
+  names
+  say "step pve ($(date +%H:%M:%S))"
+  step_pve
+  read_machine
+fi
+PUB=$(cat "$KEY.pub" 2>/dev/null || true)
+decide
+show_plan
+if [ $PLAN = 1 ]; then
+  if [ "$TYPE" = proxmox ]; then OUT=$TMP/facts facts "$CORES" $((RAM_MB * 97 / 100)); else OUT=$TMP/facts facts "$CORES" "$RAM_MB"; fi
+  echo "places (a line that is there stays as it is):"
+  places show --facts "$TMP/facts"
+  if [ -z "$HW" ]; then
+    for step in $STEPS; do
+      case $step in host | bare) ;; base) on_vm true 2>/dev/null </dev/null || break ;; *) continue ;; esac
+      say "step $step"
+      "step_$step"
+    done
+    if takes_jobs && [ -x "$READY" ] && on_vm true 2>/dev/null </dev/null; then
+      say "machines-ready"
+      ready || true
+      sed 's/^/  /' "$TMP/ready"
+    fi
+  fi
+  say "plan only, nothing changed. Steps of a real run: $STEPS"
+  exit 0
+fi
+names
+for step in $STEPS; do
+  say "step $step ($(date +%H:%M:%S))"
+  "step_$step"
+done
+say "$NAME is added ($(date +%H:%M:%S)): it stands in every place. Commit what \`git status\` shows."

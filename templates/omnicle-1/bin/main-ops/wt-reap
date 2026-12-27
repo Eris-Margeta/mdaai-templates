@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+# wt-reap: removes old worktrees of finished cards and keeps those that still hold unsaved work.
+# Runs from a timer, or by hand with a dry run option.
+# Without it, leftover worktrees pile up until the disk or the worktree limit is full.
+import hashlib
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import wtcap_lib as L
+
+MIN_AGE_H = float(os.environ.get("WT_REAP_MIN_AGE_H", "2"))
+if not (MIN_AGE_H >= 0.5):
+    sys.stderr.write(f"wt-reap: WT_REAP_MIN_AGE_H={MIN_AGE_H} refused (must be >= 0.5)\n")
+    sys.exit(2)
+MDAAI_CAP = int(os.environ.get("WT_REAP_MDAAI_CAP", "50"))
+
+
+def inventory():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wt-inventory")
+    spec = spec_from_loader("wt_inventory", SourceFileLoader("wt_inventory", path))
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def remote_for(repo):
+    r = L.git("-C", str(repo), "remote").stdout.split()
+    want = os.environ.get("WT_REAP_REMOTE")
+    if want:
+        return want if want in r else None
+    if "origin" in r:
+        return "origin"
+    return r[0] if r else None
+
+
+def archive_push(repo, branch, cid):
+    rem = remote_for(repo)
+    if not rem:
+        return False, "no remote"
+    sha = L.git("-C", str(repo), "rev-parse", branch).stdout.strip()
+    ym = time.strftime("%Y-%m")
+    for ref in (f"archive/{ym}/{branch}", f"archive/{ym}/{branch}-{cid}"):
+        have = L.git("-C", str(repo), "ls-remote", rem, f"refs/heads/{ref}").stdout.split()
+        if not have:
+            p = L.git("-C", str(repo), "push", "-q", rem, f"{sha}:refs/heads/{ref}")
+            if p.returncode:
+                return False, "push failed: " + p.stderr.strip()[:100]
+            have = L.git("-C", str(repo), "ls-remote", rem, f"refs/heads/{ref}").stdout.split()
+        if have and have[0] == sha:
+            return True, f"{rem}:{ref}"
+    return False, "remote ref differs"
+
+
+REAL_SCRATCH = "/opt/mdaai/work/tmp"
+
+
+def _under(p, base):
+    p, base = os.path.realpath(p), os.path.realpath(base)
+    return p == base or p.startswith(base + os.sep)
+
+
+def find_scratch_trees(root, depth=4):
+    out = []
+    try:
+        kids = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return out
+    for k in kids:
+        if k.is_symlink() or not k.is_dir(follow_symlinks=False):
+            continue
+        base = str(k.path).rstrip(os.sep).count(os.sep)
+        for dp, dns, fns in os.walk(k.path, followlinks=False):
+            g = os.path.join(dp, ".git")
+            if os.path.isfile(g) and not os.path.islink(g):
+                out.append((k.name, dp))
+                dns[:] = []
+                continue
+            if dp.count(os.sep) - base >= depth:
+                dns[:] = []
+            dns[:] = [d for d in dns if d != ".git" and not os.path.islink(os.path.join(dp, d))]
+    return out
+
+
+def save_diff(wt, cid, ddir):
+    d = L.git("-C", str(wt), "diff", "HEAD", "--binary")
+    u = L.git("-C", str(wt), "ls-files", "--others", "--exclude-standard")
+    if d.returncode or u.returncode:
+        return False, "diff failed"
+    body = d.stdout
+    if u.stdout.strip():
+        body += "\n# untracked files:\n" + u.stdout
+    h = hashlib.sha1(str(wt).encode()).hexdigest()[:8]
+    f = Path(ddir) / f"{cid}-{h}.diff"
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(body)
+        if body.strip() and f.stat().st_size == 0:
+            return False, "saved diff empty"
+    except OSError as e:
+        return False, str(e)[:80]
+    return True, str(f)
+
+
+def held(cid):
+    return (L.ROOT / "state/autoland" / f"{cid}.hold").exists()
+
+
+def scratch_pass(say, dry, led, units, blob):
+    root = os.environ.get("WT_REAP_SCRATCH_ROOT", REAL_SCRATCH)
+    tmpd = os.environ.get("TMPDIR")
+    if not (_under(root, REAL_SCRATCH) or (tmpd and _under(root, tmpd))):
+        say(f"SCRATCH-KEEP root {root} refused (must be under {REAL_SCRATCH} or $TMPDIR)")
+        return 0
+    ddir = os.environ.get("WT_REAP_DIFF_DIR", str(L.ROOT / "state/out/wt-reap-diffs"))
+    repos = {L.ROOT.resolve()}
+    for r in os.environ.get("WT_REAP_REPOS", "").split(":"):
+        if r:
+            repos.add(Path(r).resolve())
+    n = 0
+    for cid, wt in find_scratch_trees(root):
+        wt = Path(wt)
+        cd = L.git("-C", str(wt), "rev-parse", "--git-common-dir")
+        if cd.returncode:
+            continue
+        common = Path(wt, cd.stdout.strip()).resolve()
+        repo = common.parent if common.name == ".git" else common
+        repos.add(repo)
+        st = led.get(cid)
+        if not st or st[0] not in L.TERMINAL or st[1] <= MIN_AGE_H:
+            continue
+        if held(cid):
+            say(f"SKIP {cid} hold")
+            continue
+        if any(cid in u for u in units) or (blob and (cid in blob or str(wt) in blob)):
+            say(f"SCRATCH-KEEP {cid} {wt} active unit")
+            continue
+        why = L.inuse(wt)
+        if why:
+            say(f"SCRATCH-KEEP {cid} {wt} WHY:CWD-IN-USE {why}")
+            continue
+        top = L.git("-C", str(wt), "rev-parse", "--show-toplevel")
+        if top.returncode or Path(top.stdout.strip()).resolve() != wt.resolve():
+            continue
+        wts = {Path(p).resolve(): b for p, b in L.worktrees(repo)}
+        if wt.resolve() not in wts:
+            continue
+        branch = wts[wt.resolve()]
+        rs = str(repo)
+        target = L.target_ref(repo)
+        if branch:
+            ch = L.git("-C", rs, "cherry", target, branch)
+            if ch.returncode or any(ln.startswith("+") for ln in ch.stdout.splitlines()):
+                say(f"SCRATCH-KEEP {cid} {wt} branch {branch} has commits not on {target}")
+                continue
+        else:
+            hd = L.git("-C", str(wt), "rev-parse", "HEAD").stdout.strip()
+            tg = L.git("-C", rs, "rev-parse", target).stdout.strip()
+            rl = L.git("-C", rs, "rev-list", "--count", hd, "--not", tg) if hd and tg else None
+            if rl is None or rl.returncode or rl.stdout.strip() != "0":
+                say(f"SCRATCH-KEEP {cid} {wt} detached HEAD with commits not on {target}")
+                continue
+        dirty = bool(L.git("-C", str(wt), "status", "--porcelain").stdout.strip())
+        if dry:
+            say(f"WOULD-SCRATCH-REAP {cid} {wt} repo={repo.name} dirty={int(dirty)}")
+            n += 1
+            continue
+        saved = ""
+        if dirty:
+            ok, info = save_diff(wt, cid, ddir)
+            if not ok:
+                say(f"SCRATCH-KEEP {cid} {wt} diff save failed: {info}")
+                continue
+            saved = f" diff={info}"
+        r = L.git("-C", rs, "worktree", "remove", "--force", str(wt))
+        if r.returncode:
+            say(f"SCRATCH-KEEP {cid} {wt} worktree remove failed: {r.stderr.strip()[:100]}")
+            continue
+        say(f"SCRATCH-REAP {cid} {wt} repo={repo.name}{saved}")
+        n += 1
+    for repo in sorted(repos):
+        if not (repo / ".git").exists() and not repo.name.endswith(".git"):
+            continue
+        gone = [p for p, _ in L.worktrees(repo) if _under(p, root) and not os.path.exists(p)]
+        if not gone:
+            continue
+        if dry:
+            say(f"WOULD-PRUNE {repo} {len(gone)}")
+        else:
+            L.git("-C", str(repo), "worktree", "prune")
+            say(f"PRUNE {repo} {len(gone)}")
+    return n
+
+
+def main(argv):
+    dry = "--dry-run" in argv
+    base = Path(os.environ.get("CARD_WORKTREE_BASE", "/opt/mdaai/work/worktrees"))
+    log = Path(os.environ.get("WT_REAP_LOG", L.ROOT / "state/out/wt-reap.log"))
+    led = L.ledger()
+    units = L.active_units()
+    blob = L.active_blob(units) if units else ""
+
+    def say(msg):
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {'DRY ' if dry else ''}{msg}"
+        print(line)
+        if not dry:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a") as f:
+                f.write(line + "\n")
+
+    n = 0
+    for wt in sorted(base.iterdir()) if base.is_dir() else []:
+        cid = wt.name
+        st = led.get(cid)
+        if not st or st[0] not in L.TERMINAL or st[1] <= MIN_AGE_H:
+            continue
+        if held(cid):
+            say(f"SKIP {cid} hold")
+            continue
+        if any(cid in u for u in units) or (blob and cid in blob):
+            say(f"SKIP {cid} active unit")
+            continue
+        why_inuse = L.inuse(wt)
+        if why_inuse:
+            say(f"SKIP {cid} WHY:CWD-IN-USE {why_inuse}")
+            continue
+        cd = L.git("-C", str(wt), "rev-parse", "--git-common-dir")
+        if cd.returncode:
+            continue
+        common = Path(wt, cd.stdout.strip()).resolve()
+        repo = common.parent if common.name == ".git" else common
+        top = L.git("-C", str(wt), "rev-parse", "--show-toplevel")
+        if top.returncode or Path(top.stdout.strip()).resolve() != wt.resolve():
+            continue
+        wts = {Path(p).resolve(): b for p, b in L.worktrees(repo)}
+        if wt.resolve() not in wts:
+            continue
+        branch = wts[wt.resolve()]
+        rs = str(repo)
+        if blob and (str(wt) in blob or (branch and branch in blob)):
+            say(f"SKIP {cid} active unit names its path/branch")
+            continue
+        if L.git("-C", str(wt), "status", "--porcelain").stdout.strip():
+            if dry:
+                say(f'WOULD-COMMIT {cid} uncommitted -> "WIP reap {cid}"')
+            else:
+                L.git("-C", str(wt), "add", "-A")
+                c = L.git(
+                    "-C",
+                    str(wt),
+                    "commit",
+                    "-q",
+                    "--no-verify",
+                    "-m",
+                    f"WIP reap {cid}",
+                )
+                if c.returncode:
+                    say(f"SKIP {cid} WIP commit failed: {c.stderr.strip()[:100]}")
+                    continue
+                say(f"COMMIT {cid} WIP reap")
+        ok_b, why_b = L.branch_reconciled(repo, branch)
+        if not ok_b:
+            say(f"SKIP {cid} {why_b}")
+            continue
+        target = L.target_ref(repo)
+        unl = 0
+        if branch:
+            ch = L.git("-C", rs, "cherry", target, branch)
+            unl = sum(1 for ln in ch.stdout.splitlines() if ln.startswith("+"))
+            if ch.returncode:
+                say(f"SKIP {cid} cherry failed")
+                continue
+        else:
+            hd = L.git("-C", str(wt), "rev-parse", "HEAD").stdout.strip()
+            tg = L.git(
+                "-C", rs, "rev-parse", target
+            ).stdout.strip()
+            rl = L.git("-C", rs, "rev-list", "--count", hd, "--not", tg) if hd and tg else hd
+            if isinstance(rl, str) or rl.returncode or rl.stdout.strip() != "0":
+                why = (
+                    "rev-parse failed"
+                    if isinstance(rl, str)
+                    else (rl.stdout.strip() or "rev-list failed")
+                )
+                say(f"SKIP {cid} detached HEAD with commits not on {target} ({why})")
+                continue
+        if unl > MDAAI_CAP and repo.resolve() == L.ROOT.resolve():
+            say(
+                f"LIST-ONLY {cid} MDAAI-HQ worktree with {unl} unlanded commits (> {MDAAI_CAP}) - MAIN decides"
+            )
+            continue
+        if dry:
+            say(f"WOULD-REAP {cid} repo={repo.name} state={st[0]} unlanded={unl}")
+            n += 1
+            continue
+        if unl:
+            ok, info = archive_push(repo, branch, cid)
+            if not ok:
+                say(f"SKIP {cid} archive push failed: {info}")
+                continue
+            say(f"ARCHIVE {cid} {unl} unlanded commits -> {info}")
+        r = L.git("-C", rs, "worktree", "remove", "--force", str(wt))
+        if r.returncode:
+            say(f"SKIP {cid} worktree remove failed: {r.stderr.strip()[:100]}")
+            continue
+        if branch and inventory().unmerged(rs, branch, [target]):
+            say(f"BRANCH-KEEP {cid} {branch} has commits missing from the integration line")
+        elif branch:
+            L.git("-C", rs, "branch", "-D", branch)
+        say(f"REAP {cid} repo={repo.name} state={st[0]} unlanded={unl}")
+        n += 1
+
+    n += scratch_pass(say, dry, led, units, blob)
+    say(f"DONE reaped={n}")
+    return 0
+
+
+USAGE = "usage: wt-reap [--dry-run] | -h|--help"
+
+
+def check_args(args):
+    for a in args:
+        if a not in ("--dry-run", "-h", "--help"):
+            print(f"wt-reap: unknown argument {a!r} (see --help)", file=sys.stderr)
+            sys.exit(2)
+    if "-h" in args or "--help" in args:
+        print(USAGE)
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    check_args(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,913 @@
+#!/usr/bin/env python3
+# live-work: shows what is running, what is finished but not landed, and what to do next.
+# Run by hand; the watchdog, the state report and other tools also call it.
+# Without it, a finished card can sit unnoticed and never get merged.
+"""live-work: what is running, what is DID but not landed, what MAIN does next.
+
+Sections: RUNNING (mdaai-w-* workers, mdaai-bg-* jobs grouped by owner, Jobs bwrap ids), UNLANDED (card/<ID>
+branches not in the base branch whose newest result says DID, with LANDER or NO LANDER), RECENT (last 8 results,
+3 h), CARDS (bin/main-ops/card-ledger summary + non-terminal ids), QUEUE (state/main/QUEUE.md). Last line: LIVE n_run= n_bg= unlanded= nolander=.
+  --alarm            only 'NOLANDER <ids>' / 'STALE <ID> ...' / 'SELFLAND <ID> <repo> <sha>' lines (nothing when clean)
+  --alarm --mark     same, but each ID at most once per 30 min (state in state/main/live-alarm.json; the watchdog uses it)
+  (alarm also: 'DIDNT-WITH-COMMITS <ID> ...' = latest result DIDNT but card/<ID> has unlanded commits)
+  --running-line     one line: all running ids, all lanes, (n=...)
+  --max-bytes N      output cap (default 3500); cut order: RECENT, brief text, bg tags, old UNLANDED -> id list
+Stdlib only, no secrets, never prints command lines. Test hooks: MDAAI_ROOT, LIVE_WORK_UNITS (file: 'unit<TAB>epoch'
+lines), LIVE_WORK_JOBS (space-separated ids), LIVE_WORK_JOBS_OUT, LIVE_WORK_NOW (epoch).
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(os.environ.get("MDAAI_ROOT") or Path(__file__).resolve().parents[2])
+STATE = ROOT / "state"
+JOBS_OUT = Path(os.environ.get("LIVE_WORK_JOBS_OUT", "/opt/mdaai/work/outbox"))
+NOW = float(os.environ.get("LIVE_WORK_NOW") or time.time())
+REPOS_FILE = STATE / "main/live-repos.tsv"
+DEFAULT_REPOS = (("/opt/mdaai/work/shopapp", "develop"),)
+ABANDONED = STATE / "main/abandoned.txt"
+QUEUE = STATE / "main/QUEUE.md"
+ALARM_STATE = STATE / "main/live-alarm.json"
+QUEUE_CAP = 1500
+RECENT_S = 3 * 3600
+OLD_S = 72 * 3600
+STALE_S = 45 * 60
+ALARM_EVERY = 30 * 60
+DEFAULT_CAP = 3500
+
+
+def run(args, timeout=2.5):
+    try:
+        r = subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+        )
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+CPU = {}
+
+
+def units():
+    fake = os.environ.get("LIVE_WORK_UNITS")
+    if fake is not None:
+        out = {}
+        if fake and Path(fake).is_file():
+            for line in Path(fake).read_text().splitlines():
+                parts = line.split("\t")
+                if parts and parts[0].strip():
+                    out[parts[0].strip()] = (
+                        float(parts[1]) if len(parts) > 1 and parts[1].strip() else NOW
+                    )
+                    if len(parts) > 2 and parts[2].strip().isdigit():
+                        CPU[parts[0].strip()] = int(parts[2])
+        return out
+    names = [
+        l.split()[0]
+        for l in run(
+            [
+                "systemctl",
+                "--user",
+                "list-units",
+                "--no-legend",
+                "--plain",
+                "--state=active",
+                "mdaai-w-*",
+                "mdaai-bg-*",
+            ]
+        ).splitlines()
+        if l.split()
+    ]
+    if not names:
+        return {}
+    shown = run(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            "-p",
+            "Id",
+            "-p",
+            "ActiveEnterTimestampMonotonic",
+            "-p",
+            "CPUUsageNSec",
+            *names,
+        ]
+    )
+    try:
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        uptime = None
+    out, current = {n: NOW for n in names}, None
+    for line in shown.splitlines():
+        key, _, value = line.partition("=")
+        if key == "Id":
+            current = value
+        elif (
+            key == "ActiveEnterTimestampMonotonic"
+            and current in out
+            and uptime is not None
+            and value.isdigit()
+        ):
+            out[current] = NOW - (uptime - int(value) / 1e6)
+        elif key == "CPUUsageNSec" and current in out and value.isdigit():
+            CPU[current] = int(value)
+    return out
+
+
+def jobs_ids():
+    fake = os.environ.get("LIVE_WORK_JOBS")
+    if fake is not None:
+        return fake.split()
+    ids, me = [], str(os.getpid())
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit() or proc.name == me:
+            continue
+        try:
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        argv = [a.decode("utf-8", "replace") for a in argv if a]
+        if (
+            len(argv) >= 2
+            and "python" in os.path.basename(argv[0])
+            and any("jobs-card-bwrap" in a for a in argv[1:3])
+        ):
+            ids.append(argv[-1])
+    return sorted(set(ids))
+
+
+def age(seconds):
+    seconds = max(0, int(seconds))
+    return (
+        f"{seconds // 3600}h{seconds % 3600 // 60:02d}m" if seconds >= 3600 else f"{seconds // 60}m"
+    )
+
+
+def text(path, limit=20000):
+    try:
+        with open(path, "rb") as stream:
+            return stream.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def model_of(ident):
+    m = re.search(r"--model\s+\"?([A-Za-z0-9_.:-]+)", text(STATE / f"workers/{ident}.run.sh"))
+    return re.sub(r"^claude-", "", m.group(1)) if m else "?"
+
+
+def brief_of(ident, width=90):
+    body = text(STATE / f"workers/{ident}.brief.md", 4000)
+    at = body.find(ident)
+    body = body[at + len(ident) :] if at >= 0 else body
+    body = " ".join(body.split()).lstrip(" :.,;)-(")
+    return body[:width]
+
+
+def mentions(body, ident):
+    return re.search(r"(?<![\w-])" + re.escape(ident) + r"(?![\w-])", body) is not None
+
+
+_WORKER_RESULTS = {}
+_WORKER_SUFFIX_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
+
+
+def _worker_results(directory):
+    cached = _WORKER_RESULTS.get(directory)
+    if cached is not None:
+        return cached
+    by_id = {}
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        names = ()
+    for n in names:
+        if not n.endswith(".result"):
+            continue
+        stem = n[:-7]
+        p = directory / n
+        by_id.setdefault(stem, []).append(p)
+        prefix, dot, suffix = stem.rpartition(".")
+        if dot and prefix and _WORKER_SUFFIX_RE.match(suffix):
+            by_id.setdefault(prefix, []).append(p)
+    _WORKER_RESULTS[directory] = by_id
+    return by_id
+
+
+def results_for(ident):
+    paths = [STATE / f"jobs/{ident}.result", JOBS_OUT / ident / "result"]
+    paths += _worker_results(STATE / "workers").get(ident, ())
+    found = []
+    for p in paths:
+        try:
+            found.append((p.stat().st_mtime, p))
+        except OSError:
+            pass
+    return max(found) if found else None
+
+
+def first_word(path):
+    words = text(path, 400).split()
+    return words[0].strip("*[]:") if words else ""
+
+
+def why_word(path):
+    m = re.search(r"WHY:([A-Za-z]+)", text(path, 400))
+    return m.group(1) if m else ""
+
+
+def autoland_step(ident):
+    try:
+        d = json.loads((STATE / "autoland" / f"{ident}.json").read_text())
+        return str(d.get("step") or "") if isinstance(d, dict) else ""
+    except (OSError, ValueError):
+        return ""
+
+
+ROUND_ID_RE = re.compile(r"^(.*)-[Rr](\d+)\Z")
+REWORK_CHILD_RE = re.compile(r"^(.*)-(?:R|r|FIX|REWORK)\d*\Z")
+
+
+def held_rounds(skip, running):
+    directory = STATE / "workers"
+    try:
+        all_ids = sorted(
+            n[: -len(".brief.md")] for n in os.listdir(directory) if n.endswith(".brief.md")
+        )
+    except OSError:
+        return []
+    max_round = {}
+    rework_parents = set()
+    for cid in all_ids:
+        m = ROUND_ID_RE.match(cid)
+        if m:
+            stem, num = m.group(1), int(m.group(2))
+            if num > max_round.get(stem, 0):
+                max_round[stem] = num
+        rm = REWORK_CHILD_RE.match(cid)
+        if rm:
+            rework_parents.add(rm.group(1))
+    out = []
+    for cid in all_ids:
+        if cid in skip or cid in running or cid in rework_parents:
+            continue
+        m = ROUND_ID_RE.match(cid)
+        if m and max_round.get(m.group(1), 0) > int(m.group(2)):
+            continue
+        lines = text(directory / f"{cid}.brief.md", 4096).splitlines()
+        header = [l.strip().lstrip("*").strip() for l in lines[1:6]]
+        if not any(re.match(r"^HOLD:\s*\S", l) for l in header):
+            continue
+        r_lines = [
+            l.strip().lstrip("*").strip()
+            for l in lines[:20]
+            if l.strip().lstrip("*").strip().startswith("ROUND:")
+        ]
+        out.append((cid, r_lines))
+    return out
+
+
+def repos():
+    rows = []
+    for line in text(REPOS_FILE).splitlines():
+        parts = line.strip().split("\t") if not line.startswith("#") else []
+        if len(parts) >= 2 and parts[0]:
+            rows.append((parts[0], parts[1]))
+    return rows or list(DEFAULT_REPOS)
+
+
+def abandoned():
+    return {
+        l.split()[0]
+        for l in text(ABANDONED, 10**8).splitlines()
+        if l.strip() and not l.startswith("#")
+    }
+
+
+DIDNT_WINDOW_S = 48 * 3600
+
+
+def held_cards():
+    return {
+        l.split()[0]
+        for l in text(STATE / "main/AUTOLAND-HOLD-CARDS", 10**8).splitlines()
+        if l.strip() and not l.startswith("#")
+    }
+
+
+def repo_gitdirs():
+    out = {}
+    for line in text(REPOS_FILE).splitlines():
+        c = line.split("\t")
+        if line.strip() and not line.startswith("#") and len(c) > 2 and c[2].strip():
+            out[c[0]] = c[2].strip()
+    return out
+
+
+def didnt_commits():
+    skip = abandoned() | held_cards()
+    paths = list(repos())
+    if (ROOT / ".git").exists() and str(ROOT) not in {p for p, _ in paths}:
+        paths.append((str(ROOT), "main"))
+    gdirs = repo_gitdirs()
+    out = []
+    for path, base in paths:
+        gd = gdirs.get(path, path)
+        bases = [base]
+        if run(["git", "-C", gd, "rev-parse", "-q", "--verify", f"origin/{base}"]).strip():
+            bases.append(f"origin/{base}")
+        refs = run(
+            ["git", "-C", gd, "for-each-ref", "--format=%(refname:short)", "refs/heads/card/"]
+        )
+        for ref in refs.splitlines():
+            ident = ref[len("card/") :]
+            if not ident or ident in skip or (STATE / "autoland" / f"{ident}.hold").exists():
+                continue
+            res = results_for(ident)
+            if not res or NOW - res[0] > DIDNT_WINDOW_S or first_word(res[1]) != "DIDNT":
+                continue
+            cnt = run(
+                ["git", "-C", gd, "rev-list", "--count", ref, *[f"^{b}" for b in bases]]
+            ).strip()
+            if cnt.isdigit() and int(cnt) > 0:
+                out.append((ident, os.path.basename(path), int(cnt), why_word(res[1]) or "?", base))
+    return out
+
+
+def collect():
+    unit_map = units()
+    workers = {
+        n[len("mdaai-w-") :].removesuffix(".service"): t
+        for n, t in unit_map.items()
+        if n.startswith("mdaai-w-")
+    }
+    bg = sorted(
+        n[len("mdaai-bg-") :].removesuffix(".service")
+        for n in unit_map
+        if n.startswith("mdaai-bg-")
+    )
+    briefs = {w: text(STATE / f"workers/{w}.brief.md", 60000) for w in workers}
+    groups = {}
+    for job in bg:
+        owner = max((w for w in workers if job.startswith(w + "-")), key=len, default=None)
+        if owner is None:
+            owner, _, tag = job.rpartition("-")
+            owner, tag = (owner, tag) if owner else (job, "")
+        else:
+            tag = job[len(owner) + 1 :]
+        groups.setdefault(owner, []).append(tag or "-")
+    unlanded, skip, held = [], abandoned(), None
+    for path, base in repos():
+        merged_cmd = [
+            "git",
+            "-C",
+            path,
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname:short)",
+            "refs/heads/card/",
+        ]
+        if run(["git", "-C", path, "rev-parse", "-q", "--verify", f"origin/{base}"]).strip():
+            merged_cmd.insert(4, f"--no-merged=origin/{base}")
+        merged_cmd.insert(4, f"--no-merged={base}")
+        refs = run(merged_cmd)
+        for line in refs.splitlines():
+            ref, _, sha = line.partition(" ")
+            ident = ref[len("card/") :]
+            if not ident or ident in skip:
+                continue
+            res = results_for(ident)
+            if not res or first_word(res[1]) != "DID":
+                continue
+            lander = sorted(w for w in workers if w != ident and mentions(briefs[w], ident))
+            lander += sorted(
+                "bg:" + j
+                for j in bg
+                if j.startswith(ident + "-") and "land" in j[len(ident) :].lower()
+            )
+            al_step = autoland_step(ident)
+            if al_step and al_step != "done":
+                lander.append("autoland:" + al_step)
+            if held is None:
+                held = held_rounds(skip, workers)
+            lander += sorted(
+                "held:" + rid
+                for rid, r_lines in held
+                if rid != ident
+                and (
+                    re.match(r"^" + re.escape(ident) + r"-[Rr]\d+\Z", rid)
+                    or any(mentions(rl, ident) for rl in r_lines)
+                )
+            )
+            unlanded.append(
+                {
+                    "id": ident,
+                    "sha": sha,
+                    "mtime": res[0],
+                    "lander": lander,
+                    "repo": os.path.basename(path),
+                }
+            )
+    unlanded.sort(key=lambda u: -u["mtime"])
+    return workers, groups, jobs_ids(), unlanded
+
+
+def recent():
+    found = []
+    globs = [
+        (STATE / "workers", "*.result"),
+        (STATE / "jobs", "*.result"),
+        (JOBS_OUT, "*/result"),
+    ]
+    for directory, pattern in globs:
+        try:
+            for p in directory.glob(pattern):
+                try:
+                    m = p.stat().st_mtime
+                except OSError:
+                    continue
+                if NOW - m <= RECENT_S:
+                    found.append((m, p))
+        except OSError:
+            pass
+    rows = []
+    for m, p in sorted(found, reverse=True)[:8]:
+        ident = p.parent.name if p.name == "result" else p.name.removesuffix(".result")
+        word = first_word(p) or "?"
+        why = why_word(p) if word == "DIDNT" else ""
+        rows.append(f"- {ident} {word}{' ' + why if why else ''} ({age(NOW - m)} ago)")
+    return rows
+
+
+def queue():
+    body = text(QUEUE, 64000)
+    lines = [l for l in body.splitlines() if l.strip() and not l.startswith("#")]
+    out = []
+    for line in lines:
+        if len("\n".join(out + [line]).encode()) > QUEUE_CAP - 40:
+            out.append(f"- (QUEUE cut at {QUEUE_CAP} B; read state/main/QUEUE.md)")
+            break
+        out.append(line)
+    return out or ["- (empty: state/main/QUEUE.md)"]
+
+
+def _progress_recs():
+    try:
+        return json.loads((STATE / "cards/progress.json").read_text()).get("workers", {})
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+PROGRESS_REC = _progress_recs()
+
+
+def render(data, cap=DEFAULT_CAP, level=0):
+    workers, groups, jobs, unlanded = data
+    lines = [
+        "## RUNNING (live-work: systemd units mdaai-w-*/mdaai-bg-*, Jobs bwrap; these stay, do not relaunch)"
+    ]
+    for w, since in sorted(workers.items(), key=lambda kv: kv[1]):
+        row = f"- {w} {model_of(w)} {age(NOW - since)}"
+        if (
+            w in PROGRESS_REC
+        ):
+            row += f" progress {age(max(0, NOW - PROGRESS_REC[w].get('last', since)))} ago"
+        brief = brief_of(w, 90 if level < 2 else 40) if level < 3 else ""
+        lines.append(row + (f": {brief}" if brief else ""))
+    if not workers:
+        lines.append("- no mdaai-w-* workers")
+    lines += (
+        BOARD
+    )
+    for owner in sorted(groups):
+        tags = groups[owner]
+        lines.append(f"- bg: {owner}: " + (" ".join(tags) if level < 4 else f"{len(tags)} job(s)"))
+    if jobs:
+        lines.append("- jobs: " + " ".join(jobs))
+    if CARDS:
+        lines.append(
+            "## CARDS (card-ledger, state/cards/LEDGER.tsv; '!' = waiting > 30 min: launch/land/abandon)"
+        )
+        lines.append(CARDS[0])
+        width = 400 if level < 2 else 160 if level < 4 else 0
+        lines += (
+            [l if len(l) <= width else l[: width - 4] + " ..." for l in CARDS[1:]] if width else []
+        )
+    nolander = [u for u in unlanded if not u["lander"]]
+    try:
+        ur = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "wtcap_lib.py"),
+                "unreconciled",
+                os.environ.get("BRANCH_LEDGER_REPO", "/opt/mdaai/work/shopapp"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout.split()
+        if ur and ur[0].isdigit() and int(ur[0]) > 0:
+            lines.append(
+                f"UNRECONCILED {ur[0]}: {' '.join(ur[1:6])}{' ...' if len(ur) > 6 else ''} (classify in state/cards/BRANCHES-shopapp.tsv)"
+            )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    lines.append(
+        f"## UNLANDED (card/<ID> DID, not in base; {len(unlanded)} total, {len(nolander)} NO LANDER; "
+        "drop with a line in state/main/abandoned.txt)"
+    )
+    old = [u for u in unlanded if NOW - u["mtime"] > OLD_S] if level >= 5 else []
+    for u in unlanded:
+        if u in old:
+            continue
+        who = "LANDER=" + ",".join(u["lander"]) if u["lander"] else "NO LANDER"
+        lines.append(f"- {u['id']} {u['sha']} {who}")
+    if old:
+        no = [u["id"] for u in old if not u["lander"]]
+        yes = [u["id"] for u in old if u["lander"]]
+        if no:
+            lines.append(f"- older than 3d, NO LANDER: " + " ".join(no))
+        if yes:
+            lines.append(f"- older than 3d, with lander: " + " ".join(yes))
+    if not unlanded:
+        lines.append("- none")
+    if level < 1:
+        lines.append("## RECENT (results, last 3 h)")
+        lines += recent() or ["- none"]
+    lines.append(
+        "## QUEUE (state/main/QUEUE.md: MAIN's todo, edit it the moment a step is decided or done)"
+    )
+    lines += queue()
+    n_bg = sum(len(t) for t in groups.values())
+    lines.append(
+        f"LIVE n_run={len(workers) + len(jobs)} n_bg={n_bg} unlanded={len(unlanded)} nolander={len(nolander)}"
+    )
+    out = "\n".join(lines) + "\n"
+    if len(out.encode()) > cap and level < 5:
+        return render(data, cap, level + 1)
+    return out
+
+
+BOARD = []
+
+
+def board_lines():
+    if not (STATE / "rules/WORKER-LIMITS").is_file():
+        return []
+    try:
+        out = subprocess.run(
+            [str(Path(__file__).resolve().parent / "board"), "--exceptions", "--totals"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+        ).stdout
+        return ["- " + l for l in out.strip().splitlines()][:12]
+    except Exception as error:
+        return [f"- BOARD error ({type(error).__name__}): run bin/main-ops/board"]
+
+
+CARDS = []
+
+
+def card_lines():
+    try:
+        import importlib.machinery
+        import importlib.util
+
+        sys.modules.setdefault("live_work", sys.modules[__name__])
+        loader = importlib.machinery.SourceFileLoader(
+            "card_ledger", str(Path(__file__).resolve().parent / "card-ledger")
+        )
+        spec = importlib.util.spec_from_loader("card_ledger", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        rows = mod.ledger()
+        return [mod.summary_line(rows)] + mod.id_lines(rows)
+    except Exception as error:
+        return [f"CARDS error ({type(error).__name__}: {error}): run bin/main-ops/card-ledger"]
+
+
+WT_TERMINAL = {"LANDED", "ABANDONED", "DONE", "SUPERSEDED", "DID", "DIDNT"}
+
+
+def _inventory():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    path = str(Path(__file__).resolve().parent / "wt-inventory")
+    spec = spec_from_loader("wt_inventory", SourceFileLoader("wt_inventory", path))
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _git(repo, *a):
+    return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, timeout=60)
+
+
+def _active_units():
+    f = os.environ.get("LIVEWORK_ACTIVE_UNITS")
+    if f is not None:
+        try:
+            return Path(f).read_text().split()
+        except OSError:
+            return []
+    try:
+        r = subprocess.run(
+            [
+                "systemctl",
+                "list-units",
+                "--no-legend",
+                "--plain",
+                "--all",
+                "mdaai-w-*",
+                "mdaai-bg-*",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r.returncode != 0:
+            return None
+        return [l.split()[0] for l in r.stdout.splitlines() if l.strip() and " active " in l + " "]
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def wtclean():
+    mode = os.environ.get("LIVEWORK_WTCLEAN", "1")
+    if mode == "0":
+        return []
+    out = []
+    try:
+        ledger = Path(os.environ.get("LIVEWORK_LEDGER") or STATE / "cards/LEDGER.tsv")
+        states = {}
+        for line in ledger.read_text().splitlines()[1:]:
+            c = line.split("\t")
+            if len(c) > 1:
+                states[c[0]] = c[1]
+        base = Path(os.environ.get("CARD_WORKTREE_BASE", "/opt/mdaai/work/worktrees"))
+        units = None
+        for wt in sorted(base.iterdir()) if base.is_dir() else []:
+            cid = wt.name
+            if states.get(cid) not in WT_TERMINAL or not (wt / ".git").exists():
+                continue
+            br = f"card/{cid}"
+            cur = _git(wt, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
+            if cur != br:
+                continue
+            if units is None:
+                units = _active_units()
+            if units is None or any(
+                u in (f"mdaai-w-{cid}.service", f"mdaai-w-{cid}")
+                or u.startswith(f"mdaai-bg-{cid}-")
+                for u in units
+            ):
+                out.append(f"WTKEEP {cid} active-unit")
+                continue
+            common = _git(
+                wt, "rev-parse", "--path-format=absolute", "--git-common-dir"
+            ).stdout.strip()
+            repo = Path(common).parent if common else None
+            if not repo or not repo.is_dir():
+                out.append(f"WTKEEP {cid} no-repo")
+                continue
+            if _git(wt, "status", "--porcelain", "-uall").stdout.strip():
+                out.append(f"WTKEEP {cid} dirty")
+                continue
+            basebr = next(
+                (
+                    b
+                    for b in ("main", "develop", "master", "origin/main", "origin/develop")
+                    if _git(repo, "rev-parse", "--verify", "-q", b).returncode == 0
+                ),
+                None,
+            )
+            cnt = (
+                _git(repo, "rev-list", "--count", f"{basebr}..{br}").stdout.strip()
+                if basebr
+                else ""
+            )
+            if not cnt.isdigit() or int(cnt) != 0:
+                out.append(f"WTKEEP {cid} unmerged")
+                continue
+            if _inventory().unmerged(str(repo), br, [basebr]):
+                out.append(f"WTKEEP {cid} unmerged")
+                continue
+            if mode == "dry":
+                out.append(f"WTCLEAN {cid} {repo} (dry-run)")
+                continue
+            if _git(repo, "worktree", "remove", str(wt)).returncode != 0:
+                out.append(f"WTKEEP {cid} worktree-remove-refused")
+                continue
+            prune = Path(__file__).resolve().parent / "prune-card-remote"
+            subprocess.run([str(prune), str(repo), br], capture_output=True, text=True, timeout=120)
+            if _git(repo, "branch", "-d", br).returncode != 0:
+                out.append(f"WTKEEP {cid} branch-not-merged (worktree removed)")
+                continue
+            out.append(f"WTCLEAN {cid} {repo}")
+    except Exception as error:
+        out.append(f"WTKEEP - error {type(error).__name__}")
+    return out
+
+
+def running_line(data):
+    workers, groups, jobs, _ = data
+    ids = sorted(workers) + [f"bg:{o}" for o in sorted(groups)] + [f"jobs:{c}" for c in jobs]
+    return (
+        " ".join(ids)
+        + f" (n={len(workers) + len(jobs)} workers, {sum(len(t) for t in groups.values())} bg)"
+    )
+
+
+def last_write(ident):
+    paths = [STATE / f"workers/{ident}.log", Path("/opt/mdaai/work/tmp") / ident]
+    try:
+        paths += list((Path("/opt/mdaai/work/tmp") / ident).iterdir())[:200]
+    except OSError:
+        pass
+    try:
+        paths += [
+            STATE / "out" / n for n in os.listdir(STATE / "out") if n.startswith(f"bg-{ident}-")
+        ]
+    except OSError:
+        pass
+    best = None
+    for p in paths:
+        try:
+            m = p.stat().st_mtime
+        except OSError:
+            continue
+        best = m if best is None or m > best else best
+    return best
+
+
+def cpu_track(seen, workers):
+    flat = {}
+    for w in workers:
+        cpu = CPU.get(f"mdaai-w-{w}.service", CPU.get(f"mdaai-w-{w}"))
+        if cpu is None:
+            continue
+        prev = seen.get(f"cpu/{w}")
+        if not prev or cpu - prev[0] >= 1e9 or cpu < prev[0]:
+            seen[f"cpu/{w}"] = [cpu, NOW]
+            flat[w] = 0 if prev else None
+        else:
+            flat[w] = NOW - prev[1]
+    for key in [k for k in seen if k.startswith("cpu/") and k[4:] not in workers]:
+        del seen[key]
+    return flat
+
+
+def alarm_lines(data, seen):
+    workers, _, _, unlanded = data
+    out = []
+    no = [u["id"] for u in unlanded if not u["lander"]]
+    if no:
+        out.append(("NOLANDER", no))
+    flat = cpu_track(seen, workers)
+    for w in sorted(workers):
+        written = last_write(w)
+        quiet = NOW - (written if written is not None else workers[w])
+        if quiet > STALE_S and (flat.get(w) or 0) > STALE_S:
+            out.append(
+                ("STALE", [w], f"no log write for > 45 min ({age(quiet)}), CPU flat {age(flat[w])}")
+            )
+    out.extend(selfland_lines())
+    for ident, repo, n, why, base in didnt_commits():
+        out.append(("DIDNT-WITH-COMMITS", [ident], didnt_text(repo, n, base, why, ident)))
+    for path, _base in repos():
+        lock = os.path.join(path, ".git", "index.lock")
+        try:
+            lock_age = NOW - os.path.getmtime(lock)
+        except OSError:
+            continue
+        if lock_age > 600 and subprocess.run(["fuser", lock], capture_output=True).returncode != 0:
+            out.append(
+                (
+                    "STALELOCK",
+                    [os.path.basename(path)],
+                    f"{lock} {age(lock_age)} old, no holder: rm it after checking no git runs in that checkout",
+                )
+            )
+    return out
+
+
+SELFLAND_ID = re.compile(r"^([A-Z][0-9]{4}-[A-Z0-9-]+):")
+SELFLAND_ACK = STATE / "main/selfland-ack.txt"
+LANDED = Path(os.environ.get("LIVE_WORK_LANDED") or STATE / "jobs/LANDED.txt")
+
+
+def didnt_text(repo, n, base, why, ident):
+    return f"{repo} {n} commit(s) ahead of {base} ({why}) -> bin/main-ops/autoland --card {ident} or abandon"
+
+
+def selfland_lines():
+    landed = set(text(LANDED, 10**9).split())
+    acked = {w for line in text(SELFLAND_ACK, 10**9).splitlines() for w in line.split()[:1]}
+    paths = [(p, b) for p, b in repos()]
+    if (ROOT / ".git").exists() and str(ROOT) not in {p for p, _ in paths}:
+        paths.append((str(ROOT), "main"))
+    out, seen = [], set()
+    for path, base in paths:
+        res = run(
+            [
+                "git",
+                "-C",
+                path,
+                "log",
+                "--first-parent",
+                "--no-merges",
+                "--since=48.hours",
+                "--format=%H%x09%s",
+                base,
+            ],
+            timeout=10,
+        )
+        for line in (res or "").splitlines():
+            sha, _, subj = line.partition("\t")
+            m = SELFLAND_ID.match(subj)
+            if (
+                not m
+                or m.group(1) in landed
+                or any(sha.startswith(a) for a in acked if len(a) >= 7)
+            ):
+                continue
+            if (m.group(1), sha) not in seen:
+                seen.add((m.group(1), sha))
+                out.append(("SELFLAND", [f"{m.group(1)}@{sha[:9]}"], path))
+    return out
+
+
+def load_seen():
+    try:
+        seen = json.loads(ALARM_STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in seen.items() if k.startswith("cpu/") or NOW - v < 24 * 3600}
+
+
+def mark(alarms, seen):
+    kept = []
+    for kind, ids, *rest in alarms:
+        fresh = [i for i in ids if NOW - seen.get(f"{kind}/{i}", 0) >= ALARM_EVERY]
+        for i in fresh:
+            seen[f"{kind}/{i}"] = NOW
+        if fresh:
+            kept.append((kind, fresh, *rest))
+    ALARM_STATE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".live-alarm.", dir=ALARM_STATE.parent)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(seen, stream)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, ALARM_STATE)
+    return kept
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--alarm", action="store_true")
+    parser.add_argument("--mark", action="store_true")
+    parser.add_argument("--running-line", action="store_true")
+    parser.add_argument("--max-bytes", type=int, default=DEFAULT_CAP)
+    args = parser.parse_args()
+    data = collect()
+    if args.running_line:
+        print(running_line(data))
+    elif args.alarm:
+        seen = load_seen()
+        alarms = alarm_lines(data, seen)
+        if args.mark:
+            alarms = mark(alarms, seen)
+        for kind, ids, *rest in alarms:
+            if kind == "NOLANDER":
+                print("NOLANDER " + " ".join(ids))
+            elif kind == "SELFLAND":
+                ident, _, sha = ids[0].partition("@")
+                print(f"SELFLAND {ident} {rest[0]} {sha}")
+            else:
+                print(f"{kind} {ids[0]} {rest[0] if rest else ''}".rstrip())
+    else:
+        for wl in wtclean():
+            print(wl)
+        for ident, repo, n, why, base in didnt_commits():
+            print(f"DIDNT-WITH-COMMITS {ident} {didnt_text(repo, n, base, why, ident)}")
+        CARDS[:] = card_lines()
+        BOARD[:] = board_lines()
+        sys.stdout.write(render(data, args.max_bytes))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

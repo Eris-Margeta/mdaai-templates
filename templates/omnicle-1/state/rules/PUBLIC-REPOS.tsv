@@ -1,0 +1,2 @@
+# Your public repositories. Pushes to them go through bin/main-ops/public-push-guard.
+# name<TAB>local clone (- = none)<TAB>e-mail addresses that may appear (globs, comma, - = none)

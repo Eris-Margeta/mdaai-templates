@@ -1,0 +1,464 @@
+#!/usr/bin/python3 -I
+# public-push-guard: refuses a push to a public repository that would leak private details.
+# Runs from the git pre-push hook, and land-card.sh also calls it.
+# Without it, an email address, machine address or local path can become public for good.
+import fnmatch
+import ipaddress
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.realpath(os.path.join(HERE, "..", ".."))
+PUBLIC_TSV = os.path.join(ROOT, "state", "rules", "PUBLIC-REPOS.tsv")
+ALLOW_TSV = os.path.join(ROOT, "state", "rules", "PUBLIC-PUSH-ALLOW.tsv")
+CANON_TOOL = "/opt/mdaai/hq/bin/main-ops/public-push-guard"
+HOOK_MARK = "# public-push-guard hook"
+ZERO = "0" * 40
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+EMAIL_ALLOW = (
+    "noreply@github.com",
+    "*@users.noreply.github.com",
+    "noreply@anthropic.com",
+    "*@example.com",
+    "*@example.org",
+    "*@example.net",
+    "*@example.invalid",
+    "*@*.example",
+    "*@*.invalid",
+    "*@example.*",
+    "*@localhost.localdomain",
+)
+EMAIL_FALSE_TLD = {
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "svg",
+    "avif",
+    "js",
+    "ts",
+    "css",
+    "json",
+    "map",
+    "mjs",
+    "cjs",
+    "md",
+    "txt",
+}
+
+HOST_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:host-(?:main|[a-z])|web-host[A-Za-z0-9-]*)(?![A-Za-z0-9])|\.ts\.net\b|\btailnet\b",
+    re.I,
+)
+IP_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9]|\.[0-9])")
+PATH_RE = re.compile(r"/opt/mdaai/(?:data|work)\b|/home/[A-Za-z][\w.-]*|/Users/[A-Za-z][\w.-]*")
+PATH_ALLOW_NAMES = {
+    "u",
+    "user",
+    "username",
+    "you",
+    "your-user",
+    "yourname",
+    "name",
+    "runner",
+    "runneradmin",
+    "node",
+    "app",
+    "me",
+    "example",
+    "someone",
+    "foo",
+    "bar",
+    "dev",
+    "ubuntu",
+    "vscode",
+    "shared",
+    "Shared",
+    "USER",
+    "YOU",
+    "USERNAME",
+    "user-name",
+    "<user>",
+    "jane",
+    "john",
+    "alice",
+    "bob",
+}
+CARD_RE = re.compile(r"(?<![A-Za-z0-9])(?:NL|[A-Z])[0-9]{4}-[A-Z0-9][A-Z0-9-]*")
+CARD_ALLOW = re.compile(r"^(?:[A-Z]9999-|NL9999-)")
+WORD_RE = re.compile(r"private/orders|[Oo]wner order|\bMDAAI-HQ#[0-9]+|\bCORRECTIONS\b|\bPROMISES\b")
+
+RULES = ("email", "host", "ip", "path", "card", "private-word")
+
+
+def mask(s):
+    return s[:3] + "***"
+
+
+def load_allow():
+    out = []
+    try:
+        with open(ALLOW_TSV, encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.rstrip("\r\n")
+                if not ln.strip() or ln.lstrip().startswith("#"):
+                    continue
+                p = ln.split("\t")
+                if len(p) >= 2:
+                    rg = p[2].strip() if len(p) >= 3 and p[2].strip() else None
+                    out.append((p[0], p[1], rg))
+    except OSError:
+        pass
+    return out
+
+
+def ip_bad(txt):
+    try:
+        ip = ipaddress.ip_address(txt)
+    except ValueError:
+        return False
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+        return False
+    for doc in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"):
+        if ip in ipaddress.ip_network(doc):
+            return False
+    return not ip.is_global
+
+
+class Scanner:
+    def __init__(self, email_allow=(), repo_slug=""):
+        self.email_allow = tuple(EMAIL_ALLOW) + tuple(email_allow)
+        self.repo_slug = repo_slug or ""
+        self.extra = load_allow()
+
+    def allowed(self, rule, txt):
+        for r, g, rg in self.extra:
+            if r != rule:
+                continue
+            if not fnmatch.fnmatchcase(txt.lower(), g.lower()):
+                continue
+            if rg is not None and not fnmatch.fnmatchcase(self.repo_slug.lower(), rg.lower()):
+                continue
+            return True
+        return False
+
+    def scan_line(self, line):
+        hits = []
+        for m in EMAIL_RE.finditer(line):
+            e = m.group(0)
+            if e.rsplit(".", 1)[-1].lower() in EMAIL_FALSE_TLD:
+                continue
+            if any(fnmatch.fnmatchcase(e.lower(), g.lower()) for g in self.email_allow):
+                continue
+            hits.append(("email", e))
+        for m in HOST_RE.finditer(line):
+            hits.append(("host", m.group(0)))
+        for m in IP_RE.finditer(line):
+            if ip_bad(m.group(0)):
+                hits.append(("ip", m.group(0)))
+        for m in PATH_RE.finditer(line):
+            t = m.group(0)
+            if t.startswith("/opt/mdaai/") or t.rsplit("/", 1)[-1] not in PATH_ALLOW_NAMES:
+                hits.append(("path", t))
+        for m in CARD_RE.finditer(line):
+            if not CARD_ALLOW.match(m.group(0)):
+                hits.append(("card", m.group(0)))
+        for m in WORD_RE.finditer(line):
+            hits.append(("private-word", m.group(0)))
+        return [(r, t) for r, t in hits if not self.allowed(r, t)]
+
+
+class GitError(Exception):
+    pass
+
+
+def git(repo, *args):
+    p = subprocess.run(["git", "-C", repo] + list(args), capture_output=True)
+    if p.returncode != 0:
+        raise GitError(
+            "git %s: %s" % (" ".join(args[:3]), p.stderr.decode("utf-8", "replace").strip()[:300])
+        )
+    return p.stdout.decode("utf-8", "replace")
+
+
+def repo_allowed_emails(repo):
+    rp = os.path.realpath(repo)
+    try:
+        url = (
+            subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"], capture_output=True)
+            .stdout.decode()
+            .strip()
+        )
+    except OSError:
+        url = ""
+    oname = re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1]) if url else ""
+    out = []
+    try:
+        with open(PUBLIC_TSV, encoding="utf-8") as f:
+            for ln in f:
+                if ln.startswith("#") or not ln.strip():
+                    continue
+                p = ln.rstrip("\n").split("\t")
+                if len(p) < 2:
+                    continue
+                if (p[1] != "-" and os.path.realpath(p[1]) == rp) or (oname and p[0] == oname):
+                    if len(p) > 2:
+                        out += [
+                            x.strip() for x in p[2].split(",") if x.strip() and x.strip() != "-"
+                        ]
+    except OSError:
+        pass
+    return out
+
+
+def scan_range(repo, rng, sc):
+    hits = []
+    msgs = git(repo, "log", "--format=%x01%H%x00%B", *rng)
+    for chunk in msgs.split("\x01"):
+        if not chunk.strip():
+            continue
+        sha, _, body = chunk.partition("\x00")
+        for i, line in enumerate(body.splitlines(), 1):
+            for r, t in sc.scan_line(line):
+                hits.append(("commit %s message:%d" % (sha[:9], i), r, mask(t)))
+    patch = git(
+        repo,
+        "-c",
+        "core.quotepath=off",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "log",
+        "-p",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-merges",
+        "--format=%x01%H",
+        *rng,
+    )
+    sha = ""
+    fn = None
+    ln = 0
+    old_left = new_left = 0
+    for line in patch.split("\n"):
+        if old_left > 0 or new_left > 0:
+            if line.startswith("-"):
+                old_left -= 1
+                continue
+            if line.startswith("+"):
+                new_left -= 1
+                if not fn:
+                    raise GitError(
+                        "unparseable file header for an added line in commit %s (fail closed)"
+                        % sha[:9]
+                    )
+                for r, t in sc.scan_line(line[1:]):
+                    hits.append(("%s:%d (%s)" % (fn, ln, sha[:9]), r, mask(t)))
+                ln += 1
+                continue
+            if line.startswith("\\"):
+                continue
+            old_left = new_left = 0
+        if line.startswith("\x01"):
+            sha, fn = line[1:], None
+            continue
+        if line.startswith("+++ "):
+            path = line[4:].split("\t")[0]
+            if path == "/dev/null":
+                fn = ""
+            elif path.startswith("b/"):
+                fn = path[2:]
+            elif path.startswith('"b/') and path.endswith('"'):
+                fn = path[3:-1]
+            else:
+                fn = None
+            continue
+        if line.startswith("@@"):
+            m = re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+            if not m:
+                raise GitError("unparseable hunk header in commit %s (fail closed)" % sha[:9])
+            old_left = int(m.group(1)) if m.group(1) is not None else 1
+            ln = int(m.group(2))
+            new_left = int(m.group(3)) if m.group(3) is not None else 1
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            raise GitError("added line outside a hunk in commit %s (fail closed)" % sha[:9])
+    return hits
+
+
+def report(hits):
+    sys.stderr.write(
+        "public-push-guard: REFUSED, %d private-data hit(s):\n" % len(hits)
+    )
+    for where, r, m in hits[:200]:
+        sys.stderr.write("  %s  rule=%s  match=%s\n" % (where, r, m))
+    if len(hits) > 200:
+        sys.stderr.write("  ... %d more\n" % (len(hits) - 200))
+
+
+def url_slug(url):
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    m = re.match(r"^(?:https?|ssh|git)://[^/]+/([^/]+/[^/]+?)(?:\.git)?$", u)
+    if m:
+        return m.group(1)
+    m = re.match(r"^(?:[^@/\s]+@)?[^:/\s]+:/?([^/]+/[^/]+?)(?:\.git)?$", u)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def repo_slug(repo, url=""):
+    s = url_slug(url)
+    if s:
+        return s
+    if not url:
+        try:
+            origin = (
+                subprocess.run(
+                    ["git", "-C", repo, "remote", "get-url", "origin"], capture_output=True
+                )
+                .stdout.decode()
+                .strip()
+            )
+        except OSError:
+            origin = ""
+        s = url_slug(origin)
+        if s:
+            return s
+    return os.path.basename(os.path.realpath(repo))
+
+
+def run_ranges(repo, ranges, url=""):
+    sc = Scanner(repo_allowed_emails(repo), repo_slug(repo, url))
+    hits = []
+    try:
+        for rg in ranges:
+            hits += scan_range(repo, rg, sc)
+    except GitError as e:
+        sys.stderr.write("public-push-guard: ERROR (fail closed): %s\n" % e)
+        return 4
+    if hits:
+        report(hits)
+        return 4
+    print("public-push-guard: clean (%d range(s))" % len(ranges))
+    return 0
+
+
+def url_is_public(url):
+    name = re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1])
+    try:
+        with open(PUBLIC_TSV, encoding="utf-8") as f:
+            return any(
+                ln.split("\t")[0] == name for ln in f if ln.strip() and not ln.startswith("#")
+            )
+    except OSError:
+        raise GitError("cannot read %s (fail closed)" % PUBLIC_TSV)
+
+
+def pre_push(repo, only_public=False, url=""):
+    ranges = []
+    if only_public:
+        try:
+            if not url_is_public(url):
+                return 0
+        except GitError as e:
+            sys.stderr.write("public-push-guard: ERROR (fail closed): %s\n" % e)
+            return 4
+    try:
+        for line in sys.stdin.read().splitlines():
+            p = line.split()
+            if len(p) < 4:
+                continue
+            lref, lsha, rref, rsha = p[:4]
+            if lsha == ZERO:
+                continue
+            if rsha == ZERO:
+                ranges.append([lsha, "--not", "--remotes"])
+            else:
+                ranges.append([rsha + ".." + lsha])
+    except GitError as e:
+        sys.stderr.write("public-push-guard: ERROR (fail closed): %s\n" % e)
+        return 4
+    if not ranges:
+        return 0
+    return run_ranges(repo, ranges, url)
+
+
+def install(repo):
+    hooks = os.path.join(repo, ".git", "hooks")
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        sys.stderr.write("public-push-guard: %s is not a git repo with a .git dir\n" % repo)
+        return 4
+    hp = (
+        subprocess.run(
+            ["git", "-C", repo, "config", "--get", "core.hooksPath"], capture_output=True
+        )
+        .stdout.decode()
+        .strip()
+    )
+    if hp:
+        eff = os.path.realpath(hp if os.path.isabs(hp) else os.path.join(repo, hp))
+        if eff != os.path.realpath(hooks):
+            sys.stderr.write(
+                "public-push-guard: core.hooksPath=%s is in effect, .git/hooks/pre-push would never run. "
+                'Call "%s --pre-push --only-public "$1" "$2"" from that dir\'s pre-push instead.\n'
+                % (hp, CANON_TOOL)
+            )
+            return 4
+    os.makedirs(hooks, exist_ok=True)
+    path = os.path.join(hooks, "pre-push")
+    if os.path.exists(path):
+        cur = open(path, encoding="utf-8", errors="replace").read()
+        if HOOK_MARK not in cur:
+            sys.stderr.write(
+                "public-push-guard: foreign pre-push hook exists at %s, not overwriting. Content:\n%s\n"
+                % (path, cur)
+            )
+            return 4
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('#!/bin/sh\n%s\nexec %s --pre-push "$@"\n' % (HOOK_MARK, CANON_TOOL))
+    os.chmod(path, 0o755)
+    print("public-push-guard: installed %s" % path)
+    return 0
+
+
+def main(argv):
+    a = list(argv)
+    repo = "."
+    if "--repo" in a:
+        i = a.index("--repo")
+        if i + 1 >= len(a):
+            return usage()
+        repo = a[i + 1]
+        del a[i : i + 2]
+    if a[:1] == ["--range"] and len(a) == 2:
+        return run_ranges(repo, [[a[1]]])
+    if a[:1] == ["--pre-push"]:
+        rest = a[1:]
+        only = "--only-public" in rest
+        rest = [x for x in rest if x != "--only-public"]
+        return pre_push(repo, only, rest[1] if len(rest) > 1 else "")
+    if a[:1] == ["--install"] and len(a) == 2:
+        return install(a[1])
+    return usage()
+
+
+def usage():
+    sys.stderr.write(
+        "usage: public-push-guard --range <base>..<tip> [--repo <path>] | --pre-push | --install <repo>\n"
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

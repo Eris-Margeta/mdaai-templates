@@ -1,0 +1,17 @@
+# GC config. enabled=off|dry|apply ('-' = plugin default); min_age_h>=2, cap_g>0 ('-' = default); empty cell = config ERROR.
+# _threshold: cap_g = alarm when free G < value on mount `root`. extra = k=v;k=v (max_g, norow_h). Other cards: defaults live in their plugin DEFAULTS.
+# emulators: extra warm=a,b = AVD names gc must never stop (allow-list, the ONE place); empty = none warm.
+machine	category	enabled	min_age_h	cap_g	root	extra
+host-main	_threshold	-	-	10	/	free G alarm
+host-b	_threshold	-	-	20	/	free G alarm
+host-c	_threshold	-	-	10	/	free G alarm
+mac	_threshold	-	-	20	/System/Volumes/Data	free G alarm
+host-main	scratch	apply	24	30	-	max_g=200
+host-main	worktrees	dry	2	30	-	max_g=200
+host-b	scratch	dry	8	30	-	max_g=200
+host-c	scratch	dry	8	30	-	max_g=200
+host-c	emulators	off	6	-	-	warm=
+host-main	emulators	off	-	-	-	
+host-b	emulators	off	-	-	-	
+mac	emulators	off	-	-	-	
+host-main	land-trash	apply	6	-	-	

@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+# remote-leftovers: lists work folders left on other machines and can clean the stale ones.
+# Run by hand, and its result is checked before a handover.
+# Without it, copies of old work and build output stay on other machines unnoticed.
+"""remote-leftovers [--clean [--labelled]|--list|--floor] [--host H] [--ttl M]   nothing is forgotten on other machines
+
+Lists, on every HOST of state/rules/MACHINES.md, the folders under its remote root (shopapp-remote-test / place-run)
+and under /dev/shm/eph where the machine has it, by one rule:
+  KNOWN    has a label .place (card, commit, time) and was used in the last `LIMIT leftover ttl_min` minutes, or a run is active in it
+           or it has no label but the exact name of a card that runs now (cards-running): between two steps of a judge nothing
+           is active in its folder, and --clean must not take it away then
+  LEFTOVER no label, a broken label, or not used for longer than that  -> exit 1 (enforce-doctor h2 red, handover refused)
+and every entry of a `KNOWN <host> <dir> <names...>` line's dir that is not named there (a forgotten tree outside the root).
+  LANDED   the branch card/<card> is merged into its base (develop or main) — or, after land-card deletes the branch, a base
+           merge naming card/<card> carries the copy's commit on its merged side — and the copy's commit is in that base too:
+           removed at this run (with or without --clean; never one with an active run). A branch with no commit of its own is
+           not landed.
+--clean removes the LEFTOVER folders under the remote root (copies of a commit + build output; never one with an active
+run; entries outside the root are only listed, MAIN decides). A host that is not reachable is a WARN line, not a leftover.
+--clean --labelled removes a copy with a readable .place label whose commit exists as a
+commit object in SHOPAPP_REPO from 150 min on; a folder without a readable label or with an unknown commit stays, is listed,
+and keeps rc 1 once past the normal limit.
+--ttl M overrides the idle minute limit for labelled copies (enforce-doctor h2 passes --ttl 240); unlabelled/broken copies
+stay immediate LEFTOVERs.
+  A folder of a card that runs now or has a live job (cards-running) is never removed, whatever its label says; the names
+  smpl-<card>-<8 hex> (remote-run) and wt.<card>-<8 hex> (shopapp-remote-test) count as the card's too. When cards-running
+  cannot be read, nothing is removed and one WARN line says so.
+--list removes nothing at all, landed folders too (the dry run of gc). A CLEANED line ends with the size removed.
+  KEPT     named in a line `KEEP <host> <folder> <until YYYY-MM-DD> <reason>`: running work without a place-run label. Never
+           cleaned; after that day it is a LEFTOVER again
+--floor (W9999-CARD2465, a nearly full disk) does only this: while the host's disk has less than `LIMIT <host|remote> disk_gb`
+plus 8 free, it removes build folders under the remote root: named `target`, with a CACHEDIR.TAG, oldest use first. Kept: the
+card has a running worker, judge or check (cards-running; state/autoland step not done/new/fix-wait) or a KEEP line, a
+process has something of its folder open, or a file in it changed in the last 60 minutes. Still short at the end: one
+NOT-ENOUGH line with the largest folders, rc 1. PLACE_AUTOLAND = test hook for state/autoland.
+Folders whose name starts with _ are shared tools (for example _bin, _tools, _tmp).
+Test hook: PLACE_FAKE_ROOT_<HOST>=<local dir> reads that dir instead of the host
+(PLACE_FAKE_SHM_<HOST> = its /dev/shm/eph; without it a faked host has none); PLACE_RULES; SHOPAPP_REPO.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SHM = "/dev/shm/eph"
+SWEEP_TTL = 150.0
+RULES = os.environ.get("PLACE_RULES") or os.path.join(
+    os.path.dirname(os.path.dirname(HERE)), "state/rules/MACHINES.md"
+)
+REPO = os.environ.get("SHOPAPP_REPO") or "/opt/mdaai/work/shopapp"
+BASES = (
+    "refs/heads/develop",
+    "refs/remotes/origin/develop",
+    "refs/heads/main",
+    "refs/remotes/origin/main",
+)
+LIST = r"""R=$1; now=$(date +%s); echo OK
+nl='
+'; cwds=$nl$(readlink /proc/[0-9]*/cwd 2>/dev/null)$nl  # read once per look, not once per folder and process
+[ -d "$R" ] && for d in "$R"/*/; do d=${d%/}; n=${d##*/}
+  case $n in _*|'*') continue ;; esac
+  act=0; case $cwds in *"$nl$d$nl"*|*"$nl$d/"*) act=1 ;; esac
+  lab=$(head -n 1 "$d/.place" 2>/dev/null | cut -c1-300); lt=$(stat -c %Y "$d/.place" 2>/dev/null || stat -c %Y "$d")
+  echo "E|$n|$act|$(( (now-lt)/60 ))|$lab"
+done
+shift; for k in "$@"; do [ -d "$k" ] && ls -1A "$k" | sed "s#^#T|$k|#"; done; exit 0"""
+RM = r"""d=$1; for l in /proc/[0-9]*/cwd; do case $(readlink "$l" 2>/dev/null) in "$d"|"$d"/*) echo ACTIVE; exit 3 ;; esac; done
+k=$(timeout 45 nice -n 19 du -skx -- "$d" 2>/dev/null | cut -f1)
+rm -rf --one-file-system -- "$d" && echo "CLEANED $k"
+"""
+
+
+def rules():
+    hosts, known, ttl = [], {}, 180.0
+    try:
+        for ln in open(RULES, encoding="utf-8"):
+            p = ln.split()
+            if len(p) >= 3 and p[0] == "HOST":
+                hosts.append((p[1], p[2]))
+            elif len(p) >= 4 and p[0] == "KNOWN":
+                known.setdefault(p[1], {})[p[2]] = set(p[3:])
+            elif p[:3] == ["LIMIT", "leftover", "ttl_min"] and len(p) > 3:
+                ttl = float(p[3])
+    except (OSError, ValueError):
+        pass
+    return hosts, known, ttl
+
+
+def keeps():
+    out, today = {}, time.strftime("%Y-%m-%d")
+    try:
+        for ln in open(RULES, encoding="utf-8"):
+            p = ln.split(None, 4)
+            if len(p) == 5 and p[0] == "KEEP" and re.fullmatch(r"\d{4}-\d\d-\d\d", p[3]):
+                if p[3] >= today:
+                    out[(p[1], p[2])] = (p[3], p[4].strip())
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def git(*args):
+    try:
+        r = subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        return 128, ""
+
+
+def has_commit(commit):
+    return bool(commit) and git("cat-file", "-t", commit) == (0, "commit")
+
+
+def landed(folder, commit):
+    card = re.sub(r"\.(web|chk-.*)$", "", folder)
+    crc, csha = git("rev-parse", "--verify", "-q", "%s^{commit}" % commit)
+    if crc:
+        return False
+    bases = [b for b in BASES if git("rev-parse", "--verify", "-q", b)[0] == 0]
+    if not bases:
+        return False
+    rc, tip = git("rev-parse", "--verify", "-q", "refs/heads/card/%s^{commit}" % card)
+    if rc == 0:
+        if any(tip in git("rev-list", "--first-parent", b)[1].split() for b in bases):
+            return False
+        return any(
+            git("merge-base", "--is-ancestor", tip, b)[0] == 0
+            and git("merge-base", "--is-ancestor", csha, b)[0] == 0
+            for b in bases
+        )
+    pat = re.compile(r"(?<![A-Za-z0-9._-])card/" + re.escape(card) + r"(?![A-Za-z0-9._/-])")
+    into_pat = re.compile(
+        r"\binto\s+['\"]?(?:refs/heads/)?card/" + re.escape(card) + r"(?![A-Za-z0-9._/-])"
+    )
+    for b in bases:
+        if csha in git("rev-list", "--first-parent", b)[1].split():
+            continue
+        mrc, out = git(
+            "log",
+            "--first-parent",
+            "--merges",
+            "--fixed-strings",
+            "--grep=card/%s" % card,
+            "--format=%P%x09%s",
+            b,
+        )
+        if mrc or not out:
+            continue
+        for ln in out.splitlines():
+            parents_s, _, subj = ln.partition("\t")
+            parents = parents_s.split()
+            if len(parents) < 2 or not pat.search(subj) or into_pat.search(subj):
+                continue
+            p1, p2 = parents[0], parents[1]
+            if (
+                git("merge-base", "--is-ancestor", csha, p2)[0] == 0
+                and git("merge-base", "--is-ancestor", csha, p1)[0] != 0
+            ):
+                return True
+    return False
+
+
+BUILDS = r"""R=$1; echo OK; echo "F|$(df -Pk "$R" | tail -1 | awk '{print $4}')"
+find "$R" -mindepth 2 -maxdepth 5 \( -name '_*' -o -name node_modules \) -prune -o -type d -name target -print -prune 2>/dev/null |
+while IFS= read -r d; do
+  [ -f "$d/CACHEDIR.TAG" ] || continue
+  top=${d#"$R"/}; top=${top%%/*}; case $top in _*) continue ;; esac
+  use=$( { find "$d" -xdev -printf '%T@\n'; stat -c %Y "$R/$top/.place"; } 2>/dev/null | sort -n | tail -1)
+  echo "B|${use%.*}|$top|$d"
+done; exit 0"""
+DROP = r"""d=$1; top=$2
+[ "${d##*/}" = target ] && [ ! -L "$d" ] && [ -f "$d/CACHEDIR.TAG" ] || { echo "SKIP no tagged target folder"; exit 0; }
+real=$(cd "$top" && pwd -P) || { echo "SKIP not readable"; exit 0; }
+open=$( { readlink /proc/[0-9]*/cwd /proc/[0-9]*/exe /proc/[0-9]*/fd/*; cat /proc/[0-9]*/maps | awk '$6 ~ /^\// {print $6}'; } 2>/dev/null)
+nl='
+'
+case $nl$open$nl in *"$nl$real$nl"*|*"$nl$real/"*) echo "SKIP open by a process"; exit 0 ;; esac
+new=$(find "$d" -xdev -mmin -60 -print -quit) || { echo "SKIP not readable"; exit 0; }
+[ -z "$new" ] && [ -z "$(find "$top/.place" -mmin -60 2>/dev/null)" ] || { echo "SKIP changed in the last 60 minutes"; exit 0; }
+k=$(du -skx -- "$d" 2>/dev/null | cut -f1)
+rm -rf --one-file-system -- "$d" || { echo "SKIP removal failed"; exit 0; }
+echo "CLEANED ${k:-0} $(df -Pk "$top" | tail -1 | awk '{print $4}')"
+"""
+LARGEST = r"""du -skx -- "$1"/*/ 2>/dev/null | sort -k1,1nr | head -5; exit 0"""
+
+
+def disk_gb(host):
+    found = {}
+    try:
+        for ln in open(RULES, encoding="utf-8"):
+            p = ln.split()
+            if len(p) > 3 and p[0] == "LIMIT" and p[2] == "disk_gb":
+                found[p[1]] = float(p[3])
+    except (OSError, ValueError):
+        return None
+    return found.get(host, found.get("remote"))
+
+
+def checked():
+    d = os.environ.get("PLACE_AUTOLAND") or os.path.join(
+        os.path.dirname(os.path.dirname(HERE)), "state/autoland"
+    )
+    out = set()
+    for f in os.listdir(d):
+        if not f.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, f), encoding="utf-8") as fh:
+                step = json.load(fh).get("step")
+        except (OSError, ValueError, AttributeError):
+            step = "unreadable"
+        if step not in (None, "", "done", "new", "fix-wait"):
+            out.add(f[:-5])
+    return out
+
+
+def floor(only, dry):
+    kept, rc_all = keeps(), 0
+    names = running()
+    if names is not None:
+        try:
+            names |= checked()
+        except OSError:
+            names = None
+    if names is None:
+        print("WARN cards-running or state/autoland not readable, nothing removed")
+        return 1
+    judged = {m.group(1) for m in (re.match(r"(?:bg:)?J(.+?)-AJ\d+", w) for w in names) if m}
+    for h, disk in rules()[0]:
+        if only and h != only:
+            continue
+        limit = disk_gb(h)
+        if limit is None:
+            print("WARN %s no LIMIT disk_gb, nothing removed" % h)
+            rc_all = 1
+            continue
+        mark = int((limit + 8) * 1048576)
+        root = roots(h, disk)[0]
+        rc, out = sh(h, BUILDS, root, timeout=900)
+        lines = out.splitlines()
+        if rc != 0 or lines[:1] != ["OK"] or len(lines) < 2 or not lines[1][2:].isdigit():
+            print("WARN %s not reachable, nothing removed" % h)
+            rc_all = 1
+            continue
+        free = int(lines[1][2:])
+        builds = sorted(
+            (int(p[1] or 0), p[2], p[3])
+            for p in (ln.split("|", 3) for ln in lines[2:])
+            if len(p) == 4 and p[0] == "B"
+        )
+        for _, top, path in builds:
+            if free >= mark:
+                break
+            if not re.fullmatch(r"[A-Za-z0-9._/-]+", path) or ".." in path.split("/"):
+                continue
+            card = re.sub(r"\.(web|chk-.*)$", "", top)
+            card = re.sub(r"^(?:smpl-|wt\.)(.+)-[0-9a-f]{8}$", r"\1", card)
+            if is_live(top, names) or card[1:] in judged or (h, top) in kept:
+                continue
+            if dry:
+                print("WOULD    %s:%s" % (h, path))
+                continue
+            rc, out = sh(h, DROP, path, "%s/%s" % (root, top), timeout=900)
+            p = out.split()
+            if rc == 0 and len(p) == 3 and p[0] == "CLEANED":
+                free = int(p[2])
+                print("CLEANED  %s:%s  size=%dM" % (h, path, int(p[1]) // 1024))
+            else:
+                print("KEPT     %s:%s  %s" % (h, path, out.strip()[:200]))
+        if free < mark and not dry:
+            rc_all = 1
+            big = []
+            for ln in sh(h, LARGEST, root, timeout=900)[1].splitlines():
+                k, _, path = ln.partition("\t")
+                if k.isdigit():
+                    big.append("%.1fG %s" % (int(k) / 1048576, path.rstrip("/")))
+            print(
+                "NOT-ENOUGH %s free %.1fG, mark %.0fG; largest: %s"
+                % (h, free / 1048576, mark / 1048576, "; ".join(big) or "none")
+            )
+    return rc_all
+
+
+def sh(host, script, *args, timeout=120):
+    fake = os.environ.get("PLACE_FAKE_ROOT_" + host.upper())
+    if fake:
+        c = ["bash", "-c", script, "sh", *args]
+    else:
+        c = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            host,
+            "bash",
+            "-s",
+            "--",
+            *args,
+        ]
+    try:
+        r = subprocess.run(
+            c, input=None if fake else script, capture_output=True, text=True, timeout=timeout
+        )
+        return r.returncode, r.stdout
+    except (subprocess.SubprocessError, OSError) as e:
+        return 255, str(e)
+
+
+def running():
+    out = os.environ.get("PLACE_RUNNING")
+    if out is None:
+        try:
+            out = subprocess.run(
+                [os.path.join(HERE, "cards-running")], capture_output=True, text=True, timeout=60
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if not re.search(r"\(n=\d+ workers, \d+ bg\)$", (out.splitlines() or [""])[0]):
+            return None
+    return {w[3:] if w.startswith("bg:") else w for w in (out.splitlines() or [""])[0].split()}
+
+
+def roots(host, disk):
+    fake = os.environ.get("PLACE_FAKE_ROOT_" + host.upper())
+    shm = os.environ.get("PLACE_FAKE_SHM_" + host.upper()) if fake else SHM
+    return [r for r in (fake or disk, shm) if r]
+
+
+def is_live(folder, names):
+    card = re.sub(r"\.(web|chk-.*)$", "", folder)
+    card = re.sub(r"^(?:smpl-|wt\.)(.+)-[0-9a-f]{8}$", r"\1", card)
+    return any(w in (folder, card) or w.startswith(card + "-") for w in names)
+
+
+def scan(only=None, ttl_override=None, sweep_min=None):
+    hosts, known, ttl = rules()
+    if ttl_override is not None:
+        ttl = ttl_override
+    kept = keeps()
+    rows, warns, live, blind = [], [], None, False
+
+    def names():
+        nonlocal live, blind
+        if live is None:
+            live = running()
+            if live is None:
+                live, blind = set(), True
+                warns.append("WARN cards-running not readable, nothing removed")
+        return live
+
+    for h, root in hosts:
+        if only and h != only:
+            continue
+        kd = known.get(h, {})
+        for i, root in enumerate(roots(h, root)):
+            rc, out = sh(h, LIST, root, *(sorted(kd) if i == 0 else []))
+            if rc != 0 or not out.startswith("OK"):
+                warns.append("WARN %s not reachable, not checked" % h)
+                break
+            for ln in out.splitlines()[1:]:
+                p = ln.split("|", 4)
+                if p[0] == "E" and len(p) == 5:
+                    _, n, act, age, lab = p
+                    m = re.match(r"card=(\S+) commit=([0-9a-f]{7,40}) time=(\d+)(?:\s|$)", lab)
+                    commit = m.group(2) if m and m.group(1) == n else None
+                    if act == "1":
+                        st, why = "KNOWN", "run active" + (", %s" % lab if m else ", no label")
+                    elif not lab and n in names():
+                        st, why = "KNOWN", "card %s runs now, no label" % n
+                    elif not m or m.group(1) != n:
+                        st, why = (
+                            "LEFTOVER",
+                            "no label (card, commit, time)" if not lab else "broken label",
+                        )
+                    elif landed(n, m.group(2)):
+                        st, why = "LANDED", "card %s commit %s is in its base" % (n, m.group(2)[:9])
+                    elif float(age) >= ttl:
+                        st, why = (
+                            "LEFTOVER",
+                            "card %s commit %s, not used for %s min (limit %d)"
+                            % (n, m.group(2)[:9], age, ttl),
+                        )
+                    else:
+                        st, why = (
+                            "KNOWN",
+                            "card %s commit %s, used %s min ago" % (n, m.group(2)[:9], age),
+                        )
+                    if st in ("LEFTOVER", "LANDED") and is_live(n, names()):
+                        st, why = "KNOWN", "card %s runs now" % n
+                    if st in ("LEFTOVER", "LANDED") and (h, n) in kept:
+                        st, why = "KEPT", "until %s: %s" % kept[(h, n)]
+                    if (
+                        st == "KNOWN"
+                        and act != "1"
+                        and commit
+                        and sweep_min is not None
+                        and float(age) >= sweep_min
+                    ):
+                        if is_live(n, names()):
+                            st, why = "KNOWN", "card %s runs now" % n
+                        elif (h, n) in kept:
+                            st, why = "KEPT", "until %s: %s" % kept[(h, n)]
+                        elif has_commit(commit):
+                            st, why = (
+                                "SWEEP",
+                                "card %s commit %s, not used for %s min (sweep limit %d)"
+                                % (n, commit[:9], age, sweep_min),
+                            )
+                    rows.append((h, "%s/%s" % (root, n), st, why, commit))
+                elif p[0] == "T" and len(p) >= 3 and p[2] not in kd.get(p[1], set()):
+                    rows.append(
+                        (
+                            h,
+                            "%s/%s" % (p[1], p[2]),
+                            "LEFTOVER",
+                            "not named in MACHINES.md KNOWN %s %s (listed only)" % (h, p[1]),
+                            None,
+                        )
+                    )
+    return rows, warns, blind
+
+
+def main():
+    a = sys.argv[1:]
+    if "-h" in a or "--help" in a:
+        print(__doc__.strip())
+        return 0
+    only = a[a.index("--host") + 1] if "--host" in a else None
+    if "--floor" in a:
+        return floor(only, "--list" in a)
+    clean = "--clean" in a and "--list" not in a
+    labelled = "--labelled" in a
+    ttl_override = None
+    if "--ttl" in a:
+        idx = a.index("--ttl")
+        if idx + 1 >= len(a):
+            print("remote-leftovers: --ttl needs a number of minutes", file=sys.stderr)
+            return 2
+        try:
+            ttl_override = float(a[idx + 1])
+        except ValueError:
+            print("remote-leftovers: bad --ttl value: %s" % a[idx + 1], file=sys.stderr)
+            return 2
+    hosts_list, _, rules_ttl = rules()
+    sweep_min = min(rules_ttl, SWEEP_TTL) if (clean and labelled and ttl_override is None) else None
+    rows, warns, blind = scan(only, ttl_override=ttl_override, sweep_min=sweep_min)
+    hosts = dict(hosts_list)
+    left = 0
+    for h, path, st, why, commit in rows:
+        may_clean = st in ("LANDED", "SWEEP")
+        if st == "LEFTOVER" and clean:
+            if not labelled:
+                may_clean = True
+            elif commit and has_commit(commit):
+                may_clean = True
+            elif commit:
+                why = "%s (commit not in git)" % why
+        if not blind and "--list" not in a and may_clean:
+            name = ""
+            for root in roots(h, hosts.get(h, "")):
+                if path.startswith(root + "/"):
+                    name = path[len(root) + 1 :]
+            if re.fullmatch(r"[A-Za-z0-9._-]+", name) and name not in (".", ".."):
+                rc, out = sh(h, RM, path)
+                if rc == 0 and "CLEANED" in out:
+                    k = out.split("CLEANED", 1)[1].strip()
+                    size = "%dM" % (int(k) // 1024) if k.isdigit() else "?"
+                    print("CLEANED  %s:%s  (%s)  size=%s" % (h, path, why, size))
+                    continue
+        left += st == "LEFTOVER"
+        show_st = "KNOWN" if st == "SWEEP" else st
+        print("%-8s %s:%s  %s" % (show_st, h, path, why))
+    for w in warns:
+        print(w)
+    print(
+        "remote-leftovers: %d leftover, %d known%s"
+        % (
+            left,
+            sum(r[2] == "KNOWN" for r in rows),
+            "" if not left else "  -> remove: bin/main-ops/remote-leftovers --clean",
+        )
+    )
+    return 1 if left else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

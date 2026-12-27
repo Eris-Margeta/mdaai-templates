@@ -1,0 +1,23 @@
+#!/bin/bash
+# dupcheck-gate: checks whether a new card repeats work that another card already covers.
+# Run by hand before a card's brief is written.
+# Without it, two workers can be paid to do the same job.
+set -u
+if [ $# -lt 2 ]; then
+  echo "usage: dupcheck-gate <card.md> <ID>" >&2
+  exit 2
+fi
+OUT=$(python3 -I "${CUTGATE:-/opt/mdaai/hq/bin/main-ops/cutgate.py}" dupcheck "$1" --id "$2" 2>&1)
+RC=$?
+case $RC in
+0)
+  printf '%s\n' "$OUT"; exit 0
+  ;;
+3)
+  printf '%s\n' "$OUT"; exit 3
+  ;;
+esac
+FLAT=$(printf '%s' "$OUT" | tr '\n' ' ')
+echo "WARN dupcheck rc=$RC ${FLAT:0:160}"
+printf '%s\n' "$OUT"
+exit 4

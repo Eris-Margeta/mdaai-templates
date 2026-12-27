@@ -1,0 +1,836 @@
+#!/usr/bin/env python3
+# crunch-check: Regular capacity check: is every machine we have at work? One line in the inbox.
+"""crunch-check: every 30 minutes in CRUNCH mode one inbox line: is everything we own at work?
+
+  crunch-check             one check. FULL = nothing to do. ROOM = the line names each idle thing and what MAIN does.
+                           Two ROOM lines in a row with the same cause = ALARM WHY:CAPACITY. Outside crunch mode: nothing.
+  crunch-check --install   write and start the user timer (MAIN, after landing), print the registry row
+
+A second inbox row, CRUNCH-STANDSTILL, carries what must never be cut: projects without a running or a ready card, the
+day's lost minutes, every pipe count and the holds older than one hour (all of them with their full reason stand in
+state/out/crunch-check/holds.tsv). It rings (DIDNT) when a project stands still or a hold's reason is gone.
+
+A free worker place is ROOM only for a project whose pipe has room (state/rules/FLOW.tsv, counted by cutgate.py) and
+while a machine has free threads; only that, twice in a row, is the ALARM.
+
+Settings: state/rules/CRUNCH. History (30 days, uncut): state/out/crunch-check/history.tsv. A value that cannot be read is said
+and counts as room, never as full. Test stubs: CRUNCH_ROOT, CRUNCH_SYSTEMCTL, CRUNCH_UNIT_DIR, CRUNCH_DEADLINE."""
+
+import datetime as dt
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(os.environ.get("CRUNCH_ROOT") or Path(__file__).resolve().parents[2])
+SYSTEMCTL = os.environ.get("CRUNCH_SYSTEMCTL") or "systemctl"
+DEADLINE = float(os.environ.get("CRUNCH_DEADLINE") or 45)
+PIPE_DEADLINE = min(
+    DEADLINE, 12
+)
+HISTORY = ROOT / "state/out/crunch-check/history.tsv"
+HOLDS = ROOT / "state/out/crunch-check/holds.tsv"
+ROW_MAX = 600
+KEEP_S = 30 * 86400
+IN_A_ROW_S = 75 * 60
+SLACK = 2
+QUIET_LOAD = 50
+MAC_IDLE_S = 900
+CI_WAIT_S = 120
+STAMP = "%Y-%m-%d %H:%M:%S"
+UNIT = "mdaai-crunch-check"
+HOLD_OLD_MIN = 60
+HOLD_MAX_MIN = 14 * 1440
+LOST_HEADER = (
+    "# minutes lost by waiting for no reason:"
+    " date\tminutes\tproject\twaited for\twhy it was needless\tguard\n"
+)
+STANDSTILL_GUARD = "STANDSTILL"
+
+
+def run(args):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=DEADLINE)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def read(path):
+    try:
+        return path.read_text(errors="replace")
+    except OSError:
+        return None
+
+
+def settings():
+    out = {}
+    for line in (read(ROOT / "state/rules/CRUNCH") or "").splitlines():
+        k, eq, v = line.partition("=")
+        if eq and not k.startswith("#"):
+            out.setdefault(k.strip(), []).append(v.strip())
+    return out
+
+
+def units(pattern):
+    out = run(
+        [SYSTEMCTL, "--user", "list-units", "--plain", "--no-legend", "--state=active", pattern]
+    )
+    return None if out is None else [x.split()[0] for x in out.splitlines() if x.split()]
+
+
+def ci_scaler():
+    loader = importlib.machinery.SourceFileLoader("ci_scaler", str(ROOT / "bin/main-ops/ci-scaler"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ci_scaler", loader))
+    loader.exec_module(mod)
+    return mod.ask_github(mod.load_table())
+
+
+def probes():
+    ask = {
+        "load": lambda: run([str(ROOT / "bin/main-ops/place-run"), "status"]),
+        "mac": lambda: json.loads(run([str(ROOT / "bin/main-ops/mac-queue"), "--json"]) or ""),
+        "ci": ci_scaler,
+    }
+    got = dict.fromkeys(ask)
+
+    def one(name):
+        try:
+            got[name] = ask[name]()
+        except Exception:
+            pass
+
+    sys.dont_write_bytecode = True
+    threads = [threading.Thread(target=one, args=(n,), daemon=True) for n in ask]
+    end = time.monotonic() + DEADLINE
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(max(0, end - time.monotonic()))
+    return dict(got)
+
+
+def cutgate():
+    sys.dont_write_bytecode = True
+    path = str(Path(__file__).resolve().parent / "cutgate.py")
+    spec = importlib.util.spec_from_file_location("cutgate", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def free_threads(status, machines):
+    for h in machines:
+        line = re.search(r"(?m)^%s .*$" % re.escape(h), status or "")
+        if not line:
+            return True
+        t = re.search(r"threads (\d+)\s*(?:of|/)\s*(\d+)", line[0])
+        if int(t[1]) < int(t[2]) if t else line[0].rstrip().endswith(" ok"):
+            return True
+    return not machines
+
+
+def cards(cfg, running, room, say):
+    landed = set(
+        re.findall(r"(?m)^([^\t\n]+)\tLANDED\b", read(ROOT / "state/cards/LEDGER.tsv") or "")
+    )
+    for f in cfg.get("STATUS", []):
+        landed |= set(re.findall(r"(?m)^([^\t\n]+)\t.*\bdone\b", read(ROOT / f) or ""))
+
+    def met(n):
+        if n in ("", "-") or n in landed:
+            return True
+        try:
+            return (
+                json.loads(read(ROOT / ("state/autoland/%s.json" % n)) or "").get("end") == "LANDED"
+            )
+        except (ValueError, AttributeError):
+            return False
+
+    def runs(i):
+        return any(u == i or u.endswith("-" + i) for u in running)
+
+    ready, refused, hold, waiting = [], [], Counter(), 0
+    if not cfg.get("LIST"):
+        room("list", "cannot read list: no LIST= line in state/rules/CRUNCH")
+    for name in cfg.get("LIST", []):
+        path = ROOT / name
+        text = read(path)
+        if text is None:
+            room("list", "cannot read list %s: set LIST= in state/rules/CRUNCH" % name)
+            continue
+        started = {
+            x.split("\t")[0]: x for x in (read(path.with_suffix(".done")) or "").splitlines()
+        }
+        refused += [i for i, x in started.items() if "REFUSED" in x and not runs(i)]
+        for line in text.splitlines():
+            f = line.split("\t")
+            if len(f) < 3 or f[0].startswith("#") or f[0] in started or runs(f[0]):
+                continue
+            miss = [n.strip() for n in f[2].split(",") if not met(n.strip())]
+            if miss:
+                waiting += 1
+                hold.update(miss)
+            else:
+                repo = f[3].strip() if len(f) > 3 and f[3].startswith("/") else ""
+                ready.append((f[0], f[1].split(":")[0], repo))
+    say.append("cards ready %d, waiting %d" % (len(ready), waiting))
+    if hold:
+        say.append("most wait for " + ", ".join("%s (%d)" % x for x in hold.most_common(3)))
+    if refused:
+        room(
+            "refused",
+            "refused: %s: cure, then delete the line in the .done file" % " ".join(refused[:5]),
+        )
+    return ready
+
+
+def parse_age_min(text):
+    parts = re.findall(r"(\d+)([dhm])", text or "")
+    if not parts:
+        return None
+    scale = {"d": 1440, "h": 60, "m": 1}
+    return sum(int(n) * scale[u] for n, u in parts)
+
+
+def fmt_age_min(mins):
+    mins = max(0, int(mins))
+    if mins >= 1440:
+        return "%dd%02dh" % (mins // 1440, (mins % 1440) // 60)
+    if mins >= 60:
+        return "%dh%02dm" % (mins // 60, mins % 60)
+    return "%dm" % mins
+
+
+END_DATE_RE = re.compile(
+    r"(?:\bnot\s+before|\buntil|(?<!\bnot )\bafter)[\s:(]+"
+    r"(?:(?:the|on|at|end\s+of|\d{1,2}:\d{2}|(?:mon|tues|wednes|thurs|fri|satur|sun)day),?\s+)*\(?$",
+    re.I,
+)
+
+
+def parse_hold_date_ts(reason, date_str, now):
+    for m in re.finditer(re.escape(date_str), reason):
+        if END_DATE_RE.search(reason[: m.start()]):
+            break
+    else:
+        return None
+    tm = re.match(r"\.?\s+(?:at\s+)?(\d{1,2}):(\d{2})\b", reason[m.end() :], re.I)
+    hh, mm, ss = (int(tm[1]), int(tm[2]), 0) if tm else (23, 59, 59)
+    try:
+        iso = re.fullmatch(r"(20\d{2})-(\d{2})-(\d{2})", date_str)
+        if iso:
+            return dt.datetime(int(iso[1]), int(iso[2]), int(iso[3]), hh, mm, ss).timestamp()
+        eu = re.fullmatch(r"(\d{2})\.(\d{2})(?:\.((?:20)?\d{2}))?", date_str)
+        if eu:
+            day, mo, yr = int(eu[1]), int(eu[2]), eu[3]
+            if yr:
+                year = int(yr) + (2000 if len(yr) == 2 else 0)
+                return dt.datetime(year, mo, day, hh, mm, ss).timestamp()
+            cur = dt.datetime.fromtimestamp(now).year
+            best = None
+            for y in (cur - 1, cur, cur + 1):
+                t = dt.datetime(y, mo, day, hh, mm, ss).timestamp()
+                if best is None or abs(t - now) < abs(best - now):
+                    best = t
+            return best
+    except (ValueError, OverflowError, OSError):
+        return None
+    return None
+
+
+def owner_questions(cg):
+    open_qs, answered_qs = set(), set()
+    for ln in (read(ROOT / "state/owner/WAITING.md") or "").splitlines():
+        if ln.startswith("- OPEN "):
+            open_qs.update(cg.HOLD_QID_RE.findall(ln))
+        elif ln.startswith(("- DECIDED ", "- ANSWERED ")):
+            answered_qs.update(cg.HOLD_QID_RE.findall(ln))
+    return open_qs, answered_qs - open_qs
+
+
+def collect_holds(cfg, running_names, workers, now, cg):
+    ledger = {}
+    for ln in (read(ROOT / "state/cards/LEDGER.tsv") or "").splitlines():
+        if not ln or ln.startswith("#"):
+            continue
+        c = ln.split("\t")
+        if len(c) >= 2:
+            ledger[c[0]] = c
+    landed = {k for k, v in ledger.items() if v[1] == "LANDED"}
+    for f in cfg.get("STATUS", []):
+        landed |= set(re.findall(r"(?m)^([^\t\n]+)\t.*\bdone\b", read(ROOT / f) or ""))
+
+    def runs(cid):
+        return any(u == cid or u.endswith("-" + cid) for u in running_names)
+
+    def brief_hold(cid):
+        p = workers / ("%s.brief.md" % cid)
+        try:
+            st = p.stat()
+            txt = p.read_text(errors="replace")
+        except OSError:
+            return None, None
+        for ln in txt.splitlines():
+            m = cg.HOLD_LINE_RE.match(ln)
+            if m:
+                return m.group(1).strip().rstrip("*").strip(), max(
+                    0, int((now - st.st_mtime) // 60)
+                )
+        return "", max(0, int((now - st.st_mtime) // 60))
+
+    holds = []
+    seen = set()
+    for cid, c in ledger.items():
+        if c[1] != "HOLD" or runs(cid):
+            continue
+        seen.add(cid)
+        age_min = parse_age_min(c[2]) if len(c) > 2 else None
+        ev = c[6].strip() if len(c) > 6 else ""
+        if ev.startswith("HOLD:"):
+            ev = ev[5:].strip()
+        breason, bage = brief_hold(cid)
+        if breason == "":
+            continue
+        reason = breason if breason else ev
+        if age_min is None:
+            age_min = bage
+        if age_min is None or age_min > HOLD_MAX_MIN or not reason:
+            continue
+        holds.append((cid, age_min, reason, reason.startswith("FEED waits for")))
+
+    for name in cfg.get("LIST", []):
+        path = ROOT / name
+        text = read(path)
+        if not text:
+            continue
+        started = {
+            x.split("\t")[0] for x in (read(path.with_suffix(".done")) or "").splitlines() if x
+        }
+        for line in text.splitlines():
+            f = line.split("\t")
+            if not f or not f[0] or f[0].startswith("#") or f[0] in started or f[0] in seen:
+                continue
+            cid = f[0]
+            if runs(cid) or cid in ledger:
+                continue
+            seen.add(cid)
+            breason, bage = brief_hold(cid)
+            if breason and bage is not None and bage <= HOLD_MAX_MIN:
+                holds.append((cid, bage, breason, breason.startswith("FEED waits for")))
+    return holds, ledger, landed
+
+
+def hold_reason_gone(cid, reason, age_min, is_feed, landed, ledger, open_qs, answered_qs, now, cg):
+    if re.search(r"\blands\s+(?:through|with|via)\s+parent\b", reason, re.I):
+        return None
+    kind = cg.hold_reason_kind(reason)
+    cards_need = [c for c in kind["cards"] if c != cid and not c.startswith(cid + "-")]
+    qids = kind["qids"]
+    files = kind["files"]
+    target_dates = []
+    for ds in kind["dates"]:
+        ts = parse_hold_date_ts(reason, ds, now)
+        if ts is not None:
+            target_dates.append((ds, ts))
+
+    def card_met(d):
+        if d in landed:
+            return True
+        try:
+            if json.loads(read(ROOT / ("state/autoland/%s.json" % d)) or "").get("end") == "LANDED":
+                return True
+        except (ValueError, AttributeError):
+            pass
+        if d not in ledger:
+            suf = "-" + d
+            if any(k.endswith(suf) and re.match(r"^[WKD]\d{4}-", k) for k in landed):
+                return True
+        return False
+
+    if cards_need and not all(card_met(c) for c in cards_need):
+        return None
+    if qids and (any(q in open_qs for q in qids) or not all(q in answered_qs for q in qids)):
+        return None
+    if target_dates and any(ts > now for _, ts in target_dates):
+        return None
+
+    hold_start = now - age_min * 60
+    if cards_need:
+        mtimes = []
+        for c in cards_need:
+            try:
+                mtimes.append((ROOT / ("state/autoland/%s.json" % c)).stat().st_mtime)
+            except OSError:
+                mtimes = []
+                break
+        gone_since = max(mtimes) if mtimes else None
+        if is_feed and gone_since is not None and now - gone_since < 600 and age_min < HOLD_OLD_MIN:
+            return None
+        if gone_since is not None and hold_start < gone_since < now:
+            lost_min = max(1, min(age_min, int((now - gone_since) // 60)))
+        else:
+            lost_min = max(1, age_min)
+        uniq = list(dict.fromkeys(cards_need))
+        return "card already landed: " + ", ".join(uniq), lost_min
+
+    if qids:
+        uniq = list(dict.fromkeys(qids))
+        return "owner question already answered: " + ", ".join(uniq), max(1, age_min)
+
+    if target_dates:
+        gone_since = max(ts for _, ts in target_dates)
+        if hold_start < gone_since < now:
+            lost_min = max(1, min(age_min, int((now - gone_since) // 60)))
+        else:
+            lost_min = max(1, age_min)
+        uniq = list(dict.fromkeys(ds for ds, _ in target_dates))
+        return "date passed: " + ", ".join(uniq), lost_min
+
+    if files:
+        for fp_str in files:
+            fp = Path(fp_str) if fp_str.startswith("/") else ROOT / fp_str
+            if re.search(r"FREEZE|HOLD|LOCK|STOP|BLOCK", fp.name, re.I):
+                if not fp.exists():
+                    return "blocker file gone: " + fp_str, max(1, age_min)
+            elif re.search(
+                r"\b(?:wait(?:s|ing)?\s+for|needs?|until|missing|after|file)\b", reason, re.I
+            ) and not re.search(r"\b(?:lands?\s+by|see|of)\s+" + re.escape(fp_str), reason, re.I):
+                if fp.exists():
+                    try:
+                        st = fp.stat().st_mtime
+                    except OSError:
+                        st = None
+                    if st is not None and hold_start < st < now:
+                        lost_min = max(1, min(age_min, int((now - st) // 60)))
+                    else:
+                        lost_min = max(1, age_min)
+                    return "file already present: " + fp_str, lost_min
+    return None
+
+
+def record_lost_minutes(gone_entries, now):
+    path = ROOT / "state/main/LOST-MINUTES.tsv"
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+
+    def parse_rows(text):
+        recorded, total = set(), 0
+        for ln in text.splitlines():
+            if not ln or ln.startswith("#"):
+                continue
+            c = ln.split("\t")
+            if len(c) >= 2 and c[0].strip() == today and c[1].strip().isdigit():
+                total += int(c[1].strip())
+            if len(c) >= 4:
+                waited = c[3]
+                m = re.match(r"^(\S+)\s+HOLD:", waited)
+                if m:
+                    recorded.add(m.group(1))
+                elif len(c) >= 6 and c[5].strip() == STANDSTILL_GUARD:
+                    recorded.update(
+                        re.findall(r"[A-Za-z0-9][A-Za-z0-9_.-]*-[A-Za-z0-9_.-]+", waited)
+                    )
+        return recorded, total
+
+    if not gone_entries:
+        _, total = parse_rows(read(path) or "")
+        return total
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.parent / ".lost-minutes.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            existing = read(path) or ""
+            recorded, total = parse_rows(existing)
+            add = []
+            for cid, lost_min, project, reason, why in gone_entries:
+                if cid in recorded:
+                    continue
+                recorded.add(cid)
+                clean_r = " ".join(reason.replace("\t", " ").split())[:120]
+                clean_w = " ".join(why.replace("\t", " ").split())[:120]
+                add.append(
+                    "%s\t%d\t%s\t%s HOLD: %s\t%s\t%s\n"
+                    % (today, lost_min, project, cid, clean_r, clean_w, STANDSTILL_GUARD)
+                )
+                total += lost_min
+            if add:
+                need_hdr = not existing.strip()
+                need_nl = bool(existing) and not existing.endswith("\n")
+                with open(path, "a") as f:
+                    if need_hdr:
+                        f.write(LOST_HEADER)
+                    elif need_nl:
+                        f.write("\n")
+                    f.writelines(add)
+        return total
+    except OSError:
+        _, total = parse_rows(read(path) or "")
+        return total
+
+
+def extlane_held():
+    m = re.search(r"\d+", re.sub(r"#.*", "", read(ROOT / "state/rules/EXTLANE-SLOTS") or ""))
+    slots = min(int(m[0]), 3) if m else 3
+    held = 0
+    for i in range(1, slots + 1):
+        try:
+            with open(
+                Path(os.environ.get("EXTLANE_SLOT_DIR") or "/tmp/extlane-slots") / ("slot%d" % i)
+            ) as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held += 1
+        except OSError:
+            pass
+    return held, slots
+
+
+def write_holds(old_holds, projects, gone):
+
+    def clean(text):
+        return " ".join(text.split())
+
+    try:
+        HOLDS.parent.mkdir(parents=True, exist_ok=True)
+        tmp = HOLDS.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            f.write(
+                "# id\tage\tproject\treason\treason gone (holds older than 14 days are left out)\n"
+            )
+            for cid, age_min, reason, _ in old_holds:
+                row = (cid, fmt_age_min(age_min), projects[cid], clean(reason), gone.get(cid, "-"))
+                f.write("\t".join(row) + "\n")
+        tmp.replace(HOLDS)
+        return True
+    except OSError:
+        return False
+
+
+def short(reason, most=160):
+    return reason if len(reason) <= most else reason[: most - 3] + "..."
+
+
+def standstill_text(parts, hold_texts):
+    text = "; ".join(parts)
+    for n, h in enumerate(hold_texts):
+        more = text + ("; check: " if not n else ", ") + h
+        if len(more) > ROW_MAX:
+            break
+        text = more
+    return text
+
+
+def look():
+    cfg, rooms, say = settings(), [], []
+
+    def room(cause, text):
+        rooms.append((cause, text))
+
+    running = units("mdaai-w-*")
+    m = re.search(
+        r"(?m)^TOTAL CAP=(\d+) RESERVE=(\d+)", read(ROOT / "state/rules/WORKER-LIMITS") or ""
+    )
+    cap = int(m[1]) - int(m[2]) if m else None
+    names = [u.removeprefix("mdaai-w-").removesuffix(".service") for u in running or []]
+    ready = cards(cfg, names, room, say)
+    got = probes()
+    machines = " ".join(cfg.get("MACHINES", [])).split()
+    threads = free_threads(got["load"], machines)
+
+    cg = cutgate()
+    rows, bad = cg.pipe_rows(ROOT)
+    if rows or (ROOT / "state/rules/FLOW.tsv").exists():
+        for msg in bad:
+            cg.pipe_warn(ROOT, msg)
+            say.append(msg)
+    workers = ROOT / "state/workers"
+    counts, notes = cg.pipe_counts(
+        ROOT, rows, list(rows), None if running is None else names, workers, PIPE_DEADLINE
+    )
+    for msg in notes:
+        cg.pipe_warn(ROOT, msg)
+        say.append("pipe count: " + msg)
+
+    def pipe_open(repo):
+        if repo not in rows:
+            return True
+        return all(n is None or n < most for n, most in zip(counts[repo], rows[repo]))
+
+    full = [cg.pipe_name(r) for r in rows if not pipe_open(r)]
+    pipes = [
+        "%s pipe %s/%d builders %s/%d"
+        % (
+            cg.pipe_name(r),
+            "?" if n is None else n,
+            rows[r][0],
+            "?" if b is None else b,
+            rows[r][1],
+        )
+        for r, (n, b) in counts.items()
+    ]
+    if full:
+        say.insert(0, "pipe full: %s (start no card there)" % ", ".join(full))
+
+    eligible, projects, ready_repos = [], set(), set()
+    for i, model, repo in ready:
+        repo = cg.pipe_repo(repo or cg.pipe_card_repo(i, workers, ROOT), rows)
+        if repo:
+            ready_repos.add(repo)
+        if threads and pipe_open(repo):
+            eligible.append((i, model, "places:" + (cg.pipe_name(repo) if repo else "other")))
+
+    now = time.time()
+    standstill_parts, idle_projects = [], []
+    if rows and running is not None:
+        running_repos = {cg.pipe_repo(cg.pipe_card_repo(i, workers, ROOT), rows) for i in names}
+        idle_projects = [
+            cg.pipe_name(r) for r in rows if r not in running_repos and r not in ready_repos
+        ]
+        if idle_projects:
+            standstill_parts.append("standstill: " + ", ".join(idle_projects))
+    holds, ledger, landed = collect_holds(cfg, names, workers, now, cg)
+    open_qs, answered_qs = owner_questions(cg)
+    gone_entries, gone, hold_projects = [], {}, {}
+    for cid, age_min, reason, is_feed in holds:
+        raw_repo = cg.pipe_card_repo(cid, workers, ROOT)
+        repo = cg.pipe_repo(raw_repo, rows) or raw_repo
+        hold_projects[cid] = cg.pipe_name(repo) if repo else "-"
+        found = hold_reason_gone(
+            cid, reason, age_min, is_feed, landed, ledger, open_qs, answered_qs, now, cg
+        )
+        if found:
+            gone[cid], lost_min = found
+            gone_entries.append((cid, lost_min, hold_projects[cid], reason, gone[cid]))
+    standstill_parts.append("lost today %d min" % record_lost_minutes(gone_entries, now))
+    old_holds = sorted(
+        (h for h in holds if h[1] >= HOLD_OLD_MIN), key=lambda h: (h[0] not in gone, h[3], -h[1])
+    )
+    if write_holds(old_holds, hold_projects, gone):
+        where = str(HOLDS.relative_to(ROOT))
+    else:
+        where = "cannot write holds.tsv"
+    if old_holds:
+        n_gone = sum(h[0] in gone for h in old_holds)
+        standstill_parts.append(
+            "holds >1h: %d, reason gone: %d (%s)" % (len(old_holds), n_gone, where)
+        )
+    hold_texts = [
+        "%s (%s: %s)" % (cid, fmt_age_min(age_min), short(" ".join(reason.split())))
+        for cid, age_min, reason, _ in old_holds
+    ]
+    standstill = standstill_text(standstill_parts + pipes, hold_texts)
+
+    open_rows = [cg.pipe_name(r) for r in rows if pipe_open(r)]
+    closed = bool(rows) and not open_rows and not eligible
+    if running is None or cap is None:
+        room("workers", "cannot read workers (running units or WORKER-LIMITS)")
+    else:
+        say.insert(0, "workers %d of %d" % (len(running), cap))
+        free = cap - len(running)
+        if free > SLACK and eligible:
+            ids = " ".join(i for i, _, _ in eligible[:5])
+            room("places", "%d free worker places although ready: %s" % (free, ids))
+            projects.update(p for _, _, p in eligible)
+        elif free > SLACK and not ready and threads and not closed:
+            where = " for " + ", ".join(open_rows) if rows else ""
+            room(
+                "places",
+                "%d free worker places and no ready card: cut independent cards%s" % (free, where),
+            )
+    held, slots = extlane_held()
+    say.append("extlane %d of %d" % (held, slots))
+    extlane = [(i, p) for i, model, p in eligible if model == "extlane"]
+    if extlane and held < slots:
+        room(
+            "extlane",
+            "%d free extlane places although ready: %s"
+            % (slots - held, " ".join(i for i, _ in extlane[:5])),
+        )
+        projects.update(p for _, p in extlane)
+    for pattern in cfg.get("FEEDER", []):
+        found = units(pattern)
+        if found is None:
+            room("feeder", "cannot read feeder unit %s" % pattern)
+        elif not found:
+            room("feeder", "the feeder is not running (%s): start it" % pattern)
+
+    if not machines:
+        room("load", "cannot read machines: no MACHINES= line in state/rules/CRUNCH")
+    for h in machines:
+        x = re.search(r"(?m)^%s load (\d+) %%" % re.escape(h), got["load"] or "")
+        if not x:
+            room("load:" + h, "cannot read %s load" % h)
+            continue
+        say.append("%s %s %%" % (h, x[1]))
+        if int(x[1]) < QUIET_LOAD and not closed:
+            room("load:" + h, "%s only at %s %%: give it work" % (h, x[1]))
+
+    try:
+        q = got["mac"]
+        held, waiting, slots, idle = len(q["holders"]), len(q["waiters"]), q["slots"], q["idle_s"]
+        say.append("Mac %d of %d slots, %d waiting" % (held, slots, waiting))
+        if waiting and held < slots:
+            room(
+                "mac-queue",
+                "%d free Mac slots beside %d waiting: see mac-queue" % (slots - held, waiting),
+            )
+        elif not held and idle is None:
+            room("mac-idle", "cannot read Mac queue idle time")
+        elif not held and idle > MAC_IDLE_S and not closed:
+            room("mac-idle", "main Mac idle %d min: queue an iPhone card" % (idle // 60))
+    except (TypeError, KeyError):
+        room("mac-queue", "cannot read Mac queue")
+
+    try:
+        jobs, runners = got["ci"]
+        idle = [r for r in runners if r["online"] and not r["busy"]]
+        old = time.time() - CI_WAIT_S
+        fit = {}
+        beside = 0
+        for j in jobs:
+            if j["status"] != "queued" or j["since"] > old:
+                continue
+            can = [
+                n
+                for n, r in enumerate(idle)
+                if r["repo"] == j["repo"] and set(j["labels"]) <= set(r["labels"])
+            ]
+            beside += bool(can)
+            fit.update(dict.fromkeys(can))
+        if beside:
+            room(
+                "ci", "%d idle CI runners beside %d queued jobs: see ci-scaler" % (len(fit), beside)
+            )
+    except (TypeError, KeyError, ValueError):
+        room("ci", "cannot read CI jobs and runners")
+    rooms.sort(
+        key=lambda x: x[0] == "refused"
+    )
+    return rooms, say, projects, bool(full), standstill, bool(idle_projects or gone)
+
+
+def flow_line():
+    tool = ROOT / "bin/main-ops/flow-number"
+    if not tool.exists():
+        return ""
+    out = (run([str(tool), "--line"]) or "").strip().splitlines()
+    return out[-1][:299] if out else "FLOW cannot read: flow-number --line failed"
+
+
+def check():
+    mode = re.findall(r"(?m)^MODE=(\w+)", read(ROOT / "state/rules/MODE") or "")
+    if mode and mode[-1] != "CRUNCH":
+        print("not in crunch mode")
+        return 0
+    HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    with open(HISTORY.parent / ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rooms, say, projects, full, standstill, ring = look()
+        if not mode:
+            rooms.append(("mode", "cannot read state/rules/MODE"))
+        now = time.time()
+        stamp = time.strftime(STAMP, time.localtime(now))
+        kept = []
+        for row in (read(HISTORY) or "").splitlines():
+            try:
+                t = time.mktime(time.strptime(row.split("\t")[0], STAMP))
+            except ValueError:
+                continue
+            if now - t <= KEEP_S:
+                kept.append((t, row))
+        causes = sorted({c for c, _ in rooms} | projects)
+        again = []
+        if kept and now - kept[-1][0] <= IN_A_ROW_S:
+            f = kept[-1][1].split("\t")
+            if len(f) > 2 and f[1] == "ROOM":
+                again = sorted(projects & set(f[2].split(",")))
+        verdict = "ROOM" if rooms else "FULL"
+        text = verdict + ": " + ("pipes full; " if full and not rooms else "")
+        if again:
+            text = "ALARM WHY:CAPACITY (twice: %s) %s" % (",".join(again), text)
+        if rooms:
+            text += "DO: " + "; ".join(t for _, t in rooms) + " || "
+        text = " ".join((text + "; ".join(say)).split())
+        flow = flow_line()
+        whole = " || ".join(x for x in (text, standstill, flow) if x)
+        kept.append((now, "\t".join([stamp, verdict, ",".join(causes) or "-", whole])))
+        if flow:
+            text = text[: ROW_MAX - len(flow) - 4] + " || " + flow
+        tmp = HISTORY.with_suffix(".tmp")
+        tmp.write_text("".join(row + "\n" for _, row in kept))
+        tmp.replace(HISTORY)
+    status = "ALARM" if again else "DIDNT" if rooms else "DID"
+    inbox = ROOT / "state/inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    with open(inbox / ".bg.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(inbox / "inbox.tsv", "a") as f:
+            for ident, state, words, detail in (
+                ("CRUNCH-STANDSTILL", "DIDNT" if ring else "DID", standstill, HOLDS),
+                ("CRUNCH-CHECK", status, text, HISTORY),
+            ):
+                row = [stamp, "bg", ident, state, "-", words[:ROW_MAX]]
+                f.write("\t".join([*row, str(detail.relative_to(ROOT))]) + "\n")
+    print(standstill)
+    print(text)
+    return 0
+
+
+def install():
+    if (ROOT / ".git").is_file():
+        print(
+            "REFUSED --install from a worktree (%s): run it from the main folder after landing"
+            % ROOT
+        )
+        return 1
+    units_dir = Path(os.environ.get("CRUNCH_UNIT_DIR") or Path.home() / ".config/systemd/user")
+    units_dir.mkdir(parents=True, exist_ok=True)
+    (units_dir / (UNIT + ".service")).write_text(
+        "[Unit]\nDescription=MDAAI-HQ capacity check in crunch mode\n\n"
+        "[Service]\nType=oneshot\nEnvironment=TZ=${TZ:-UTC}\n"
+        "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
+        f"WorkingDirectory={ROOT}\nExecStart={ROOT}/bin/main-ops/crunch-check\nTimeoutStartSec=300\n"
+    )
+    (units_dir / (UNIT + ".timer")).write_text(
+        "[Unit]\nDescription=every 30 minutes: MDAAI-HQ capacity check\n\n"
+        "[Timer]\nOnCalendar=*:00/30\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+    )
+    ctl = [SYSTEMCTL, "--user"]
+    for u in (UNIT + ".timer", UNIT + ".service"):
+        if (run([*ctl, "show", "-p", "Transient", "--value", u]) or "").strip() == "yes":
+            subprocess.run([*ctl, "stop", u], check=True)
+            if (run([*ctl, "show", "-p", "ActiveState", "--value", u]) or "").strip() == "failed":
+                subprocess.run([*ctl, "reset-failed", u], check=True)
+    subprocess.run([*ctl, "daemon-reload"], check=True)
+    subprocess.run([*ctl, "enable", "--now", UNIT + ".timer"], check=True)
+    print("installed %s.timer. Registry row for state/fleet/REGISTRY.md:" % UNIT)
+    print(
+        "- %s host-main (user): `%s.service`+`.timer` (every 30 min; `bin/main-ops/crunch-check`, "
+        "settings state/rules/CRUNCH, history state/out/crunch-check/)"
+        % (time.strftime("%d.%m"), UNIT)
+    )
+    return 0
+
+
+def main(args):
+    if args == ["--install"]:
+        return install()
+    if args:
+        print(__doc__)
+        return 0 if args in (["-h"], ["--help"]) else 2
+    return check()
+
+
+if __name__ == "__main__":
+    rc = main(sys.argv[1:])
+    sys.stdout.flush()
+    os._exit(rc)

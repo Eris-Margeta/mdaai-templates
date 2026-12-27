@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+# q: runs a command, saves its full output to a file and prints only a short version.
+# Run by hand, or put around shell commands by the sanitize-wrap.py hook.
+# A small AI model may pick the lines to keep. Without it, long output floods the context.
+import datetime
+import os
+import re
+import signal
+import subprocess
+import sys
+
+ROOT, ZONE = "/opt/mdaai/hq", os.environ.get("TZ") or "UTC"
+_LIB = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "lib")
+if os.path.isfile(os.path.join(_LIB, "setup_paths.py")):
+    sys.path.insert(1, _LIB)
+    import setup_paths
+
+    try:
+        _S = setup_paths.load()
+    except setup_paths.SetupError as e:
+        sys.exit("q: %s" % e)
+    ROOT, ZONE = _S["hq"], _S["tz"]
+OUT = os.environ.get("Q_OUT_DIR", ROOT + "/state/out")
+SAN = os.environ.get("Q_SANITIZE_DIR", OUT + "/sanitize")
+RULES = os.environ.get("Q_RULES", ROOT + "/state/rules/SANITIZE-RULES.md")
+PASS_MAX = int(os.environ.get("Q_PASS_MAX", "1500"))
+CAP = int(os.environ.get("Q_CAP", "3000"))
+HAIKU_TIMEOUT = float(os.environ.get("Q_HAIKU_TIMEOUT", "20"))
+SMALL_LINES = int(
+    os.environ.get("Q_SMALL_LINES", "60")
+)
+HAIKU_IN_MAX = 60000
+LINE_MAX = 300
+HAIKU_ARGV = [
+    "claude",
+    "-p",
+    "--model",
+    "haiku",
+    "--effort",
+    "low",
+    "--setting-sources",
+    "project",
+    "--tools",
+    "",
+    "--no-session-persistence",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+]
+
+ANSI = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[=>]"
+)
+ERR = re.compile(
+    r"error|fail|panic|refus|denied|warn|fatal|abort|exception|traceback|timed? ?out|"
+    r"killed|conflict|cannot|can't|not found|no such|segfault|BUG\b|\bE\d{4}\b",
+    re.I,
+)
+KEEP = re.compile(
+    r"\brc=|running \d+ tests?|^\s*Finished\b|exit (code|status)|status:|test result|\d+ (passed|failed|ok|ignored|"
+    r"errors?|warnings?|tests?)\b|\b\d+/\d+\b|^(ok|FAILED|PASSED)\b|summary|total",
+    re.I,
+)
+CHATTER = re.compile(
+    r"^\s*(Compiling|Downloading|Downloaded|Fetching|Checking|Updating|Building|"
+    r"Installing|Collecting|Resolving|Receiving objects|Unpacking|Locking|Adding|"
+    r"Blocking|Fresh|Documenting|Using cached|Requirement already)\b|"
+    r"^\s*\[?[#=>\- .]*\]?\s*\d{1,3}(\.\d+)?%",
+    re.I,
+)
+MARK = re.compile(r"^\[\.\.\.\s*(?:\d+\s*lines?)?\s*:?\s*(.*?)\]\s*$")
+
+
+
+MASKED = "[masked]"
+SECRET_NAME = re.compile(r"PASS|PWD|SECRET|TOKEN|KEY", re.I)
+HINT = re.compile(r"PASS|PWD|SECRET|TOKEN|KEY|://", re.I)
+PEM = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{1,40}-----"
+    r"(?:(?:(?!-----BEGIN )[\s\S]){0,16000}?-----END [A-Z0-9 ]{1,40}-----"
+    r"|(?:(?:\\[rn]|\r?\n)(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info):[^\r\n\\]*)?)*)"
+)
+URL_PW = re.compile(r"""(//[^\s/:@'"]*:)([^\s/'"]+)(?=@)""")
+ASSIGN = re.compile(r"""(?<![\w.-])([\w.-]+)(["']?)(=|[ \t]*:[ \t]+|:(?=["']))""")
+VALUE = re.compile(
+    r""""(?P<dq>(?:\\.|[^"\\\n])*)"|'(?P<sq>[^'\n]*)'|(?:(?:Bearer|Basic)[ \t]+)?(?P<bare>[^\s"',}]\S*)"""
+)
+NOT_SECRET = re.compile(r"\$\{?[A-Za-z_]\w*\}?|\[masked( key)?\]")
+
+
+def _mask_assignments(line):
+    out, done, pos = [], 0, 0
+    while True:
+        m = ASSIGN.search(line, pos)
+        if not m:
+            break
+        pos = m.end()
+        name, sep = m.group(1), m.group(3)
+        if not SECRET_NAME.search(name):
+            continue
+        if ":" in sep and name in ("PASS", "PASSED", "Passed", "passed", "passes"):
+            continue
+        v = VALUE.match(line, m.end())
+        if not v:
+            continue
+        g = v.lastgroup
+        val = v.group(g)
+        if not val or NOT_SECRET.fullmatch(val):
+            continue
+        if name in ("PWD", "OLDPWD") and val.startswith("/"):
+            continue
+        if re.search(r"tokens|passed|keys$", name, re.I) and re.fullmatch(r"\d+[,;)\]]*", val):
+            continue
+        out.append(line[done : v.start(g)])
+        out.append(MASKED)
+        done = pos = v.end(g)
+    out.append(line[done:])
+    return "".join(out)
+
+
+def mask(data):
+    text = data.decode("utf-8", "surrogateescape")
+    if "-----BEGIN " in text:
+        text = PEM.sub("[masked key]", text)
+    if HINT.search(text):
+        lines = text.split("\n")
+        for i, l in enumerate(lines):
+            if HINT.search(l):
+                if "//" in l and "@" in l:
+                    l = URL_PW.sub(r"\1" + MASKED, l)
+                if SECRET_NAME.search(l):
+                    l = _mask_assignments(l)
+                lines[i] = l
+        text = "\n".join(lines)
+    return text.encode("utf-8", "surrogateescape")
+
+
+def read_masked(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    data = mask(raw)
+    if data != raw:
+        with open(path, "wb") as f:
+            f.write(data)
+    return data
+
+
+def now():
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.datetime.now(ZoneInfo(ZONE)).isoformat(timespec="seconds")
+    except Exception:
+        return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def run_to_file(argv, path):
+    with open(path, "wb") as f:
+        try:
+            return subprocess.call(argv, stdout=f, stderr=subprocess.STDOUT)
+        except OSError as e:
+            f.write(("q: %s: %s\n" % (argv[0], e.strerror)).encode())
+            return 126 if isinstance(e, PermissionError) else 127
+
+
+def legacy(label, argv):
+    os.makedirs(OUT, exist_ok=True)
+    n = 1
+    while os.path.exists("%s/%s.%d.log" % (OUT, label, n)):
+        n += 1
+    path = "%s/%s.%d.log" % (OUT, label, n)
+    rc = run_to_file(argv, path)
+    data = read_masked(path)
+    tail = data.split(b"\n")
+    if tail and tail[-1] == b"":
+        tail = tail[:-1]
+    tail = b"\n".join(l[:130] for l in tail[-3:])
+    if tail:
+        tail += b"\n"
+    sys.stdout.write("rc=%d bytes=%d log=%s\n" % (rc, len(data), path))
+    sys.stdout.flush()
+    sys.stdout.buffer.write(tail[:400] + b"\n")
+    return rc
+
+
+
+
+def clean_lines(text, stats):
+    text, n = ANSI.subn("", text)
+    stats["ansi"] = n
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    out, cr = [], 0
+    for l in lines:
+        if "\r" in l:
+            parts = [p for p in l.rstrip("\r").split("\r")]
+            cr += len(parts) - 1
+            l = parts[-1] if parts else ""
+        out.append(l)
+    stats["progress"] = cr
+    return out
+
+
+def classify(lines):
+    n = len(lines)
+    err = {i for i, l in enumerate(lines) if ERR.search(l)}
+    keep = {i for i, l in enumerate(lines) if KEEP.search(l)}
+    ends = set(range(min(5, n))) | set(range(max(0, n - 5), n))
+    return err, err | keep | ends
+
+
+def prefilter(lines, must, stats):
+    out, i, n, rep, chat = [], 0, len(lines), 0, 0
+    while i < n:
+        j = i
+        while j + 1 < n and lines[j + 1] == lines[i] and (j + 1) not in must:
+            j += 1
+        if i not in must and CHATTER.search(lines[i]):
+            k = i
+            while k + 1 < n and (k + 1) not in must and CHATTER.search(lines[k + 1]):
+                k += 1
+            out.append("[... %d lines: build/download chatter]" % (k - i + 1))
+            chat += k - i + 1
+            i = k + 1
+            continue
+        out.append(lines[i])
+        if j > i:
+            out.append("[... %d lines: identical to the line above]" % (j - i))
+            rep += j - i
+        i = j + 1
+    stats["repeat"], stats["chatter"] = rep, chat
+    text = "\n".join(out)
+    if len(text.encode()) > HAIKU_IN_MAX:
+        mset = set(i for i, l in enumerate(out) if ERR.search(l) or KEEP.search(l))
+        budget, keep, size = HAIKU_IN_MAX, set(), 0
+        for i in sorted(mset) + [
+            x for p in zip(range(len(out)), range(len(out) - 1, -1, -1)) for x in p
+        ]:
+            if i in keep:
+                continue
+            b = len(out[i].encode()) + 1
+            if size + b > budget:
+                if i in mset:
+                    continue
+                break
+            keep.add(i)
+            size += b
+        text = "\n".join(render_idx(out, sorted(keep), {}))
+    return text
+
+
+def map_model(lines, model_text):
+    idx, labels, pos = [], {}, 0
+    by_line = {}
+    for i, l in enumerate(lines):
+        by_line.setdefault(l.rstrip(), []).append(i)
+    for raw in model_text.split("\n"):
+        r = raw.rstrip()
+        if not r or r.startswith("```"):
+            continue
+        m = MARK.match(r.strip())
+        if m:
+            labels[idx[-1] if idx else -1] = m.group(1).strip()
+            continue
+        r2 = re.sub(r"\s*\(x\d+\)$", "", r)
+        cands = by_line.get(r2) or by_line.get(r2.strip())
+        if cands is None:
+            cands = (
+                [i for i, l in enumerate(lines) if l.strip() == r2.strip()]
+                if len(r2.strip()) > 2
+                else []
+            )
+        nxt = [c for c in cands if c >= pos]
+        if nxt:
+            idx.append(nxt[0])
+            pos = nxt[0] + 1
+    return idx, labels
+
+
+def trunc(l):
+    b = l.encode()
+    if len(b) <= LINE_MAX:
+        return l
+    return b[:LINE_MAX].decode("utf-8", "ignore") + " ...[+%d B]" % (len(b) - LINE_MAX)
+
+
+def render_idx(lines, idx, labels):
+    out, prev = [], -1
+    for i in idx:
+        if i - prev > 1 and any(
+            lines[k].strip() for k in range(prev + 1, i)
+        ):
+            lab = labels.get(prev, "")
+            out.append("[... %d lines%s]" % (i - prev - 1, (": " + lab) if lab else ""))
+        out.append(trunc(lines[i]))
+        prev = i
+    if lines and prev < len(lines) - 1 and idx:
+        lab = labels.get(prev, "")
+        out.append("[... %d lines%s]" % (len(lines) - 1 - prev, (": " + lab) if lab else ""))
+    return out
+
+
+def fit(lines, idx, labels, err, must, budget):
+    idx = sorted(set(idx))
+    cut = 0
+
+    def size(ix):
+        return len("\n".join(render_idx(lines, ix, labels)).encode()) + 1
+
+    if size(idx) <= budget:
+        return render_idx(lines, idx, labels), 0
+    mid = len(lines) / 2.0
+    for tier in (lambda i: i not in must, lambda i: i not in err, lambda i: True):
+        cands = sorted([i for i in idx if tier(i)], key=lambda i: abs(i - mid))
+        for i in cands:
+            if size(idx) <= budget:
+                break
+            idx.remove(i)
+            cut += 1
+        if size(idx) <= budget:
+            break
+    return render_idx(lines, idx, labels), cut
+
+
+def fallback_idx(lines, must):
+    n = len(lines)
+    return sorted(set(range(min(20, n))) | set(range(max(0, n - 20), n)) | must)
+
+
+def call_haiku(prompt):
+    cmd = os.environ.get("Q_HAIKU_CMD")
+    argv = ["bash", "-c", cmd] if cmd else HAIKU_ARGV
+    try:
+        p = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd="/tmp",
+            start_new_session=True,
+        )
+    except OSError as e:
+        return None, "spawn:" + e.strerror
+    try:
+        out, _ = p.communicate(prompt.encode(), timeout=HAIKU_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.wait()
+        return None, "timeout"
+    if p.returncode != 0:
+        return None, "rc=%d" % p.returncode
+    t = out.decode("utf-8", "replace").strip()
+    return (t, "") if t else (None, "empty")
+
+
+def sanitize(data, use_model=True):
+    stats = {}
+    lines = clean_lines(data.decode("utf-8", "replace"), stats)
+    err, must = classify(lines)
+    budget = CAP - 200
+    mode, why = "fallback", "no-model"
+    idx, labels = None, {}
+    if use_model and len(lines) <= SMALL_LINES:
+        use_model, why = False, "small"
+    if use_model:
+        try:
+            with open(RULES) as f:
+                rules = f.read()
+        except OSError:
+            rules, why = None, "no-rules"
+        if rules:
+            body = prefilter(lines, must, stats)
+            prompt = "%s\n\n=== COMMAND OUTPUT (%d lines) ===\n%s\n=== END ===\n" % (
+                rules,
+                len(lines),
+                body,
+            )
+            text, why = call_haiku(prompt)
+            if text is not None:
+                midx, labels = map_model(lines, text)
+                if midx:
+                    gone = len(lines) - len(set(midx) | must)
+                    stats["model"] = max(0, gone - stats.get("chatter", 0) - stats.get("repeat", 0))
+                    idx, mode = sorted(set(midx) | must), "haiku"
+                else:
+                    why = "unmappable"
+    if idx is None:
+        labels = {}
+        idx = fallback_idx(lines, must)
+        stats["fallback"] = len(lines) - len(idx)
+        stats["why"] = why
+    rendered, cut = fit(lines, idx, labels, err, must, budget)
+    stats["cap"] = cut
+    return "\n".join(rendered), mode, stats, len(lines)
+
+
+def log_row(mode, rc, bin_, bout, lin, lout, stats, path, argv):
+    os.makedirs(SAN, exist_ok=True)
+    f = SAN + "/log.tsv"
+    new = not os.path.exists(f)
+    dropped = ",".join("%s=%s" % (k, v) for k, v in stats.items() if v not in (0, "", None)) or "-"
+    cmd = mask(" ".join(argv).encode("utf-8", "surrogateescape")).decode("utf-8", "replace")
+    cmd = cmd.replace("\t", " ").replace("\n", " ")[:160]
+    with open(f, "a") as fh:
+        if new:
+            fh.write(
+                "time\tmode\trc\tbytes_in\tbytes_out\tlines_in\tlines_out\tdropped\tfull\tcmd\n"
+            )
+        fh.write(
+            "\t".join(str(x) for x in (now(), mode, rc, bin_, bout, lin, lout, dropped, path, cmd))
+            + "\n"
+        )
+
+
+def auto(argv, label="auto"):
+    full = SAN + "/full"
+    os.makedirs(full, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = "%s/%s-%s-%d.log" % (full, stamp, re.sub(r"[^A-Za-z0-9_.-]", "_", label), os.getpid())
+    rc = run_to_file(argv, path)
+    data = read_masked(path)
+    nl = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+    if len(data) <= PASS_MAX:
+        sys.stdout.buffer.write(data)
+        sys.stdout.flush()
+        try:
+            log_row("pass", rc, len(data), len(data), nl, nl, {}, path, argv)
+        except OSError:
+            pass
+        return rc
+    try:
+        text, mode, stats, nlines = sanitize(data)
+    except Exception as e:
+        lines = data.decode("utf-8", "replace").split("\n")
+        text = "\n".join(
+            lines[:20] + ["[... sanitizer error: %s]" % type(e).__name__] + lines[-20:]
+        )
+        text = text.encode()[: CAP - 200].decode("utf-8", "ignore")
+        mode, stats, nlines = "error", {"why": type(e).__name__}, len(lines)
+    footer = "full: %s (%d B, %d lines)" % (path, len(data), nl)
+    outb = (text + "\n" + footer + "\n").encode()
+    sys.stdout.buffer.write(outb)
+    sys.stdout.flush()
+    try:
+        log_row(mode, rc, len(data), len(outb), nl, text.count("\n") + 2, stats, path, argv)
+    except OSError:
+        pass
+    return rc
+
+
+def main(a):
+    if len(a) >= 3 and a[0] == "auto" and "--" in a:
+        k = a.index("--")
+        opts, cmd = a[1:k], a[k + 1 :]
+        label = "auto"
+        if len(opts) == 2 and opts[0] == "--label":
+            label = opts[1]
+        elif opts:
+            print("FAIL usage: q auto [--label <name>] -- <cmd...>")
+            return 3
+        return auto(cmd, label) if cmd else 3
+    if len(a) < 3 or a[1] != "--":
+        print("FAIL usage: q <label> -- <cmd...> | q auto [--label <name>] -- <cmd...>")
+        return 3
+    return legacy(a[0], a[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

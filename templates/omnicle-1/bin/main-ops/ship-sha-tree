@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# ship-sha-tree: runs a command on a fresh work folder of one exact commit and removes the folder
+# afterwards.
+# Run by a deploy step.
+# Without it, files that lie around in a folder can get into a release.
+set -uo pipefail
+
+usage() {
+  echo "usage: ship-sha-tree <repo> <sha40> -- <cmd...>" >&2
+  exit 2
+}
+
+[ $# -ge 4 ] || usage
+repo=$1
+sha=$2
+[ "$3" = "--" ] || usage
+shift 3
+[ $# -ge 1 ] || usage
+
+[[ $sha =~ ^[0-9a-f]{40}$ ]] || {
+  echo "refused: sha must be 40 hex" >&2
+  exit 2
+}
+[ -d "$repo" ] || {
+  echo "refused: repo not found: $repo" >&2
+  exit 2
+}
+git -C "$repo" rev-parse --verify -q "$sha^{commit}" >/dev/null 2>&1 || {
+  echo "refused: commit not found in $repo: $sha" >&2
+  exit 2
+}
+
+s9=${sha:0:9}
+root=${SHIP_TREE_ROOT:-/opt/mdaai/work/tmp}
+tree=${SHIP_TREE_PATH:-$root/ship-tree-$s9-$$}
+
+if [ -e "$tree" ] || [ -L "$tree" ]; then
+  echo "refused: worktree path already exists: $tree" >&2
+  exit 2
+fi
+mkdir -p "$(dirname "$tree")" || exit 1
+
+created=0
+child=
+cleanup() {
+  if [ "$created" = 1 ]; then
+    created=0
+    git -C "$repo" worktree remove --force "$tree" >/dev/null 2>&1 || true
+    git -C "$repo" worktree prune >/dev/null 2>&1 || true
+  fi
+}
+on_sig() {
+  local sig=$1
+  if [ -n "$child" ]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  cleanup
+  trap - "$sig" EXIT
+  kill -s "$sig" $$ 2>/dev/null || exit 143
+}
+trap cleanup EXIT
+trap 'on_sig TERM' TERM
+trap 'on_sig INT' INT
+trap 'on_sig HUP' HUP
+
+git -C "$repo" worktree add -q --detach "$tree" "$sha" >&2 || exit $?
+created=1
+
+cmd=()
+for a in "$@"; do
+  cmd+=("${a//\{tree\}/$tree}")
+done
+
+export SHIP_TREE="$tree"
+"${cmd[@]}" &
+child=$!
+wait "$child"
+rc=$?
+child=
+exit "$rc"

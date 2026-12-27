@@ -1,0 +1,25 @@
+#!/bin/bash
+# rest: switches the night rest on or off (the file state/rules/REST).
+# Run by hand or by the main session.
+# Without it, the switch is a file somebody has to know.
+set -eu
+umask 022
+case "${1:-}" in
+on | off) [ "$#" -eq 1 ] || {
+  echo 'Usage: rest on|off' >&2; exit 2
+} ;;
+*)
+  echo 'Usage: rest on|off' >&2; exit 2
+  ;;
+esac
+root=${MDAAI_ROOT:-$(cd -- "$(dirname -- "$0")/../.." && pwd)}
+flag=$root/state/rules/REST
+if [ "$1" = on ]; then
+  touch -- "$flag" 2>/dev/null || {
+    echo 'rest: could not set REST' >&2; exit 1
+  }
+else
+  rm -f -- "$flag" 2>/dev/null || {
+    echo 'rest: could not clear REST' >&2; exit 1
+  }
+fi

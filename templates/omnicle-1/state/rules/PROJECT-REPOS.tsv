@@ -1,0 +1,4 @@
+# <words that name a project, a regular expression><TAB><path of its repository>. Read by bin/main-ops/bg.
+# When a brief names the project, bg reads the "brief-forbid" lines of <repository>/docs/adr/*.md and refuses a brief that
+# asks for what a decision of that project rules out. Only the way to the repository stands here, no facts about it.
+# my-app|myapp	/path/to/my-app

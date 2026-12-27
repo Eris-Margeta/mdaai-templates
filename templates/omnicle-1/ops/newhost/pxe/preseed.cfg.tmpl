@@ -1,0 +1,49 @@
+# Unattended Debian 13 for add-machine. Writes only the disk the controller has named (askdisk.sh).
+d-i debian-installer/locale string en_US.UTF-8
+d-i keyboard-configuration/xkb-keymap select us
+d-i netcfg/choose_interface select auto
+d-i netcfg/get_hostname string @NAME@
+d-i netcfg/get_domain string lan
+d-i netcfg/hostname string @NAME@
+d-i hw-detect/load_firmware boolean true
+d-i mirror/country string manual
+d-i mirror/http/hostname string @MIRROR@
+d-i mirror/http/directory string /debian
+d-i mirror/http/proxy string
+# a download that fails is tried again; without this line one failed name lookup leaves the machine at a question for ever
+d-i retriever/net/error select Retry
+d-i clock-setup/utc boolean true
+d-i time/zone string @TIMEZONE@
+d-i clock-setup/ntp boolean true
+# root: key only; add-machine sets the password for the screen later. No password gives this value; with "!" the installer asks.
+d-i passwd/root-login boolean true
+d-i passwd/root-password-crypted password $6$nopassword$......................................................................................
+d-i passwd/make-user boolean false
+# disk: named by the controller; LVM, ext4, the rest of it stays free
+d-i partman/early_command string wget -qO /tmp/askdisk.sh @HTTP@/askdisk.sh && sh /tmp/askdisk.sh @HTTP@
+d-i partman-auto/method string lvm
+d-i partman-auto-lvm/guided_size string @SYSTEM_GB@ GB
+d-i partman-auto/choose_recipe select atomic
+d-i partman-lvm/device_remove_lvm boolean true
+d-i partman-lvm/device_remove_lvm_span boolean true
+d-i partman-md/device_remove_md boolean true
+d-i partman-lvm/confirm boolean true
+d-i partman-lvm/confirm_nooverwrite boolean true
+d-i partman-auto/purge_lvm_from_device boolean true
+d-i partman-partitioning/confirm_write_new_label boolean true
+d-i partman/choose_partition select finish
+d-i partman/confirm boolean true
+d-i partman/confirm_nooverwrite boolean true
+d-i partman-efi/non_efi_system boolean true
+d-i partman/default_filesystem string ext4
+d-i grub-installer/only_debian boolean true
+d-i grub-installer/with_other_os boolean false
+d-i grub-installer/force-efi-extra-removable boolean true
+d-i apt-setup/non-free-firmware boolean true
+d-i apt-setup/cdrom/set-first boolean false
+tasksel tasksel/first multiselect
+d-i pkgsel/include string openssh-server curl gnupg
+d-i pkgsel/upgrade select none
+popularity-contest popularity-contest/participate boolean false
+d-i finish-install/reboot_in_progress note
+d-i preseed/late_command string wget -qO /tmp/late.sh @HTTP@/late.sh && sh /tmp/late.sh @HTTP@

@@ -1,0 +1,680 @@
+#!/usr/bin/env python3
+# wt-inventory: lists all worktrees and unmerged work, on this machine and on the others.
+# Run by hand or from a timer; live-work and wt-reap also use its code.
+# Without it, work that was never landed can be forgotten and later lost.
+import concurrent.futures as cf, fcntl, functools, hashlib, json, os, subprocess, sys, threading, time, types
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wtcap_lib as wl
+
+D = Path(os.environ.get("WTINV_ROOT", "/opt/mdaai/hq"))
+DAYS = int(os.environ.get("WTINV_DAYS", "4"))
+HOSTS = os.environ.get("WTINV_HOSTS", "host-b host-c").split()
+QUIET, MACS, FULL = ("--quiet" in sys.argv, "--macs" in sys.argv, "--full" in sys.argv)
+MACHOSTS = os.environ.get("WTINV_MACS", "mac1 mac2").split()
+TMPROOT = Path(os.environ.get("WTINV_TMP", "/opt/mdaai/work/tmp"))
+SEARCH = os.environ.get("WTINV_SEARCH", "/opt/mdaai/work:/opt/mdaai/hq").split(":")
+STATE = D / "state/out/wt-inventory-state.json"
+RED_AFTER, BLIND_AFTER, MAC_EVERY = 1800, 10800, 3600
+STATUS_MAX, WALK_EVERY = 3600, 3600
+QUEUE_STEPS, QUEUE_MAX = {"ci-queue", "ci-wait", "ci-batch", "judge-wait", "land"}, 86400
+PRUNE = {"node_modules", "_cache", "target", ".build", "DerivedData", ".git", "vendor", ".venv"}
+
+
+def now():
+    return int(os.environ.get("WTINV_NOW") or time.time())
+
+
+def run(a, cwd=None, t=60):
+    try:
+        p = subprocess.run(a, cwd=cwd, capture_output=True, text=True, timeout=t)
+        return p.returncode, p.stdout.strip()
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return 99, type(e).__name__
+
+
+def g(repo, *a):
+    return run(["git", "--no-optional-locks", "-C", str(repo), *a])
+
+
+def rules(name):
+    p = D / "state/rules" / name
+    return (
+        [l.split(None, 2) for l in p.read_text().splitlines() if l.strip() and l[0] != "#"]
+        if p.exists()
+        else []
+    )
+
+
+def repos():
+    r = [x[0] for x in rules("WT-INTEGRATION")]
+    return [x for x in dict.fromkeys(r) if Path(x, ".git").exists()]
+
+
+def missing(repo, sha, refs):
+    return _missing(repo, sha, refs)[:2]
+
+
+def _missing(repo, sha, refs):
+    for r in refs:
+        if g(repo, "merge-base", "--is-ancestor", sha, r)[0] == 0:
+            return 0, "", True
+    sure = True
+    rc, out = g(repo, "rev-list", "--no-merges", sha, *(["--not", *refs] if refs else []))
+    if rc:
+        return 1, "git error: rev-list failed", False
+    left = set(out.split())
+    for r in refs:
+        if left:
+            rc, out = g(repo, "cherry", r, sha)
+            if rc == 0:
+                left &= {l[2:] for l in out.splitlines() if l.startswith("+ ")}
+            sure = sure and rc == 0
+    if not left:
+        return 0, "", sure
+    rc, subj = g(repo, "log", "-1", "--format=%h %s", sorted(left)[0])
+    return len(left), subj[:70], sure and rc == 0
+
+
+def refs_for(repo, fallback=()):
+    real = os.path.realpath(repo)
+    conf = next((x for x in rules("WT-INTEGRATION") if os.path.realpath(x[0]) == real), None)
+    for names in (" ".join(conf[1:]).split() if conf else [], list(fallback)):
+        refs = [r for r in names if g(repo, "rev-parse", "-q", "--verify", r)[0] == 0]
+        if refs:
+            return refs
+    return []
+
+
+def unmerged(repo, branch, fallback=()):
+    return missing(repo, branch, [r for r in refs_for(repo, fallback) if r != branch])[0]
+
+
+def stamp(path, *heads):
+    try:
+        dot = Path(path, ".git")
+        if dot.is_file():
+            dot = Path(path, dot.read_text(errors="replace").partition("gitdir:")[2].strip())
+        i = (dot / "index").stat()
+        with os.scandir(path) as it:
+            tops = sorted(
+                (e.name, e.stat(follow_symlinks=False).st_mtime_ns)
+                for e in it
+                if e.name != ".git" and e.is_dir(follow_symlinks=False)
+            )
+        seen = [heads, i.st_mtime_ns, i.st_size, os.stat(path).st_mtime_ns, tops]
+    except OSError:
+        return None
+    return hashlib.sha1(json.dumps(seen).encode()).hexdigest()
+
+
+def aged(note, at):
+    return note if at is None else f"{note} (status {int((now() - at) / 60)} min old)".strip()
+
+
+class Kept:
+
+    PARTS = ("missing", "status", "walk")
+
+    def __init__(self, old=None):
+        good = isinstance(old, dict) and all(isinstance(old.get(k), dict) for k in self.PARTS)
+        self.old = old if good else {k: {} for k in self.PARTS}
+        self.new = {k: {} for k in self.PARTS}
+
+    @classmethod
+    def load(cls, f):
+        try:
+            return cls(json.loads(f.read_text()))
+        except (OSError, ValueError):
+            return cls()
+
+    def save(self, f):
+        t = f.with_suffix(".t")
+        t.write_text(json.dumps(self.new))
+        t.replace(f)
+
+    def missing(self, repo, sha, refs, tips):
+        key = " ".join([repo, sha, *tips])
+        v = self.old["missing"].get(key)
+        if v is None:
+            *v, sure = _missing(repo, sha, refs)
+            if not sure:
+                return v
+        self.new["missing"][key] = v
+        return v
+
+    def status(self, path, mark, read, busy=False):
+        e = self.old["status"].get(path)
+        if e and (busy or (not e["busy"] and e["mark"] == mark and now() - e["at"] < STATUS_MAX)):
+            self.new["status"][path] = {**e, "busy": busy}
+            return e["answer"], e["at"]
+        answer, sure = read()
+        if sure and mark:
+            self.new["status"][path] = {"mark": mark, "answer": answer, "at": now(), "busy": busy}
+        return answer, None
+
+    def found(self, root, depth, skip, want):
+        root = str(root)
+        e = self.old["walk"].get(root)
+        if not e or now() - e["at"] >= WALK_EVERY:
+            e = {"at": now(), "tops": {}}
+        tops = {}
+        for d in list(walk(root, 1, skip))[1:]:
+            got = e["tops"].get(d)
+            if got is None:
+                got = [x for x in walk(d, depth - 1, skip) if want(x)]
+            tops[d] = [x for x in got if os.path.exists(x)]
+        self.new["walk"][root] = {"at": e["at"], "tops": tops}
+        return ([root] if want(root) else []) + [x for got in tops.values() for x in got]
+
+
+def in_autoland(repo, branch):
+    if not branch.startswith("card/"):
+        return ""
+    st, card = D / "state/autoland", branch[5:]
+    try:
+        d = json.loads((st / f"{card}.json").read_text())
+        step, batch, did = d.get("step"), d.get("batch") or "", int(d.get("did") or 0)
+        if (
+            step == "ci-batch"
+        ):
+            did = did or int(
+                json.loads((st / "batch" / f"{batch}.json").read_text()).get("created") or 0
+            )
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""
+    if d.get("repo") != repo or step not in QUEUE_STEPS or not 0 <= now() - did < QUEUE_MAX:
+        return ""
+    if (st / f"{card}.hold").exists():
+        return ""
+    return f"autoland {step} {batch}".strip()
+
+
+def scan(repo, kept=None):
+    kept = kept or Kept()
+    conf = next((x for x in rules("WT-INTEGRATION") if x[0] == repo), None)
+    refs = [
+        r for r in " ".join(conf[1:]).split() if g(repo, "rev-parse", "-q", "--verify", r)[0] == 0
+    ]
+    keep = {k[0]: (k[1], k[2] if len(k) > 2 else "") for k in rules("WT-KEEP") if len(k) > 1}
+    rows, seen = [], set()
+    tips = [g(repo, "rev-parse", r)[1] for r in refs]
+
+    def tree(item):
+        path, br = item
+        sha = g(path, "rev-parse", "HEAD")[1]
+        use = wl.inuse(path)
+
+        def read():
+            rc, out = g(path, "status", "--porcelain")
+            return len(out.splitlines()), rc == 0
+
+        dirty, read_at = kept.status(path, stamp(path, sha), read, busy=bool(use))
+        n, subj = kept.missing(repo, sha, refs, tips)
+        b = (br or "detached").replace("refs/heads/", "")
+        k = keep.get(b)
+        st = "ACTIVE" if use else "DIRTY" if dirty else "UNMERGED" if n else "MERGED"
+        if st == "UNMERGED" and not br:
+            if not g(repo, "for-each-ref", "--contains", sha, "refs/heads", "refs/remotes")[1]:
+                st = "ORPHAN"
+        if st in ("UNMERGED", "DIRTY", "ORPHAN") and k and sha.startswith(k[0]):
+            st, subj = "KEPT", k[1]
+        q = in_autoland(repo, b) if st == "UNMERGED" else ""
+        if q:
+            st, subj = "ACTIVE", q
+        if b in refs and not dirty:
+            st = "ACTIVE"
+        return [
+            "host-main",
+            repo,
+            path,
+            b,
+            sha[:9],
+            st,
+            str(dirty),
+            str(n),
+            aged(subj or str(use)[:70], read_at),
+        ]
+
+    with cf.ThreadPoolExecutor(8) as ex:
+        for r in ex.map(tree, wl.worktrees(repo)):
+            rows.append(r)
+            seen.add(r[3])
+    cut = time.time() - DAYS * 86400
+    todo = []
+    for l in g(
+        repo,
+        "for-each-ref",
+        "--format=%(refname:short)%09%(objectname)%09%(committerdate:unix)",
+        "refs/heads",
+    )[1].splitlines():
+        b, sha, ts = l.split("\t")
+        if b not in seen and b not in refs and int(ts) >= cut:
+            todo.append((b, sha))
+    with cf.ThreadPoolExecutor(8) as ex:
+        answers = ex.map(lambda x: kept.missing(repo, x[1], refs, tips), todo)
+        for (b, sha), (n, subj) in zip(todo, answers):
+            if n:
+                k = keep.get(b)
+                ok = k and sha.startswith(k[0])
+                q = "" if ok else in_autoland(repo, b)
+                rows.append(
+                    [
+                        "host-main",
+                        repo,
+                        "-",
+                        b,
+                        sha[:9],
+                        "KEPT" if ok else "ACTIVE" if q else "LATE",
+                        "0",
+                        str(n),
+                        k[1] if ok else q or subj,
+                    ]
+                )
+    stash = g(repo, "stash", "list", "--format=%H%x09%gs")[1].splitlines()
+    if stash:
+        sha, subj = stash[0].split("\t", 1)
+        k = keep.get(f"stash:{repo}")
+        ok = k and sha.startswith(k[0])
+        rows.append(
+            ["host-main", repo, "-", "stash", sha[:9], "KEPT" if ok else "STASH", "0"]
+            + [str(len(stash)), k[1] if ok else subj[:70]]
+        )
+    return rows
+
+
+def walk(root, depth, skip=()):
+    todo = [(str(root), 0)]
+    while todo:
+        d, n = todo.pop()
+        yield d
+        if n < depth:
+            try:
+                with os.scandir(d) as it:
+                    todo += [
+                        (e.path, n + 1)
+                        for e in it
+                        if e.name not in PRUNE
+                        and e.path not in skip
+                        and e.is_dir(follow_symlinks=False)
+                    ]
+            except OSError:
+                pass
+
+
+def own_repo(d, kept):
+    dot = Path(d, ".git")
+    if dot.is_file() and "/worktrees/" in dot.read_text(errors="replace"):
+        return None, None
+    head = g(d, "rev-parse", "HEAD", "--abbrev-ref", "HEAD")[1]
+    mark = stamp(d, head, g(d, "for-each-ref", "--format=%(objectname) %(refname)")[1])
+
+    def read():
+        rc, st = g(d, "status", "--porcelain")
+        rc2, log = g(d, "rev-list", "--branches", "HEAD", "--not", "--remotes")
+        dirty, own = len(st.splitlines()), len(log.splitlines()) if rc2 == 0 else 0
+        stash = len(g(d, "stash", "list")[1].splitlines()) if dot.is_dir() else 0
+        if rc == 0 and not (dirty or own or stash):
+            return None, rc2 == 0
+        sha = g(d, "rev-parse", "HEAD")[1][:9]
+        br = g(d, "rev-parse", "--abbrev-ref", "HEAD")[1] or "-"
+        state = "DIRTY" if dirty or rc else "UNMERGED" if own else "STASH"
+        note = "git error" if rc else ""
+        row = ["host-main", "tmp", d, br, sha, state, str(dirty), str(own + stash), note]
+        return row, rc == 0 and rc2 == 0
+
+    return kept.status(d, mark, read)
+
+
+def settle(r, keep):
+    use = wl.inuse(r[2])
+    k = keep.get(f"host-main:{r[2]}")
+    if use:
+        r[5], r[8] = "ACTIVE", str(use)[:70]
+    elif k and r[4].startswith(k[0]):
+        r[5], r[8] = "KEPT", k[1]
+    return r
+
+
+def nested(kept=None):
+    kept = kept or Kept()
+    found = kept.found(
+        TMPROOT, 5, (), lambda d: os.access(d, os.X_OK) and os.path.exists(f"{d}/.git")
+    )
+    keep = {k[0]: (k[1], k[2]) for k in rules("WT-KEEP") if len(k) > 2}
+    with cf.ThreadPoolExecutor(8) as ex:
+        by, read_at = {}, {}
+        for r, at in ex.map(lambda d: own_repo(d, kept), found):
+            if r:
+                r = list(r)
+                read_at[r[2]] = at
+                top = (
+                    TMPROOT / Path(r[2]).relative_to(TMPROOT).parts[0]
+                    if r[2] != str(TMPROOT)
+                    else TMPROOT
+                )
+                by.setdefault(str(top), []).append(r)
+        rows = []
+        for top, rs in by.items():
+            if len(rs) <= 3:
+                rows += [[*x[:8], aged(x[8], read_at[x[2]])] for x in rs]
+                continue
+            sha = hashlib.sha1(
+                " ".join(sorted(x[4] + x[6] + x[7] for x in rs)).encode()
+            ).hexdigest()[:9]
+            state = next(x for x in ("DIRTY", "UNMERGED", "STASH") if any(y[5] == x for y in rs))
+            total = [str(sum(int(x[i]) for x in rs)) for i in (6, 7)]
+            ats = [read_at[x[2]] for x in rs if read_at[x[2]] is not None]
+            note = aged(f"{len(rs)} repos with own work", min(ats, default=None))
+            rows.append(["host-main", "tmp", top, "-", sha, state, *total, note])
+        return list(ex.map(lambda r: settle(r, keep), rows))
+
+
+def is_repo(d):
+    if not os.access(d, os.R_OK | os.X_OK):
+        return False
+    if os.path.exists(f"{d}/.git"):
+        return os.access(f"{d}/.git", os.X_OK | os.R_OK)
+    return os.path.isfile(f"{d}/HEAD")
+
+
+def unlisted(kept=None):
+    kept = kept or Kept()
+    listed = {os.path.realpath(r) for r in repos()}
+    keep = {k[0] for k in rules("WT-KEEP")}
+    skip = {str(TMPROOT), "/opt/mdaai/work/worktrees", "/opt/mdaai/work/artifacts", "/opt/mdaai/work/cache"}
+    rows, seen = [], set()
+    for root in SEARCH:
+        for d in kept.found(root, 3, skip, is_repo):
+            if os.path.realpath(d) in listed | seen or not is_repo(d):
+                continue
+            seen.add(os.path.realpath(d))
+            admin = Path(d, ".git/worktrees") if Path(d, ".git").is_dir() else Path(d, "worktrees")
+            if not admin.is_dir() or (admin.parent == Path(d) and not Path(d, "HEAD").is_file()):
+                continue
+            live = 0
+            for f in admin.glob("*/gitdir"):
+                live += Path(f.read_text().strip()).exists()
+            if live:
+                state = "KEPT" if f"unlisted:{d}" in keep else "UNLISTED"
+                note = f"{live} linked worktrees; add a line to state/rules/WT-INTEGRATION"
+                rows.append(["host-main", d, d, "-", "-", state, "0", "0", note])
+    return grouped(rows, keep)
+
+
+def grouped(rows, keep, most=3):
+    by = {}
+    for r in rows:
+        root = next((x for x in SEARCH if r[2].startswith(x + "/")), "")
+        by.setdefault(os.path.join(root, r[2][len(root) + 1 :].split("/")[0]), []).append(r)
+    out = []
+    for top, rs in by.items():
+        if len(rs) <= most:
+            out += rs
+            continue
+        state = "KEPT" if f"unlisted:{top}" in keep else "UNLISTED"
+        note = f"{len(rs)} unlisted repos with linked worktrees under this folder"
+        out.append(["host-main", top, top, "-", "-", state, "0", str(len(rs)), note])
+    return out
+
+
+REMOTE = r"""for g in $(find $ROOTS -maxdepth 6 -name .git -not -path '*/node_modules/*' -not -path '*/_cache/*' 2>/dev/null | head -80); do d=${g%/.git}; [ -r "$d" ] || continue
+s=$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' '); u=$(git -C "$d" log --oneline --branches --not --remotes 2>/dev/null | wc -l | tr -d ' '); r=$(git -C "$d" remote 2>/dev/null | wc -l | tr -d ' ')
+printf 'WT\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null)" "$(git -C "$d" rev-parse --short=9 HEAD 2>/dev/null)" "$s" "$u" "$r"
+[ -d "$d/.git" ] && t=$(git -C "$d" stash list 2>/dev/null | wc -l | tr -d ' ') && [ "$t" != 0 ] && printf 'ST\t%s\t%s\t%s\n' "$d" "$(git -C "$d" rev-parse --short=9 stash@{0})" "$t"
+done; true"""
+
+
+def remote(h):
+    rc, out = run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=6",
+            h,
+            "ROOTS='/home /opt/mdaai'; " + REMOTE,
+        ],
+        t=50,
+    )
+    return parse(h, rc, out)
+
+
+def ask_mac(h):
+    env = dict(os.environ, MAC_HOST=h, MAC_LIGHT="1", MAC_PRIO="1", MAC_RUN_NO_CLEAN="1")
+    cmd = [str(D / "bin/main-ops/mac-run.sh"), f"wtinv-{h}", "--wall", "120", "--"]
+    p = subprocess.run(
+        cmd
+        + [
+            'ROOTS="$(ls -d $HOME/mdaai* $HOME/build 2>/dev/null | xargs)"; '
+            + REMOTE
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode == 0:
+        f = D / f"state/fleet/worktrees-{h}.txt"
+        t = f.with_suffix(".t")
+        t.write_text(p.stdout)
+        t.replace(f)
+    return p.returncode
+
+
+def mac_later(h, st):
+    f = D / f"state/fleet/worktrees-{h}.txt"
+    last = max(st["asked"].get(h, 0), f.stat().st_mtime if f.exists() else 0)
+    if now() - last < MAC_EVERY:
+        return
+    st["asked"][h] = now()
+    spawn = os.environ.get("WTINV_SPAWN")
+    cmd = (
+        spawn.split()
+        if spawn
+        else ["systemd-run", "--user", "--collect", "-q", f"--unit=mdaai-wt-inventory-mac-{h}"]
+        + [sys.executable, os.path.abspath(__file__)]
+    )
+    run(cmd + ["--ask-mac", h], t=20)
+
+
+def mac(h):
+    f = D / f"state/fleet/worktrees-{h}.txt"
+    if MACS:
+        ask_mac(h)
+    if not f.exists():
+        return [[h, "-", "-", "-", "-", "UNKNOWN", "0", "0", "never answered"]]
+    age = int((now() - f.stat().st_mtime) / 60)
+    return parse(h, 0, f.read_text(), f" (seen {age} min ago)")
+
+
+def parse(h, rc, out, note=""):
+    if rc:
+        return [[h, "-", "-", "-", "-", "UNKNOWN", "0", "0", f"no answer rc={rc}"]]
+    keep = {k[0]: k[2] for k in rules("WT-KEEP") if len(k) > 2}
+    rows = []
+    for l in out.splitlines():
+        if l.startswith("ST\t"):
+            _, d, sha, n = l.split("\t")
+            k = keep.get(f"{h}:stash:{d}")
+            rows.append(
+                [h, "-", d, "stash", sha, "KEPT" if k else "STASH", "0", n, (k or "") + note]
+            )
+        if not l.startswith("WT\t"):
+            continue
+        _, d, b, sha, dirty, un, rem = l.split("\t")
+        k = keep.get(f"{h}:{d}")
+        st = "KEPT" if k else "DIRTY" if int(dirty) else "UNMERGED" if int(un) else "MERGED"
+        rows.append(
+            [h, "-", d, b, sha, st, dirty, un, (k or ("no remote" if rem == "0" else "")) + note]
+        )
+    return rows or [[h, "-", "-", "-", "-", "MERGED", "0", "0", "no checkouts" + note]]
+
+
+def inbox(lines):
+    box = D / "state/inbox/inbox.tsv"
+    box.parent.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now()))
+    with open(box.parent / ".bg.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with box.open("a") as f:
+            for l in lines:
+                l = " ".join(l.split())
+                f.write(f"{ts}\thelper\twt-inventory\tDIDNT\t-\t{l}\tstate/fleet/WORKTREES.md\n")
+
+
+def age_and_alarm(rows, st):
+    t, lines, red = now(), [], {}
+    blind = {r[0] for r in rows if r[5] == "UNKNOWN"}
+    for h in [*HOSTS, *MACHOSTS]:
+        f = D / f"state/fleet/worktrees-{h}.txt"
+        if h in MACHOSTS and f.exists():
+            st["seen"][h] = int(f.stat().st_mtime)
+        elif h not in blind and h in HOSTS:
+            st["seen"][h] = t
+        seen = st["seen"].setdefault(h, t)
+        if t - seen <= BLIND_AFTER:
+            st["blind"].pop(h, None)
+        elif h not in st["blind"]:
+            st["blind"][h] = t
+            lines.append(f"WT-BLIND {h}")
+    for r in rows:
+        since = ""
+        if r[5] in ("DIRTY", "UNMERGED", "LATE", "ORPHAN", "STASH", "UNLISTED"):
+            key = "|".join(r[:4])
+            e = red[key] = st["red"].get(key) or {"since": t, "told": ""}
+            since = str(e["since"])
+            if t - e["since"] > RED_AFTER and e["told"] != r[5]:
+                e["told"] = r[5]
+                what = r[2] if r[1] in ("tmp", "-") or r[5] == "UNLISTED" else r[3]
+                lines.append(f"WT-RED {r[0]} {what} WHY:{r[5]}")
+        r.append(since)
+    red.update({k: v for k, v in st["red"].items() if k.split("|")[0] in blind})
+    st["red"] = red
+    if lines:
+        inbox(lines)
+
+
+def cheap_inuse():
+    wl._unit_props = functools.lru_cache(None)(wl._unit_props)
+    os.path.realpath = functools.lru_cache(None)(os.path.realpath)
+    compiled, ask, one = wl._compile_path_re, wl.inuse, threading.Lock()
+
+    def path_re(bases):
+        rx = compiled(bases)
+        plain = [b.rstrip("/") for b in bases if b.rstrip("/")]
+        search = lambda text: any(b in text for b in plain) and rx.search(text)
+        return rx and types.SimpleNamespace(search=search)
+
+    def inuse(path):
+        with one:
+            return ask(path)
+
+    wl._compile_path_re, wl.inuse = path_re, inuse
+
+
+def main():
+    os.environ.setdefault("TZ", "UTC")
+    time.tzset()
+    if "--ask-mac" in sys.argv:
+        return ask_mac(sys.argv[sys.argv.index("--ask-mac") + 1])
+    cheap_inuse()
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    (D / "state/fleet").mkdir(parents=True, exist_ok=True)
+    lock = open(STATE.with_suffix(".lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        st = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        st = {}
+    for k in ("red", "seen", "blind", "asked"):
+        st.setdefault(k, {})
+    if not MACS:
+        for h in MACHOSTS:
+            mac_later(h, st)
+    cache = STATE.with_name("wt-inventory-cache.json")
+    kept = Kept() if FULL else Kept.load(cache)
+    with cf.ThreadPoolExecutor(8) as ex:
+        jobs = (
+            [ex.submit(scan, r, kept) for r in repos()]
+            + [ex.submit(nested, kept), ex.submit(unlisted, kept)]
+            + [ex.submit(remote, h) for h in HOSTS]
+            + [ex.submit(mac, h) for h in MACHOSTS]
+        )
+        rows = [r for j in jobs for r in j.result()]
+    age_and_alarm(rows, st)
+    STATE.write_text(json.dumps(st))
+    kept.save(cache)
+    red = [
+        r
+        for r in rows
+        if r[5] in ("DIRTY", "UNMERGED", "LATE", "ORPHAN", "STASH", "UNLISTED", "UNKNOWN")
+    ]
+    head = "host repo path branch sha state dirty missing note since".split()
+    o = D / "state/fleet"
+    cnt = {}
+    for r in rows:
+        cnt[r[5]] = cnt.get(r[5], 0) + 1
+    summ = (
+        f"WT-INVENTORY {time.strftime('%d.%m %H:%M')} "
+        + " ".join(f"{k}={v}" for k, v in sorted(cnt.items()))
+        + f" RED={len(red)}"
+    )
+    for name, body in (
+        ("WORKTREES.tsv", "\n".join("\t".join(x) for x in [head, *rows])),
+        (
+            "WORKTREES.md",
+            "# Worktrees and unmerged work, all machines (written by bin/main-ops/wt-inventory, never by hand)\n\n"
+            + summ
+            + "\n\n| "
+            + " | ".join(head)
+            + " |\n|"
+            + "---|" * 10
+            + "\n"
+            + "\n".join(
+                "| " + " | ".join(c.replace("|", "/") for c in x) + " |"
+                for x in sorted(rows, key=lambda x: (x not in red, x[5], x[0]))
+            ),
+        ),
+    ):
+        t = o / (name + ".t")
+        t.write_text(body + "\n")
+        t.replace(o / name)
+    if not QUIET:
+        print(summ)
+    for r in red:
+        print(
+            f"RED {r[5]} {r[0]} {Path(r[1]).name} {r[3]} {r[4]} dirty={r[6]} missing={r[7]} {r[8]}"[
+                :220
+            ]
+        )
+    return 3 if red else 0
+
+
+USAGE = "usage: wt-inventory [--quiet] [--full] [--macs] | --ask-mac HOST | -h|--help"
+
+
+def check_args(args):
+    i = 0
+    while i < len(args):
+        if args[i] == "--ask-mac":
+            if i + 1 >= len(args) or args[i + 1].startswith("-"):
+                sys.exit(refuse("'--ask-mac' needs a host"))
+            i += 1
+        elif args[i] not in ("--quiet", "--full", "--macs", "-h", "--help"):
+            sys.exit(refuse(f"unknown argument {args[i]!r}"))
+        i += 1
+    if "-h" in args or "--help" in args:
+        print(USAGE)
+        sys.exit(0)
+
+
+def refuse(why):
+    print(f"wt-inventory: {why} (see --help)", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    check_args(sys.argv[1:])
+    sys.exit(main())

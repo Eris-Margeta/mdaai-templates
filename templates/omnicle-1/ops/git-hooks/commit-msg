@@ -1,0 +1,42 @@
+#!/bin/sh
+# commit-msg: refuses a commit with the wrong author, attribution lines or private details.
+# Runs as a git hook on every commit; temporary and build folders are skipped.
+# Without it, a wrong identity or an internal name can end up in shared history.
+top=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+case "$top/" in
+/tmp/* | /var/tmp/* | "${TMPDIR:-/tmp}"/* | "${SITE_JOB_TMP:-/nonexistent}"/* | "${CARGO_TARGET_TMPDIR:-/nonexistent}"/* | */target/* | */.tmp* | */.company/* | */tmp/*) exit 0 ;;
+esac
+hook_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ok=""
+if [ -r "$hook_root/setup.toml" ]; then
+  ok=$(python3 -c 'import sys, tomllib
+try:
+    print(tomllib.load(open(sys.argv[1], "rb")).get("company", {}).get("author_email", "").strip())
+except Exception:
+    pass' "$hook_root/setup.toml" 2>/dev/null)
+fi
+[ -n "$ok" ] || ok=$(env -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT git config --get user.email 2>/dev/null)
+[ -n "$ok" ] || ok=$(git config --get user.email 2>/dev/null)
+[ -n "$ok" ] || {
+  echo "commit-msg: set git user.email (or company.author_email in setup.toml) before committing" >&2; exit 1
+}
+a=$(git var GIT_AUTHOR_IDENT | sed 's/.*<\(.*\)>.*/\1/')
+c=$(git var GIT_COMMITTER_IDENT | sed 's/.*<\(.*\)>.*/\1/')
+[ "$a" = "$ok" ] && [ "$c" = "$ok" ] || {
+  echo "commit-msg: author/committer must be $ok (got $a / $c)" >&2; exit 1
+}
+if grep -v '^#' "$1" | grep -qiE 'co-authored-by|generated with|claude-session'; then
+  echo "commit-msg: co-author/attribution trailer forbidden" >&2; exit 1
+fi
+other=$(grep -v '^#' "$1" | grep -oiE '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}' | grep -viF "$ok" | head -1)
+[ -z "$other" ] || {
+  echo "commit-msg: foreign e-mail address in message: $other" >&2; exit 1
+}
+top=$(git rev-parse --show-toplevel 2>/dev/null)
+if [ "$top" != /opt/mdaai/hq ]; then
+  bad=$(grep -v '^#' "$1" | grep -noE '^(CONTEXT|CHANGE|TEST|CHECK|RULES):|\bMAIN\b|\b[Ff]able\b|host-(main|[bc])|web-host|192\.168\.|192\.0\.2\.|/opt/mdaai/' | head -1)
+  [ -z "$bad" ] || {
+    echo "commit-msg: internal/private term in product commit message ($bad); write a plain public subject" >&2; exit 1
+  }
+fi
+exit 0

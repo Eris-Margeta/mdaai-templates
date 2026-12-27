@@ -1,0 +1,8 @@
+# What runs, is stopped (short) or parked (long). bin/main-ops/work stop|park|start changes state, since, order and reason.
+# You add one row per project, TAB between the columns, for example (without the #):
+# shop	running	2026-01-01 08:00	-	-	/home/me/shop:main:origin	git	-
+# repos = <path>:<base branch>:<remote of the unfinished branches, - = none>, separated by spaces
+# push = git (forward push of the base) | cmd:<command> | none:<why>. A push that deploys is always none.
+# units = timers that `park` switches off (names or patterns). Backups and watchers of a live system never stand here.
+# Other machines: the HOST lines of state/rules/MACHINES.md; Macs by their ssh names in WORK_MACS="mac1 mac2".
+project	state	since	order	reason	repos	push	units

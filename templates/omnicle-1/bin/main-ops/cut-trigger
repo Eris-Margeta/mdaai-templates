@@ -1,0 +1,24 @@
+#!/bin/bash
+# cut-trigger <owner-order-path> <hours> <projects> | --status [--project P] | --clear   (a command of the main session only)
+# Card cutting / overnight orchestration never runs automatically; it is a manual action the
+# owner triggers. This writes state/main/CUT-TRIGGER citing the owner order (must exist in private/orders/) with an
+# expiry (max 168 h). Every cutting path (cutgate.py trigger-check) refuses without a valid trigger.
+# <projects> = comma list the owner named (examplelib,exampledb); cutting for any other project is refused.
+# cut-trigger: records, shows or clears the permission to cut new cards, with a time limit.
+# Run by hand by the main session, citing a written order from the user.
+# Without it, new paid work could be planned and started that nobody asked for.
+CG=/opt/mdaai/hq/bin/main-ops/cutgate.py
+case "${1:-}" in
+--status | "")
+  shift
+  exec python3 -I $CG trigger-check "$@"
+  ;;
+--clear) exec python3 -I $CG trigger-clear ;;
+-h | --help)
+  sed -n 2,6p "$0"; exit 0
+  ;;
+esac
+[ $# -eq 3 ] || {
+  echo "usage: cut-trigger <private/orders/...md> <hours> <projects, e.g. examplelib,exampledb> | --status [--project P] | --clear" >&2; exit 2
+}
+exec python3 -I $CG trigger-set "$1" "$2" "$3"

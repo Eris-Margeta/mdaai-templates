@@ -1,0 +1,35 @@
+#!/bin/bash
+# card-inputs-copy: copies the input files listed in a card's brief into the card's work tree.
+# Run with the card id; it first waits for the work tree to exist.
+# Without it, a worker can miss files that are not stored in git.
+main() {
+  cd /opt/mdaai/hq || exit 1
+  ID=${1:?id}
+  MAX=${2:-10800}
+  W=/opt/mdaai/work/worktrees/$ID
+  S=state/jobs/prompts/src/$ID.md
+  grep -qE '^INPUTS ' "$S" 2>/dev/null || exit 0
+  t=0
+  until [ -e "$W/.git" ] || [ "$t" -ge "$MAX" ]; do
+    sleep 10
+    t=$((t + 10))
+  done
+  [ -e "$W/.git" ] || {
+    echo "INPUTS-FAILED $ID: no worktree after ${MAX}s"; exit 1
+  }
+  X=$(git -C "$W" rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null)
+  [ -n "$X" ] && {
+    mkdir -p "$(dirname "$X")"
+    grep -qx '.card-inputs/' "$X" 2>/dev/null || echo '.card-inputs/' >>"$X"
+  }
+  grep -E '^INPUTS ' "$S" | sed 's/^INPUTS //' | while IFS= read -r l; do
+    s=${l%% -> *}
+    d=${l##* -> }
+    case "$d" in /* | *..*)
+      echo "INPUTS-REFUSED $d"; continue
+      ;;
+    esac
+    mkdir -p "$W/$(dirname "$d")" && cp -r "$s" "$W/$d" && echo "INPUTS-COPIED $d" || echo "INPUTS-FAILED $s"
+  done
+}
+main "$@"; exit $?

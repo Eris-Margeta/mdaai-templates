@@ -1,0 +1,7 @@
+# Switches of the queue in ops/slurm. 1 = on, 0 = off. Each program reads only its own line.
+# features  the tools a green check proved (bin/main-ops/machines-ready --features) become features of the queue
+# sizes     a job with -m auto asks for what its class really used (ops/slurm/slurm-size)
+# alarm     bin/main-ops/idle-wait-alarm also watches the queue; set it to 1 once the queue runs
+features 0
+sizes 0
+alarm 0

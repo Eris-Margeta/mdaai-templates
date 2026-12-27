@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+# projects: builds an overview page of all projects and reports which ones run low on ready work.
+# Run by hand with "render" or "check".
+# Without it, a project can sit idle with nobody noticing that it needs new cards.
+"""Project projection and read-only refill helpers; MDAAI_ROOT selects state.
+
+Backlog lines core/ops map to core; side:NAME maps to project NAME. The event
+journal supplies transition times, never row contents. Missing times are shown
+as unrecorded. Cooldowns use the existing usage ledger (epoch seconds), pool
+history (epoch milliseconds), regulator (epoch seconds), and pool health DB.
+"""
+
+import argparse
+from contextlib import closing
+import csv
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+
+BIN = Path(__file__).resolve().parent
+LOCAL_TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+
+
+def root_path():
+    return Path(os.environ.get("MDAAI_ROOT", BIN.parent)).resolve()
+
+
+def stamp(value):
+    result = datetime.fromisoformat(value)
+    if result.tzinfo is None:
+        raise ValueError("timestamp must include timezone")
+    return result
+
+
+def read_json(path, default=None):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def mode(root, project, *args):
+    result = subprocess.run(
+        [str(BIN / "mode"), project, *args],
+        env=dict(os.environ, MDAAI_ROOT=str(root)),
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    if result.returncode:
+        raise ValueError("mode resolution failed for " + project)
+    return result.stdout.strip()
+
+
+def transitions(root):
+    path = root / "state/backlog/events.tsv"
+    states, since, landed = {}, {}, {}
+    if path.exists():
+        with path.open(newline="") as stream:
+            reader = csv.DictReader(stream, delimiter="\t")
+            if reader.fieldnames != ["time", "verb", "id", "data"]:
+                raise ValueError("invalid backlog event header")
+            for event in reader:
+                data = json.loads(event["data"])
+                row = data.get("row")
+                if row is None:
+                    continue
+                key, state = event["id"], row["state"]
+                when = stamp(event["time"])
+                if states.get(key) != state:
+                    since[key] = when
+                    if state == "landed":
+                        landed[key] = when
+                    states[key] = state
+    return states, since, landed
+
+
+def snapshot(root, now):
+    projects = read_json(root / "state/projects/PROJECTS.json")
+    if not isinstance(projects, list) or not projects:
+        raise ValueError("expected a nonempty project list")
+    ids = [p["id"] for p in projects]
+    if len(set(ids)) != len(ids) or any(not re.fullmatch(r"[a-z0-9-]+", p) for p in ids):
+        raise ValueError("invalid or duplicate project id")
+    projects = sorted(projects, key=lambda p: (p.get("prio", 0), p["id"]))
+    summaries = {}
+    for project in projects:
+        fields = dict(field.split("=", 1) for field in mode(root, project["id"]).split())
+        summaries[project["id"]] = dict(
+            project=project,
+            mode=fields["MODE"],
+            providers=fields["PROVIDERS"].split(","),
+            paid=fields["PAID"],
+            inflight=0,
+            ready=[],
+            landed=0,
+        )
+    blockers = []
+    if not (BIN / "backlog").is_file():
+        return summaries, blockers, "none"
+    backlog = SimpleNamespace(**runpy.run_path(str(BIN / "backlog")))
+    rows = backlog.read_rows(root / "state/backlog/BACKLOG.tsv")
+    states, since, landed = transitions(root)
+    for row in sorted(rows.values(), key=backlog.order):
+        line = row["line"]
+        project = {"core": "core", "ops": "core"}.get(line, line.removeprefix("side:"))
+        if project not in summaries:
+            raise ValueError("unknown backlog project: " + project)
+        summary = summaries[project]
+        summary["inflight"] += row["state"] in backlog.ACTIVE
+        if backlog.ready(row, rows):
+            summary["ready"].append(row)
+        when = landed.get(row["id"])
+        if (
+            row["state"] in backlog.DONE
+            and when is not None
+            and 0 <= now.timestamp() - when.timestamp() <= 86400
+        ):
+            summary["landed"] += 1
+        if re.fullmatch(r"held\(owner:Q[0-9]+\)", row["state"]):
+            when = since.get(row["id"]) if states.get(row["id"]) == row["state"] else None
+            age = f"{max(0, int((now - when).total_seconds() // 3600))}h" if when else "unrecorded"
+            blockers.append((when, project, row, age))
+    blockers.sort(key=lambda b: (b[0] is None, b[0] or now, b[1], b[2]["id"]))
+    return summaries, blockers, "BACKLOG.tsv"
+
+
+def cell(value):
+    return (
+        str(value)
+        .replace("&", "&amp;")
+        .replace("|", "&#124;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\n", " ")
+        .replace("\r", " ")
+    )
+
+
+def render(root, now=None):
+    now = now or datetime.now(LOCAL_TZ)
+    summaries, blockers, source = snapshot(root, now)
+    lines = [
+        f"GENERATED {now.astimezone(LOCAL_TZ).isoformat(timespec='seconds')} DO NOT EDIT",
+        "",
+        "# Projects",
+        f"backlog={source}",
+        "",
+        "## Owner blockers",
+        "",
+    ]
+    for _, project, row, age in blockers:
+        lines.append(
+            f"- {project}: {cell(row['id'])} {cell(row['state'])} age={age} — {cell(row['goal'])}"
+        )
+    if not blockers:
+        lines.append("None.")
+    lines += [
+        "",
+        "## Projects",
+        "",
+        "| Project | Mode | In-flight | Ready | Landed in 24 h | Next row |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for project, summary in summaries.items():
+        ready = summary["ready"]
+        next_row = f"{ready[0]['id']}: {ready[0]['goal']}" if ready else "none"
+        lines.append(
+            "| "
+            + " | ".join(
+                map(
+                    cell,
+                    (
+                        project,
+                        summary["mode"],
+                        summary["inflight"],
+                        len(ready),
+                        summary["landed"],
+                        next_row,
+                    ),
+                )
+            )
+            + " |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def atomic_write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".PROJECTS-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), 0o644)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def check(root, now=None):
+    now = now or datetime.now(LOCAL_TZ)
+    path = root / "state/PROJECTS.md"
+    content = path.read_text()
+    header, _, body = content.partition("\n")
+    match = re.fullmatch(r"GENERATED (\S+) DO NOT EDIT", header)
+    if not match:
+        raise ValueError("invalid generated header")
+    generated = stamp(match[1])
+    if generated.utcoffset() != generated.astimezone(LOCAL_TZ).utcoffset():
+        raise ValueError("generated date must use local time")
+    if (
+        not 0 <= (now - generated).total_seconds() <= 1800
+        or now.timestamp() - path.stat().st_mtime > 1800
+    ):
+        raise ValueError("PROJECTS.md is older than 30 minutes or future-dated")
+    if "?" in content:
+        raise ValueError("PROJECTS.md contains a question mark")
+    if body != render(root, now).partition("\n")[2]:
+        raise ValueError("PROJECTS.md differs from fresh render")
+
+
+def paused_providers(root, now):
+    paused = set()
+    for relative, query, args in (
+        (
+            "state/usage/ledger.sqlite",
+            "SELECT name FROM providers WHERE paused_until > ?",
+            (now.timestamp(),),
+        ),
+        ("state/pool/health.sqlite3", "SELECT provider FROM providers WHERE paused != 0", ()),
+    ):
+        path = root / relative
+        if path.exists():
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                paused.update(row[0] for row in db.execute(query, args))
+    return paused
+
+
+def all_free_cooling(root, project, summary, now):
+    paused = paused_providers(root, now)
+    pool = read_json(root / "state/openlane/pool.json", {})
+    cool = read_json(root / "state/openlane/regulator.json", {}).get("cool", {})
+    candidates = []
+    if "freepool" in summary["providers"]:
+        candidates += [
+            key for key in pool if key.startswith(("freepool/", "freepool2/"))
+        ] or ["freepool/auto"]
+    if "openlane" in summary["providers"]:
+        candidates += json.loads(mode(root, project, "--models"))
+    for model in candidates:
+        provider = model.split("/", 1)[0]
+        if provider == "freepool2":
+            provider = "freepool"
+        names = {provider}
+        if provider == "openlane":
+            names.update(("openlane-zen", "openlane-zen-free"))
+        if (names | {name + "|" + model for name in names}) & paused:
+            continue
+        if (
+            max(pool.get(model, {}).get("cool_until", 0) / 1000, cool.get(model, 0))
+            > now.timestamp()
+        ):
+            continue
+        return False
+    return True
+
+
+def refill(root):
+    now = datetime.now(LOCAL_TZ)
+    summaries, _, _ = snapshot(root, now)
+    lines = []
+    for project, summary in summaries.items():
+        if summary["mode"] != "FREE":
+            continue
+        if summary["paid"] != "0":
+            raise ValueError("FREE mode must not permit paid providers")
+        if all_free_cooling(root, project, summary, now):
+            lines.append(f"IDLE {project}")
+        elif len(summary["ready"]) < 3:
+            lines.append(f"NEED-CARDS {project} {3 - len(summary['ready'])}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("render", "check"))
+    args = parser.parse_args()
+    root = root_path()
+    if args.action == "render":
+        content = render(root)
+        if "?" in content:
+            raise ValueError("project projection contains a question mark")
+        atomic_write(root / "state/PROJECTS.md", content)
+    else:
+        check(root)
+
+
+def cli(action):
+    os.umask(0o022)
+    try:
+        action()
+        return 0
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+    ) as error:
+        print(f"projects: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli(main))

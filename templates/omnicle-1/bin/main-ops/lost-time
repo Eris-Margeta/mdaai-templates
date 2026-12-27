@@ -1,0 +1,1624 @@
+#!/usr/bin/env python3
+# lost-time: Every minute between a card being cut and merged, by cause, with the cure and its measure.
+"""lost-time: every minute between card cut and merged, by cause, with the cure and its measured gain.
+
+  lost-time [--since "YYYY-MM-DD[ HH:MM]"]   the table on the screen; default: today, before 12:00 since yesterday 00:00
+  lost-time --since ... --write              also state/main/LOST-MINUTES.tsv (the lines written by hand stay, marked, never
+                                             summed; the old file is kept once) and state/out/lost-time/OWNER.md,
+                                             cards.tsv, gains.tsv, hours.tsv
+  lost-time --card <ID>                      the timeline of one card, to check it by hand
+  lost-time --steps <YYYY-MM-DD>             state/out/flow/steps-<day>.tsv for the cards merged that day, one line per step
+                                             (card, step, machine, start, end, cause; seconds since 1970): the shape
+                                             `samplert record` takes. Files older than 14 days go.
+
+Rules: every second of a card has exactly one segment. Work, judging, checking and landing go before waiting, so a wait that
+runs beside real work is not lost, and two waits at once count once. A gap no source explains is "unexplained" and is summed.
+A source that cannot be read is named on the page. All sources are only read. Card times come from bin/main-ops/flow-number.
+CURES and EVENTS below are the only hand-kept facts: add a line when a cure is landed or a known standstill is found.
+A line of CURES: (cause, projects or None for all, the cure in plain words, "card:<ID>" or "at:<local time>" or "", brief).
+A line of EVENTS: (project, from, to, cause, source, card or None for all). CHANGE: the time of your first cure; empty = no
+table of before and after.
+Test hooks: those of flow-number (FLOW_ROOT, FLOW_NOW, FLOW_BIRTHS, FLOW_SAMPLERT), LOST_OUT."""
+
+import collections
+import concurrent.futures
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import statistics
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve()
+_l = importlib.machinery.SourceFileLoader("flow_number", str(HERE.parent / "flow-number"))
+_l_spec = importlib.util.spec_from_loader("flow_number", _l)
+flow = importlib.util.module_from_spec(_l_spec)
+sys.dont_write_bytecode = True
+_l.exec_module(flow)
+flow_write, flow.write = (
+    flow.write,
+    lambda *a: None,
+)
+
+ROOT, NOW, DAY = flow.ROOT, flow.NOW, flow.DAY
+OUT = Path(os.environ.get("LOST_OUT") or ROOT / "state/out/lost-time")
+HAND_FILE = ROOT / "state/main/LOST-MINUTES.tsv"
+READ_BUDGET = (
+    25
+)
+MIN_CARDS = 5
+STEP_GAP = 6 * 60
+
+CAUSES = {
+    "no_place": "finished work or a worker waited for a free place on a test machine or for a free worker",
+    "agent_place": "a card waited because all agent places were taken",
+    "dropped": "a start was refused because all places were taken, and the card was then forgotten",
+    "need_met": "a card was held for another one that had long been merged",
+    "no_judge": "finished work lay there and no judge had been started",
+    "delete_first": "a finished check cleaned up old files before it reported its result",
+    "red_repeat": "a group check failed through no fault of these cards, and all of them had to go again",
+    "group_line": "finished cards waited for the next group check to begin",
+    "group_wait": "a card that was through waited for the judges of the others in its group",
+    "group_merge": "the whole group of a card was judged good, and the merge of the group had not begun",
+    "queue_land": "a merge waited behind another merge",
+    "folder": "the limit on work folders was reached",
+    "disk": "the disks of the main server were at their limit",
+    "stopped": "a card stopped with a question or a fault, and nobody picked it up at once",
+    "hand_merge": "a card that was through waited for me to merge it by hand",
+    "no_repair": "a card sent back waited for its repair to begin",
+    "brief_fault": "a card was refused because its order was written wrongly",
+    "file_claim": "a card waited for files another card was working on",
+    "start_late": "a card was ready, there was room, and nobody started it",
+    "dead_mark": "marks of merges that had ended days before blocked every merge",
+    "main_mistake": "my own mistake",
+    "step_gap": "small gaps between two steps, because the landing program looks only every five minutes",
+    "unexplained": "no log explains it",
+}
+WORK = ("work", "finish", "judge", "check", "landing")
+PLAN = ("waits_need",)
+
+CURES = []
+EVENTS = []
+STANDSTILL = (
+    "group_line",
+    "group_wait",
+    "group_merge",
+    "queue_land",
+    "hand_merge",
+    "step_gap",
+    "unexplained",
+)
+IDLE_WHY = "machine idle while work waited"
+missing = []
+estimated = collections.Counter()
+
+
+def at(text):
+    for form in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(text, form))
+        except ValueError:
+            pass
+    raise SystemExit("lost-time: no date: %r (use YYYY-MM-DD HH:MM)" % text)
+
+
+def utc(text):
+    import calendar
+
+    try:
+        return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def source(path):
+    text = flow.read(ROOT / path)
+    if text is None:
+        missing.append(str(path))
+        return ""
+    return text
+
+
+def union(spans):
+    out = []
+    for a, b in sorted(s for s in spans if s[1] > s[0]):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [tuple(s) for s in out]
+
+
+def clip(spans, lo, hi):
+    return [(max(a, lo), min(b, hi)) for a, b in spans if min(b, hi) > max(a, lo)]
+
+
+def overlap(one, two):
+    return union([(max(a, c), min(b, d)) for a, b in one for c, d in two if min(b, d) > max(a, c)])
+
+
+def size(spans):
+    return sum(b - a for a, b in spans)
+
+
+
+
+PARTS = re.compile(r"(-(R|AF|ACI|AC|AJ)?\d+)*$")
+
+
+def core(cid):
+    return re.sub(r"-R\d+$", "", re.sub(r"^[A-Z]\d{4}-", "", cid))
+
+
+def owner_of(cid, cores):
+    name, day = re.sub(r"^[A-Z]\d{4}-", "", cid), cid[1:5]
+    while name:
+        if name in cores:
+            return cores[name].get(day) or cores[name][max(cores[name])]
+        if "-" not in name:
+            return None
+        name = name.rsplit("-", 1)[0]
+    return None
+
+
+def days_ids(lo):
+    return {
+        time.strftime("%m%d", time.localtime(lo + i * DAY))
+        for i in range(int((NOW - lo) / DAY) + 2)
+    }
+
+
+DUR = re.compile(r"(?:(\d+)h )?(?:(\d+)m(?:in)? )?([\d.]+)s$")
+
+
+def seconds(text):
+    m = DUR.match(text.strip())
+    return int(m[1] or 0) * 3600 + int(m[2] or 0) * 60 + float(m[3]) if m else 0
+
+
+def scan_log(path):
+    try:
+        with open(path, errors="replace") as f:
+            t = f.read(3_000_000)
+    except OSError:
+        return None
+    waits = sum(
+        int(x)
+        for x in re.findall(r"^(?:shopapp|fair)-yield: \S+ (?:starting|starts) after (\d+)s", t, re.M)
+    )
+    waits += sum(int(x) for x in re.findall(r"^(?:shopapp|fair)-yield: \S+ waited (\d+)s", t, re.M))
+    mac = len(re.findall(r"^mac-slot: \S+ waiting, \d+ queued ahead", t, re.M))
+    waits += max(0, 300 * mac - 150)
+    work = sum(
+        seconds(x)
+        for x in re.findall(
+            r"^\s*Finished `[^`]+` profile \[[^\]]*\] target\(s\) in (.+)$", t, re.M
+        )
+    )
+    work += sum(float(x) for x in re.findall(r"^test result: .*finished in ([\d.]+)s", t, re.M))
+    work += sum(float(x) for x in re.findall(r"^\s*Summary \[\s*([\d.]+)s\]", t, re.M))
+    waited = int(bool(re.search(r"^(?:remote-run|shopapp-remote-test): waits", t, re.M)))
+    slot = re.findall(r"^(remote-run|shopapp-remote-test): (\S+) slot (\d)", t, re.M)
+    slot = "-".join(slot[-1]) if slot else "0"
+    m = re.search(r"^remote-run: .* log \S*/(\S+\.log)", t, re.M)
+    return [waits, round(work, 1), waited, slot, m.group(1) if m else "-"]
+
+
+def place_logs(lo):
+    days = days_ids(lo)
+    found = []
+    for folder, form in (
+        ("state/out", re.compile(r"bg-([A-Z](\d{4})-.+)\.log$")),
+        (
+            "state/out/remote-run",
+            re.compile(r"smpl-([A-Z](\d{4})-.+)-[0-9a-f]{8}-\d{8}-\d{6}-\d+-\d+\.log$"),
+        ),
+    ):
+        try:
+            names = [e.name for e in os.scandir(ROOT / folder)]
+        except OSError:
+            missing.append(folder)
+            continue
+        for n in names:
+            m = form.match(n)
+            if m and m.group(2) in days:
+                found.append((str(ROOT / folder / n), m.group(1), folder.endswith("remote-run")))
+    cache_file, cache = OUT / "logs.tsv", {}
+    for line in (flow.read(cache_file) or "").splitlines():
+        f = line.split("\t")
+        if len(f) == 9:
+            cache[f[0]] = f
+    stats = {}
+    with concurrent.futures.ThreadPoolExecutor(24) as pool:
+        for (p, _, _), s in zip(found, pool.map(lambda x: _stat(x[0]), found)):
+            if s and s.st_mtime >= lo:
+                stats[p] = s
+        todo = [
+            p
+            for p, s in stats.items()
+            if p not in cache or cache[p][1:3] != ["%d" % s.st_mtime, str(s.st_size)]
+        ]
+        born = flow.births(todo)
+        stop, done = time.time() + READ_BUDGET, 0
+
+        def one(p):
+            return scan_log(p) if time.time() < stop else None
+
+        for p, r in zip(todo, pool.map(one, todo)):
+            if r is None or p not in born:
+                continue
+            done += 1
+            s = stats[p]
+            cache[p] = [p, "%d" % s.st_mtime, str(s.st_size), "%d" % born[p], *map(str, r)]
+    if len(todo) > done:
+        missing.append(
+            "%d of %d logs of the cards' own checks (not read in time, the next run reads them)"
+            % (len(todo) - done, len(stats))
+        )
+    if todo and OUT.is_dir():
+        flow_write(
+            cache_file,
+            "".join("\t".join(r) + "\n" for r in cache.values() if int(r[1]) > NOW - 4 * DAY),
+        )
+    rows = []
+    for p, cid, smpl in found:
+        if p in cache and p in stats:
+            _, end, _, start, waits, work, waited, slot, ref = cache[p]
+            rows.append(
+                (
+                    p,
+                    cid,
+                    smpl,
+                    int(start),
+                    int(end),
+                    float(waits),
+                    float(work),
+                    waited == "1",
+                    slot,
+                    ref,
+                )
+            )
+    freed = collections.defaultdict(list)
+    for p, _, smpl, _, end, _, _, _, slot, _ in rows:
+        if slot != "0" and (smpl or slot.startswith("shopapp-")):
+            freed[slot].append(end)
+    blocked = bg_waits(lo)
+    if os.environ.get("LOST_DEBUG"):
+        print(
+            "smpl raw",
+            sum(
+                (
+                    (e - s)
+                    if sl == "0"
+                    else max([x for x in freed[sl] if s < x < e - max(w, 5)], default=s) - s
+                )
+                for _, _, o, s, e, _, w, wa, sl, _ in rows
+                if o and wa
+            )
+            / 60,
+            file=sys.stderr,
+        )
+    named = {r[9] for r in rows if not r[2]}
+    out = collections.defaultdict(list)
+    for p, cid, smpl, start, end, waits, work, waited, slot, _ in rows:
+        if smpl and os.path.basename(p) in named:
+            continue
+        length = waits
+        if waited:
+            if slot == "0":
+                length = end - start
+            else:
+                begun = max(
+                    [e for e in freed[slot] if start < e < end - max(work, 5)], default=start
+                )
+                length = max(length, begun - start)
+            estimated["runs"] += 1
+        if length < 30:
+            continue
+        span = [(start, min(end, start + length))]
+        if cid in blocked:
+            span = overlap(
+                span, union(blocked[cid])
+            )
+        out[cid] += span
+    return out
+
+
+def warm(paths):
+    with concurrent.futures.ThreadPoolExecutor(32) as pool:
+        for _ in pool.map(_stat, paths):
+            pass
+
+
+def step(name, began=[time.time()]):
+    if os.environ.get("LOST_DEBUG"):
+        print("%6.1f s  %s" % (time.time() - began[0], name), file=sys.stderr)
+
+
+def _stat(p):
+    try:
+        return os.stat(p)
+    except OSError:
+        return None
+
+
+def bg_waits(lo):
+    out = collections.defaultdict(list)
+    first = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(lo))
+    for line in source(".htim/steps.tsv").splitlines():
+        if line < first or "bg wait " not in line:
+            continue
+        f = line.split("\t")
+        end = utc(f[0])
+        if end and len(f) > 4:
+            for cid in re.findall(r"bg wait ([A-Z]\d{4}-\S+)", f[3]):
+                out[cid].append((end - float(f[4]), end))
+    return out
+
+
+def land_units(lo):
+    days = days_ids(lo)
+    out, logs = collections.defaultdict(list), []
+    try:
+        names = [e.name for e in os.scandir(ROOT / "state/out")]
+    except OSError:
+        missing.append("state/out (merge jobs)")
+        return out
+    for n in names:
+        m = re.match(r"bg-land-([A-Z](\d{4})-.+)-(\d{10})\.log$", n)
+        if m and m.group(2) in days and int(m.group(3)) >= lo:
+            logs.append((m.group(1), int(m.group(3)), str(ROOT / "state/out" / n)))
+    for cid, start, p in logs:
+        end, t = flow.mtime(p), flow.read(p) or ""
+        out[cid].append((start, end or start, "BUSY " in t, bool(re.search(r"(?m)^LANDED ", t))))
+    return out
+
+
+def feeder(lo):
+    starts, refused, samples, needs = {}, collections.defaultdict(list), [], {}
+    folder = ROOT / "state/out/feed-run"
+    for name in ("feed.add", "feed.tsv"):
+        for line in (flow.read(folder / name) or "").splitlines():
+            f = line.split("\t")
+            if len(f) > 2 and not line.startswith("#"):
+                needs[f[0]] = [n.strip() for n in f[2].split(",") if n.strip() not in ("", "-")]
+    if not needs:
+        missing.append("state/out/feed-run/feed.tsv")
+    logs = [
+        ROOT / "state/out" / ("bg-FEED%d%s.log" % (i, s))
+        for i in range(1, 40)
+        for s in ("", "-feeder")
+    ]
+    logs = [str(p) for p in logs if p.exists()]
+    born = flow.births(logs)
+    if not logs:
+        missing.append("state/out/bg-FEED*.log")
+    for p in logs:
+        t = born.get(p)
+        if not t or t < lo:
+            continue
+        for line in (flow.read(p) or "").splitlines():
+            m = re.match(r"(\d\d):(\d\d) workers (\d+) disk ([\d.]+)", line)
+            if m:
+                t = clock(t, int(m[1]), int(m[2]))
+                samples.append((t, int(m[3]), float(m[4])))
+                continue
+            m = re.match(r"(\S+) (LAUNCHED|REFUSED) ?(.*)", line)
+            if m and m[2] == "LAUNCHED":
+                starts[m[1]] = t
+            elif m:
+                refused[m[1]].append((t, m[3]))
+    base = lo
+    for name in ("feed.done.before", "feed.done"):
+        t = None
+        for line in (flow.read(folder / name) or "").splitlines():
+            f = line.split("\t")
+            m = re.match(r"(\d\d):(\d\d)$", f[1]) if len(f) > 2 else None
+            if not m:
+                continue
+            b = flow.births([str(folder / name)]).get(str(folder / name)) if t is None else t
+            if t is None:
+                day = time.localtime(b or base)
+                t = time.mktime((day.tm_year, day.tm_mon, day.tm_mday, 0, 0, 0, 0, 0, -1))
+            t = clock(t, int(m[1]), int(m[2]))
+            if f[2].startswith("LAUNCHED"):
+                starts[f[0]] = t
+            elif not any(abs(t - x) < 900 for x, _ in refused[f[0]]):
+                refused[f[0]].append((t, f[2]))
+    return starts, refused, sorted(samples), needs
+
+
+def clock(after, hour, minute):
+    d = time.localtime(after)
+    t = time.mktime((d.tm_year, d.tm_mon, d.tm_mday, hour, minute, 0, 0, 0, -1))
+    return t + DAY if t < after - 12 * 3600 else t
+
+
+def refusal(text):
+    if re.search(r"has \d+ worktrees|ap \d+\)\. Reap|^tree .*\(\d+h\) /opt/mdaai/work/worktrees/", text):
+        return "folder"
+    if re.search(r"running \d+ >= cap|claude total \d+ >=|WHY:LOAD", text):
+        return "dropped"
+    if "WAIT overlap" in text:
+        return "file_claim"
+    return "brief_fault"
+
+
+def episodes(lo):
+    out = collections.defaultdict(list)
+    first = time.strftime("%Y-%m-%d", time.localtime(lo))
+    for line in source("state/out/autoland.tsv").splitlines():
+        f = line.split("\t")
+        if len(f) < 7 or line.startswith("#") or f[3] < first:
+            continue
+        try:
+            out[f[0]].append((at(f[2]), at(f[3]), f[5], tuple(f[6].split(">"))))
+        except SystemExit:
+            continue
+    return out
+
+
+def inbox(lo):
+    claims, full, results = collections.defaultdict(list), set(), collections.defaultdict(list)
+    first = time.strftime("%Y-%m-%d", time.localtime(lo))
+    for line in source("state/inbox/inbox.tsv").splitlines():
+        if line < first:
+            continue
+        f = line.split("\t")
+        if len(f) < 6:
+            continue
+        if (
+            f[1] in ("helper", "workers")
+            and f[3] in ("DID", "DIDNT", "WORKERSTOP", "STOP")
+            and re.match(r"[A-Z]\d{4}-", f[2])
+        ):
+            results[f[2]].append((at(f[0]), f[3], f[5]))
+        if "WHY:CLAIM WAIT overlap" in f[5]:
+            claims[f[2]].append(at(f[0]))
+        elif "PHASE guard" in f[5]:
+            full.add(f[2])
+    return claims, full, results
+
+
+
+
+class World:
+    def __init__(self, since):
+        self.since = since
+        lo = self.lo = since - 1.5 * DAY
+        flow.KEEP_DAYS = max(3, int((NOW - lo) / DAY) + 1)
+        for p in ("state/autoland", "state/autoland/archive", "state/autoland/batch"):
+            if not (ROOT / p).is_dir():
+                missing.append(p)
+        for p in (
+            "state/out/ci-local/summary.log",
+            "state/cards/LEDGER.tsv",
+            "state/main/live-repos.tsv",
+        ):
+            if flow.mtime(ROOT / p) is None:
+                missing.append(p)
+        days = days_ids(lo)
+        ids = {i for i, _ in flow.ledger() if i[1:5] in days}
+        for folder in ("state/autoland", "state/autoland/archive"):
+            if (ROOT / folder).is_dir():
+                ids |= {
+                    e.name.split(".")[0] for e in os.scandir(ROOT / folder) if e.name[1:5] in days
+                }
+                warm([e.path for e in os.scandir(ROOT / folder)])
+        step("lists")
+        warm(
+            [
+                flow.worker(i, s)
+                for i in ids
+                for s in (".brief.md", ".cutstep.txt", ".run.sh", ".err", ".result")
+            ]
+        )
+        step("files of %d cards" % len(ids))
+        self.known, merged, _ = flow.collect()
+        step("flow-number")
+        self.ci, self.batch = flow.checks(), flow.batches()
+        self.mins = check_lengths()
+        self.starts, self.refused, self.samples, self.needs = feeder(lo)
+        self.episodes, self.units = episodes(lo), land_units(lo)
+        self.claims, self.full, self.results = inbox(lo)
+        step("logs of the landing program")
+        waits = place_logs(lo)
+        step("logs of own checks")
+        self.limits = worker_limits()
+        self.cards = [c for c in merged if c["cut"] and c["merged"] >= lo]
+        for c in self.cards:
+            c["open"] = False
+        self.merge_time = {}
+        for c in merged:
+            for r in c["rounds"]:
+                self.merge_time[r] = c["merged"]
+            self.merge_time.setdefault(c["id"], c["merged"])
+        for line in (flow.read(flow.SAMPLERT + "/plan/STATUS.tsv") or "").splitlines():
+            f = line.split("\t")
+            if len(f) > 3 and f[1] == "done" and utc(f[3] + ":00"):
+                self.merge_time.setdefault(f[0], utc(f[3].rstrip("Z") + ":00"))
+        self.cards += self.open_cards(merged)
+        self.by_id = {r: c for c in self.cards for r in c["rounds"]}
+        cores = collections.defaultdict(dict)
+        for c in self.cards:
+            cores[core(c["id"])][c["id"][1:5]] = c
+            c["waits"], c["ends"] = [], []
+        self.loose = 0
+        for cid, spans in waits.items():
+            c = owner_of(cid, cores)
+            if c:
+                c["waits"] += spans
+            else:
+                self.loose += size(clip(union(spans), since, NOW))
+        for cid, rows in self.results.items():
+            c = owner_of(cid, cores)
+            if c and PARTS.fullmatch(re.sub(r"^[A-Z]\d{4}-", "", cid)[len(core(c["id"])) :]):
+                c["ends"] += [(t, kind, text, cid) for t, kind, text in rows]
+        for c in self.cards:
+            self.enrich(c)
+        self.busy_units = sorted(
+            (s, e, self.by_id[i]["project"], i)
+            for i, us in self.units.items()
+            if i in self.by_id
+            for s, e, _, _ in us
+        )
+        self.extlane = [
+            (c["start"], c["did"], c["project"])
+            for c in self.cards
+            if c["agent"] == "extlane" and c["start"]
+        ]
+        step("cards")
+        for c in self.cards:
+            c["segments"] = self.segments(c)
+
+    def open_cards(self, merged):
+        done = {r for c in merged for r in c["rounds"]}
+        rows, out = [], []
+        for line in (flow.read(ROOT / "state/cards/LEDGER.tsv") or "").splitlines():
+            f = line.split("\t")
+            if (
+                len(f) < 6
+                or not re.match(r"W\d{4}-", f[0])
+                or f[0] in done
+                or f[0] in flow.left_out
+                or flow.HELPER.search(f[0])
+            ):
+                continue
+            if f[1] in ("CUT", "LAUNCHED", "DID-UNLANDED", "LOST") or f[5] == "1":
+                rows.append(f[0])
+        stems = {}
+        for cid in rows:
+            stems.setdefault(re.sub(r"-R\d+$", "", cid), cid)
+        rounds = {s: [r for r in flow.rounds_of(c)] for s, c in stems.items()}
+        born = flow.births([p for rs in rounds.values() for r in rs for p in flow.brief_paths(r)])
+        for stem, rs in rounds.items():
+            cuts = [born[p] for r in rs for p in flow.brief_paths(r) if p in born]
+            if not cuts or min(cuts) < self.lo or any(r in done for r in rs):
+                continue
+            text = next((t for r in rs for t in map(flow.read, flow.brief_paths(r)) if t), "")
+            m = re.search(r"(?m)^REPO:\s*(\S+)", text)
+            j = None
+            for r in rs:
+                try:
+                    j = json.loads(flow.read(ROOT / "state/autoland" / (r + ".json")) or "")
+                except ValueError:
+                    continue
+            if j and j.get("did"):
+                j = dict(j, landed=NOW, ended=NOW, repo=j.get("repo") or (m and m.group(1)))
+                c = flow.auto_card(j, self.known, self.ci, self.batch)
+            else:
+                c = flow.hand_card(None, stem, "", NOW, str(ROOT), self.ci)
+                ends = [b for _, b in (flow.span(r) for r in rs) if b]
+                c["finished"] = min(ends) if ends else NOW
+            c.update(cut=min(cuts), merged=NOW, open=True, rounds=rs)
+            c["project"] = flow.project_of(m.group(1), self.known) if m else c.get("project")
+            out.append(c)
+        return out
+
+    def enrich(self, c):
+        ids = c["rounds"]
+        c["first_start"] = c.get("start")
+        brief = next((t for r in ids for t in map(flow.read, flow.brief_paths(r)) if t), "")
+        c["agent"] = (
+            "extlane" if re.search(r"(?mi)^(LANE|LAUNCH):?.*\b(extlane|gemini)", brief) else "claude"
+        )
+        c["project"] = c["project"] or "other"
+        end = c["merged"]
+        for project, a, _, _, _, card in EVENTS:
+            if card in ids:
+                c["cut"] = min(c["cut"], at(a))
+        cut = c["cut"]
+        ends = sorted(e for e in c["ends"] if cut - 60 <= e[0] <= end + 60)
+        mine = sorted({e[3] for e in ends} | set(ids))
+        files = {
+            r: [
+                f
+                for s in (".cutstep.txt", ".run.sh", ".err")
+                for f in [flow.worker(r, s)]
+                if os.path.exists(f)
+            ]
+            for r in mine
+        }
+        born = flow.births([f for fs in files.values() for f in fs])
+        works, judges, finish = [], [], []
+        for r in mine:
+            begins = {born[f] for f in files[r] if f in born} | {flow.span(r)[0] or 0}
+            begins = sorted(b for b in begins if cut - DAY <= b < end)
+            begins = [b for i, b in enumerate(begins) if not i or b - begins[i - 1] > 60]
+            over = [e[0] for e in ends if e[3] == r]
+            if r in self.starts and (not begins or any(e < begins[0] for e in over)):
+                begins.insert(0, self.starts[r])
+            for i, b in enumerate(begins):
+                after = [e for e in over if e > b]
+                result = flow.span(r)[1]
+                stop = (
+                    after[0]
+                    if after
+                    else result
+                    if result and result > b
+                    else end
+                    if c["open"]
+                    else None
+                )
+                if (
+                    stop and r[0] != "J" and result and b < result < stop
+                ):
+                    finish.append((result, min(stop, end)))
+                    stop = result
+                if stop:
+                    (judges if r[0] == "J" else works).append((b, min(stop, end)))
+        stops = [(e, text) for e, kind, text, r in ends if kind != "DID" and r[0] != "J"]
+        c["cut"] = min([cut] + [a for a, _ in works])
+        cut = c["cut"]
+        works.sort()
+        c["start"] = (
+            works[0][0] if works else c["start"] if c["start"] and cut <= c["start"] else None
+        )
+        eps = sorted(
+            {e for r in ids for e in self.episodes.get(r, []) if e[0] >= cut - 60 and e[0] <= end}
+        )
+        c["did"] = (
+            works[0][1] if works else min(max([e[0] for e in eps[:1]] or [c["finished"]]), end)
+        )
+        c["did"] = max(c["did"], c["start"] or cut)
+        c["stops"], c["finish"] = stops, union(finish)
+        c["episodes"] = eps
+        judges += c["judges"]
+        runs = list(c["runs"])
+        paths = [e[3] for e in eps]
+        seen_batches = []
+        for path in paths:
+            for step in path:
+                j, f = flow.JUDGE_STEP.search(step), flow.FIX_STEP.search(step)
+                a, b = flow.span((j or f).group(1)) if (j or f) else (None, None)
+                if a and (b or c["open"]):
+                    (judges if j else works).append((a, b if b and b > a else end))
+        for b in self.batch.values():
+            for r in b.get("runs") or []:
+                if any(i in (r.get("set") or []) for i in ids):
+                    runs += self.ci.get(r.get("job"), [])
+                    seen_batches.append((b, r))
+        c["work"], c["judges"], c["runs"] = union(works), union(judges), sorted(set(runs))
+        c["judge_ends"] = sorted(b for _, b in c["judges"])
+        c["groups"] = seen_batches
+        c["units"] = sorted(u for r in ids for u in self.units.get(r, []))
+        text = " ".join(">".join(p) for p in paths)
+        c["path"] = text
+
+    def guilty(self, c, end):
+        later = [r[0] for r in c["runs"] if r[0] > end]
+        stop = min(later) if later else c["merged"]
+        return any(end - 60 <= a <= stop for a, _ in c["work"])
+
+    def layers(self, c):
+        end, did = c["merged"], c["did"]
+        start = c["start"] or did
+        waits = clip(union(c["waits"]), start, end)
+        works = union([(start, did)] + c["work"]) if c["start"] or c["work"] else []
+        check, red, place, delete, line, land = [], [], [], [], [], []
+        for queued, begins, stop, verdict in c["runs"]:
+            if stop <= did or stop > end + 60:
+                continue
+            length = self.mins.get((stop, verdict))
+            first = min(queued, stop - length[0]) if length else queued
+            place.append((first, first + (begins - queued)))
+            body = (first + (begins - queued), stop)
+            again = max(0, (body[1] - body[0]) - (stop - begins)) if length and length[1] else 0
+            if verdict != "GREEN" and not self.guilty(c, stop):
+                red.append(body)
+            else:
+                check.append((body[0], stop - again))
+                red.append((stop - again, stop))
+        for b, r in c["groups"]:
+            ended = flow.mtime(ROOT / "state/out" / ("bg-%s.log" % r.get("job")))
+            for _, _, stop, _ in self.ci.get(r.get("job"), []):
+                if ended and 30 < ended - stop < 7200:
+                    delete.append((stop, ended))
+        for a, b, busy, _ in c["units"]:
+            ahead = [
+                e
+                for s, e, p, i in self.busy_units
+                if p == c["project"] and i not in c["rounds"] and s < b and a < e < b
+            ]
+            free = max(ahead) if busy and ahead else a
+            line.append((a, free))
+            land.append((free, b))
+        busy_agent = union(works + c["finish"] + c["judges"])
+        waiting = overlap(waits, busy_agent)
+        return [
+            ("agent-wait", waiting),
+            ("work", works),
+            ("finish", c["finish"]),
+            ("judge", c["judges"]),
+            ("check", check),
+            ("landing", land),
+            ("no_place", place),
+            ("red_repeat", red),
+            ("delete_first", delete),
+            ("queue_land", line),
+        ], start
+
+    def segments(self, c):
+        cut, end = c["cut"], c["merged"]
+        layers, start = self.layers(c)
+        start = min(max(start, cut), end)
+        out = [(a, b, n) for a, b, n in self.before_start(c, cut, start)]
+        marks = sorted(
+            {start, end} | {t for _, sp in layers for s in sp for t in s if start < t < end}
+        )
+        body = []
+        for a, b in zip(marks, marks[1:]):
+            name = next((n for n, sp in layers if any(x <= a and b <= y for x, y in sp)), "")
+            name = "no_place" if name == "agent-wait" else name
+            if body and body[-1][2] == name:
+                body[-1] = (body[-1][0], b, name)
+            else:
+                body.append((a, b, name))
+        for i, (a, b, name) in enumerate(body):
+            if name:
+                out.append((a, b, name))
+            else:
+                out += self.gap(c, a, b, body[i + 1][2] if i + 1 < len(body) else "")
+        joined = []
+        for a, b, n in out:
+            if b <= a:
+                continue
+            if joined and joined[-1][2] == n and joined[-1][1] == a:
+                joined[-1] = (joined[-1][0], b, n)
+            else:
+                joined.append((a, b, n))
+        return joined
+
+    def events(self, c, a, b, name):
+        for project, x, y, cause, _, card in EVENTS:
+            if card not in c["rounds"] if card else name not in STANDSTILL:
+                continue
+            x, y = at(x), at(y)
+            if project == c["project"] and x < b and y > a:
+                return [
+                    s
+                    for s in (
+                        (a, max(a, x), name),
+                        (max(a, x), min(b, y), cause),
+                        (min(b, y), b, name),
+                    )
+                    if s[1] > s[0]
+                ]
+        return [(a, b, name)]
+
+    def before_start(self, c, cut, start):
+        if start <= cut:
+            return []
+        needs = [
+            n
+            for r in c["rounds"] + [re.sub(r"^W\d{4}-", "", c["id"])]
+            for n in self.needs.get(r, [])
+        ]
+        times = [
+            self.merge_time.get(n) or self.merge_time.get("W%s-%s" % (c["id"][1:5], n))
+            for n in needs
+        ]
+        out, t = [], cut
+        if needs:
+            met = min(max([x or start for x in times] + [cut]), start)
+            out.append((cut, met, "waits_need"))
+            t = met
+        stops = [
+            (x, refusal(why))
+            for r in c["rounds"] + [re.sub(r"^W\d{4}-", "", c["id"])]
+            for x, why in self.refused.get(r, [])
+        ]
+        stops += [(x, "file_claim") for r in c["rounds"] for x in self.claims.get(r, [])]
+        stops = sorted((max(x, t), n) for x, n in stops if x < start and x > cut - 60)
+        first = stops[0][0] if stops else start
+        for part in self.house(c, t, first, bool(needs)):
+            out += self.events(c, *part)
+        for i, (x, n) in enumerate(stops):
+            out.append((x, stops[i + 1][0] if i + 1 < len(stops) else start, n))
+        return [s for s in out if s[1] > s[0]]
+
+    def house(self, c, a, b, had_needs):
+        if b <= a:
+            return []
+        idle = "need_met" if had_needs else "start_late"
+        if c["agent"] == "extlane":
+            taken = overlap(
+                [(a, b)],
+                union([(x, y) for x, y, p in self.extlane if p == c["project"] and y <= b + 120]),
+            )
+            return paint(a, b, taken, "agent_place", idle)
+        if b - a <= STEP_GAP:
+            return [(a, b, "step_gap")]
+        full, disk = [], []
+        for i, (t, n, wait) in enumerate(self.samples):
+            stop = min(t + 600, self.samples[i + 1][0] if i + 1 < len(self.samples) else t + 600)
+            if wait > 85:
+                disk.append((t, stop))
+            elif n >= self.limits(t) - 1:
+                full.append((t, stop))
+        out = []
+        for x, y, n in paint(a, b, overlap([(a, b)], union(full)), "agent_place", idle):
+            out += (
+                paint(x, y, overlap([(x, y)], union(disk)), "disk", n) if n == idle else [(x, y, n)]
+            )
+        return out
+
+    def gap(self, c, a, b, following):
+        fails = [
+            (
+                max(e, a),
+                "dropped"
+                if end == "LAUNCHFAIL"
+                else "stopped",
+            )
+            for _, e, end, _ in c["episodes"]
+            if end in ("LAUNCHFAIL", "LANDFAIL", "FIXFAIL", "BAD2", "CIRED2", "NOWORKTREE")
+            and a - 90 <= e < b
+            and e < c["merged"] - 30
+        ]
+        if fails:
+            t, name = min(fails)
+            return (self.gap(c, a, t, "stopped") if t > a else []) + self.events(c, t, b, name)
+        halted = [x for x in c["stops"] if x[0] <= a + 90]
+        if (
+            halted
+            and halted[-1][0] >= max([s for s, _ in c["work"] if s < a], default=0)
+            and following != "judge"
+        ):
+            return self.events(c, a, b, "file_claim" if "WHY:CLAIM" in halted[-1][1] else "stopped")
+        if following in ("stopped", ""):
+            last = any(j <= a + 60 for j in c["judge_ends"])
+            following = "" if last or c["runs"] else "judge" if c["open"] else ""
+        if following == "judge":
+            name = "no_judge"
+        elif following == "work":
+            name = "no_repair"
+        elif following in ("check", "no_place", "red_repeat"):
+            name = "group_line"
+        else:
+            others = [
+                t
+                for g, r in c["groups"]
+                for i in r.get("set") or []
+                if i in self.by_id and i not in c["rounds"]
+                for t in self.by_id[i]["judge_ends"]
+                if a < t <= b
+            ]
+            if others:
+                stop = max(others)
+                return self.events(c, a, stop, "group_wait") + self.gap(c, stop, b, following)
+            through = any(j <= a + 60 for j in c["judge_ends"])
+            if through and (c["how"] == "hand" or c.get("main_merged")):
+                name = "hand_merge"
+            elif through and c["groups"] and "review-good" in c.get("record_path", ""):
+                name = "group_merge"
+            else:
+                name = "unexplained"
+        if b - a <= STEP_GAP:
+            return self.events(c, a, b, "step_gap" if name != "no_judge" else name)
+        return self.events(c, a, b, name)
+
+
+def paint(a, b, spans, name, rest):
+    out, t = [], a
+    for x, y in spans:
+        out += [(t, x, rest), (x, y, name)]
+        t = y
+    return [s for s in out + [(t, b, rest)] if s[1] > s[0]]
+
+
+def check_lengths():
+    out = {}
+    form = re.compile(
+        r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \S+ \S+ \S+ sha=\S+ (\S+) .*?([\d.]+)min(.*)"
+    )
+    for line in (flow.read(ROOT / "state/out/ci-local/summary.log") or "").splitlines():
+        m = form.match(line)
+        if m:
+            out[(at(m[1]), m[2])] = (float(m[3]) * 60, "timelimit_retry=" in m[4])
+    return out
+
+
+def worker_limits():
+    rows = []
+    for line in (flow.read(ROOT / "state/out/crunch-run/crunch.tsv") or "").splitlines():
+        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\t.*workers \d+ of (\d+)", line)
+        if m:
+            rows.append((at(m[1]), int(m[2])))
+    p = str(ROOT / "state/out/feed-run/feed.max")
+    t = flow.births([p]).get(p)
+    if t:
+        rows.append((t, int((flow.read(p) or "33").strip() or 33)))
+    rows.sort()
+    return lambda when: next((n for t, n in reversed(rows) if t <= when), 33)
+
+
+
+
+def totals(world):
+    out, whole = collections.defaultdict(lambda: collections.defaultdict(lambda: [0, 0])), 0
+    for c in world.cards:
+        mine = collections.Counter()
+        for a, b, n in c["segments"]:
+            s = min(b, NOW) - max(a, world.since)
+            if s > 0:
+                mine[n] += s
+                whole += s
+        for n, s in mine.items():
+            out[n][c["project"]][0] += s
+            out[n][c["project"]][1] += 1
+    return out, whole
+
+
+def cure_state(world, src):
+    if src.startswith("at:"):
+        t = at(src[3:])
+        return t, "since " + when(t)
+    if src.startswith("card:"):
+        cid = src[5:]
+        t = world.merge_time.get(cid)
+        if t:
+            return t, "since " + when(t)
+        if flow.mtime(flow.worker(cid, ".run.sh")):
+            return None, "being built"
+        return None, "ordered, not begun" if flow.mtime(
+            flow.worker(cid, ".brief.md")
+        ) else "not found"
+    return None, "MISSING"
+
+
+def when(t):
+    return time.strftime("%d.%m %H:%M", time.localtime(t))
+
+
+def anchors(c, cause):
+    if cause in (
+        "agent_place",
+        "need_met",
+        "folder",
+        "disk",
+        "start_late",
+        "brief_fault",
+        "main_mistake",
+    ):
+        return [c["cut"]]
+    done = [b for _, b in c["work"]]
+    if cause == "no_place":
+        out = [a for a, _ in c["work"] + c["judges"]] + [r[0] for r in c["runs"]]
+    elif cause == "red_repeat":
+        out = [r[0] for r in c["runs"]]
+    elif cause == "delete_first":
+        out = [r[2] for r in c["runs"]]
+    elif cause in ("group_line", "dead_mark"):
+        out = [r[0] for r in c["runs"]] + (c["judge_ends"] if cause == "dead_mark" else [])
+    elif cause in ("group_wait", "group_merge", "queue_land", "hand_merge", "no_repair"):
+        out = c["judge_ends"]
+    elif cause == "no_judge":
+        out = [a for a, _ in c["judges"]]
+    else:
+        out = done + c["judge_ends"]
+    return out
+
+
+def gains(world):
+    rows = []
+    for cause, projects, words, src, brief in CURES:
+        t, state = cure_state(world, src)
+        names = sorted(
+            {c["project"] for c in world.cards if projects is None or c["project"] in projects}
+        )
+        for p in names:
+            lanes = collections.defaultdict(lambda: ([], []))
+            for c in world.cards:
+                if c["project"] != p:
+                    continue
+                lane = "%s, merged by %s" % (
+                    c["agent"],
+                    "hand" if c["how"] == "hand" else "program",
+                )
+                came = anchors(c, cause)
+                for side in (0, 1):
+                    inside = (
+                        (lambda x: x < t)
+                        if t and not side
+                        else (lambda x: bool(t) and x >= t)
+                        if side
+                        else (lambda x: True)
+                    )
+                    waited = [b - a for a, b, n in c["segments"] if n == cause and inside(a)]
+                    times = len({x for x in came if inside(x)})
+                    if (
+                        times or waited
+                    ):
+                        lanes[lane][side].append(sum(waited) / max(1, times) / 60)
+            for lane, (old, new) in lanes.items():
+                if any(old + new):
+                    rows.append(
+                        dict(
+                            cause=cause,
+                            project=p,
+                            lane=lane,
+                            cure=words or brief,
+                            state=state,
+                            at=t,
+                            old=old,
+                            new=new,
+                        )
+                    )
+    return rows
+
+
+def verdict(old, new, t):
+    if t is None:
+        return "no cure in effect"
+    if len(new) < MIN_CARDS or len(old) < MIN_CARDS:
+        return "too few to say"
+    return "%+.0f min median" % (statistics.median(new) - statistics.median(old))
+
+
+def idle(world):
+    rows, out = collections.defaultdict(list), {}
+    first = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(world.since))
+    text = source(".htim/idle.tsv")
+    for line in text.splitlines():
+        f = line.split("\t")
+        if (
+            line >= first
+            and len(f) > 2
+            and f[1] in ("host-main", "host-b", "host-c", "main-mac", "build-mac")
+        ):
+            rows[f[1]].append((utc(f[0]), f[2]))
+    waiting = union(
+        (a, b)
+        for c in world.cards
+        for a, b, n in c["segments"]
+        if n in ("no_place", "agent_place", "group_line")
+    )
+    for name, r in rows.items():
+        r.sort()
+        r = [x for x in r if x[0]]
+        spans = [
+            (t, min(t + 1800, r[i + 1][0] if i + 1 < len(r) else NOW, NOW), s)
+            for i, (t, s) in enumerate(r)
+        ]
+        still = union((a, b) for a, b, s in spans if s in ("idle", "asleep"))
+        hot = (
+            overlap(still, waiting)
+            if name.startswith("host-")
+            else union((a, b) for a, b, s in spans if s == "idle")
+        )
+        out[name] = (size(hot), size(still) - size(hot), size(union((a, b) for a, b, _ in spans)))
+    return out
+
+
+def crew(world, lo, hi):
+    n = [w for t, w, _ in world.samples if lo <= t < hi]
+    return "%.0f" % statistics.median(n) if n else "?"
+
+
+def med(values):
+    a, b = flow.med_worst(values)
+    return "%s / %s" % (a, b)
+
+
+
+
+def hand_lines():
+    out = []
+    for line in (flow.read(HAND_FILE) or "").splitlines():
+        f = line.split("\t")
+        if line.startswith("#") or len(f) < 6 or (len(f) > 6 and f[6].startswith("measured")):
+            continue
+        out.append(f[:6])
+    return out
+
+
+def cure_words(world, cause, project):
+    out = []
+    for c, projects, words, src, brief in CURES:
+        if c == cause and (projects is None or project in projects or project is None):
+            _, state = cure_state(world, src)
+            out.append(
+                "%s (%s)" % (words, state) if words else "MISSING, brief %s.md is ready" % brief
+            )
+    return "; ".join(dict.fromkeys(out)) or "none needed or known"
+
+
+def lost_rows(sums):
+    rows = [(s, n, p, k) for n in CAUSES for p, (s, k) in sums.get(n, {}).items() if s >= 30]
+    return sorted(rows, reverse=True)
+
+
+def table(world, sums, whole, still):
+    lost = sum(s for s, *_ in lost_rows(sums))
+    lines = [
+        "window %s to %s, %d cards (%d not merged yet)"
+        % (
+            when(world.since),
+            when(NOW),
+            len(in_window(world)),
+            sum(c["open"] for c in in_window(world)),
+        )
+    ]
+    lines.append(
+        "card minutes %d, lost %d, unexplained %d"
+        % (whole / 60, lost / 60, sum(v[0] for v in sums.get("unexplained", {}).values()) / 60)
+    )
+    for n in list(WORK + PLAN) + sorted(
+        CAUSES, key=lambda n: -sum(v[0] for v in sums.get(n, {}).values())
+    ):
+        v = sums.get(n)
+        if v:
+            per = ", ".join(
+                "%s %d (%d)" % (p, s / 60, k)
+                for p, (s, k) in sorted(v.items(), key=lambda x: -x[1][0])
+            )
+            lines.append(
+                "%-13s %6d  %3d cards  %s"
+                % (n, sum(s for s, _ in v.values()) / 60, sum(k for _, k in v.values()), per)
+            )
+    for name, (hot, cold, seen) in sorted(still.items()):
+        lines.append(
+            "idle %-9s %4d min while work waited, %4d min without waiting work, %d min observed"
+            % (name, hot / 60, cold / 60, seen / 60)
+        )
+    lines += ["not read: " + m for m in missing]
+    return lines, lost
+
+
+def in_window(world):
+    return [c for c in world.cards if c["merged"] > world.since]
+
+
+def write_all(world, sums, whole, still, rows):
+    OUT.mkdir(parents=True, exist_ok=True)
+    day = time.strftime("%Y-%m-%d", time.localtime(world.since))
+    head = '# minutes lost by waiting, written whole by bin/main-ops/lost-time --write; lines with "by hand" were written by MAIN, are kept and never added to the measured ones: date\tminutes\tproject\twaited for\twhy it was needless\tguard\tkind\tcards'
+    lines = [head] + ["\t".join(f + ["by hand", "-"]) for f in hand_lines()]
+    for s, n, p, k in lost_rows(sums):
+        kind = "measured since " + when(world.since)
+        lines.append(
+            "\t".join(
+                [day, "%d" % (s / 60), p, CAUSES[n], n, cure_words(world, n, p), kind, str(k)]
+            )
+        )
+    for name, (hot, _, _) in sorted(still.items()):
+        if hot >= 60:
+            lines.append(
+                "\t".join(
+                    [
+                        day,
+                        "%d" % (hot / 60),
+                        name,
+                        IDLE_WHY,
+                        "machine minutes, not card minutes",
+                        "the capacity check every half hour",
+                        "measured machine",
+                        "-",
+                    ]
+                )
+            )
+    old = flow.read(HAND_FILE)
+    if old is not None:
+        flow_write(OUT / "LOST-MINUTES.before.tsv", old)
+    HAND_FILE.parent.mkdir(parents=True, exist_ok=True)
+    flow_write(HAND_FILE, "\n".join(lines) + "\n")
+    text = ["id\tproject\thow\topen\tcut\tmerged\ttotal_min\tsegments"]
+    for c in sorted(in_window(world), key=lambda c: c["merged"]):
+        text.append(
+            "\t".join(
+                [
+                    c["id"],
+                    c["project"],
+                    c["how"],
+                    str(int(c["open"])),
+                    when(c["cut"]),
+                    when(c["merged"]),
+                    "%.1f" % ((c["merged"] - c["cut"]) / 60),
+                    " ".join(
+                        "%s-%s:%s=%.1f" % (hm(a), hm(b), n, (b - a) / 60)
+                        for a, b, n in c["segments"]
+                    ),
+                ]
+            )
+        )
+    flow_write(OUT / "cards.tsv", "\n".join(text) + "\n")
+    text = [
+        "cause\tproject\tlane\tcure\tstate\tbefore_n\tbefore_median\tbefore_worst\tafter_n\tafter_median\tafter_worst\tgain\tworkers_before\tworkers_after"
+    ]
+    for r in rows:
+        a, b = flow.med_worst(r["old"]), flow.med_worst(r["new"])
+        text.append(
+            "\t".join(
+                [
+                    r["cause"],
+                    r["project"],
+                    r["lane"],
+                    r["cure"],
+                    r["state"],
+                    str(len(r["old"])),
+                    *a,
+                    str(len(r["new"])),
+                    *b,
+                    verdict(r["old"], r["new"], r["at"]),
+                    crew(world, world.lo, r["at"] or NOW),
+                    crew(world, r["at"], NOW) if r["at"] else "-",
+                ]
+            )
+        )
+    flow_write(OUT / "gains.tsv", "\n".join(text) + "\n")
+    text = ["project\tmerged_in_hour\tcards\tmedian\tworst"]
+    hours = collections.defaultdict(list)
+    for c in in_window(world):
+        if not c["open"]:
+            hours[(c["project"], int(c["merged"] // 3600) * 3600)].append(
+                (c["merged"] - c["cut"]) / 60
+            )
+    for (p, h), v in sorted(hours.items()):
+        text.append("\t".join([p, when(h), str(len(v)), *flow.med_worst(v)]))
+    flow_write(OUT / "hours.tsv", "\n".join(text) + "\n")
+    flow_write(OUT / "OWNER.md", owner(world, sums, whole, still, rows))
+
+
+def hm(t):
+    return time.strftime("%H:%M", time.localtime(t))
+
+
+LABEL = {
+    "no_place": "waiting for a place",
+    "agent_place": "waiting for a free agent",
+    "no_judge": "waiting for a judge",
+    "delete_first": "cleaning up before the result",
+    "red_repeat": "group checks repeated through no fault of the card",
+    "group_line": "waiting for the next group check",
+    "group_wait": "waiting for the others in the group",
+    "group_merge": "waiting for the merge of a good group",
+    "queue_land": "waiting behind another merge",
+    "hand_merge": "waiting for a merge by hand",
+    "dead_mark": "blocked by dead marks",
+    "start_late": "ready but not started",
+    "stopped": "stopped and not picked up",
+    "need_met": "held without a reason",
+    "dropped": "refused and forgotten",
+}
+CHANGE = ""
+
+
+def owner(world, sums, whole, still, rows):
+    lost = sum(s for s, *_ in lost_rows(sums))
+    cards = in_window(world)
+    hours = lambda s: "%d h" % round(s / 3600) if s >= 5400 else "%d min" % round(s / 60)
+    unexplained = sum(v[0] for v in sums.get("unexplained", {}).values())
+    out = ["# Lost time from %s to %s" % (when(world.since), when(NOW)), ""]
+    out.append(
+        "%d cards were under way. Together they took %s from order to merge, and %s of that was lost waiting (%d %%). The hours are added over all cards, so ten cards waiting one hour count as ten hours. %s of the lost time has no explanation in any log (%d %%)."
+        % (
+            len(cards),
+            hours(whole),
+            hours(lost),
+            100 * lost / whole if whole else 0,
+            hours(unexplained),
+            100 * unexplained / lost if lost else 0,
+        )
+    )
+    out += [
+        "",
+        "## Where it went, the largest first",
+        "",
+        "| Lost | Cards | Why | What cures it |",
+        "|---|---|---|---|",
+    ]
+    order = sorted(CAUSES, key=lambda n: -sum(v[0] for v in sums.get(n, {}).values()))
+    small = 0
+    for n in order:
+        v = sums.get(n)
+        total = sum(s for s, _ in v.values()) if v else 0
+        if n == "unexplained" or not total:
+            continue
+        if total < 0.015 * lost:
+            small += total
+            continue
+        top = max(v.items(), key=lambda x: x[1][0])
+        where = (
+            ", mostly %s" % top[0]
+            if len(v) > 1 and top[1][0] > total / 2
+            else ", only %s" % top[0]
+            if len(v) == 1
+            else ""
+        )
+        cure = (
+            cure_words(world, n, top[0])
+            .replace("MISSING, brief ", "none yet; an order is written (")
+            .replace(".md is ready", ")")
+        )
+        cure = re.sub(r" \(W\d{4}-\S+\)", "", cure)
+        out.append(
+            "| %s | %d | %s%s | %s |"
+            % (
+                hours(total),
+                sum(k for _, k in v.values()),
+                CAUSES[n][0].upper() + CAUSES[n][1:],
+                where,
+                cure,
+            )
+        )
+    if small:
+        out += ["", "All other causes together: %s." % hours(small)]
+    plan = sum(s for s, _ in sums.get("waits_need", {}).values())
+    if plan:
+        out += [
+            "",
+            "Not counted as lost: %s in which a card waited for another one it builds on."
+            % hours(plan),
+        ]
+    out += ["", "## Machines that stood still", ""]
+    names = {
+        "host-main": "Main server",
+        "host-b": "Second test machine",
+        "host-c": "Third test machine",
+        "main-mac": "Main Mac",
+        "build-mac": "Second Mac",
+    }
+    for name, (hot, cold, seen) in sorted(still.items(), key=lambda x: -x[1][0]):
+        if name.startswith("host-"):
+            out.append(
+                "- %s: %s idle while work was waiting, %s idle with nothing waiting."
+                % (names[name], hours(hot), hours(cold))
+            )
+        else:
+            out.append(
+                "- %s: %s idle although iPhone work was ready, %s without any iPhone work prepared."
+                % (names[name], hours(hot), hours(cold))
+            )
+    if not still:
+        out.append("- No measurement could be read.")
+    out += ["", "## Did the cures help", ""]
+    said, few, none, flat = [], 0, 0, 0
+    for r in rows:
+        v = verdict(r["old"], r["new"], r["at"])
+        if v == "too few to say":
+            few += 1
+        elif v == "no cure in effect":
+            none += 1
+        else:
+            (a, aw), (b, bw) = flow.med_worst(r["old"]), flow.med_worst(r["new"])
+            if a == b and abs(float(bw) - float(aw)) < 5:
+                flat += 1
+                continue
+            word = "better" if (float(b), float(bw)) < (float(a), float(aw)) else "worse"
+            said.append(
+                (
+                    abs(float(b) - float(a)),
+                    abs(float(bw) - float(aw)),
+                    "- %s, %s (cards %s): %s. Median %s min before (%d cards), %s min after (%d cards); slowest tenth %s and %s min. Cure: %s, %s."
+                    % (
+                        r["project"],
+                        LABEL.get(r["cause"], CAUSES[r["cause"]]),
+                        r["lane"].split(", ")[1],
+                        word,
+                        a,
+                        len(r["old"]),
+                        b,
+                        len(r["new"]),
+                        aw,
+                        bw,
+                        r["cure"],
+                        r["state"],
+                    ),
+                )
+            )
+    out += [s for *_, s in sorted(said, reverse=True)[:6]] or [
+        "- No cure has shown a change yet with five cards on both sides."
+    ]
+    if flat:
+        out.append(
+            "- For %d pairs of project and cure nothing changed; most of them had hardly any such wait before."
+            % flat
+        )
+    out.append(
+        "- For %d pairs of project and cure there are fewer than five cards on one side: too few to say."
+        % few
+    )
+    out.append("- For %d pairs the cure is not in effect yet." % none)
+    out.append(
+        "- Minutes are per time a card came to that point. Waits that still run count with their minutes so far."
+    )
+    if CHANGE:
+        out += [
+            "",
+            "## From order to merge, per project",
+            "",
+            "| Project | Merged before %s: cards, median, slowest tenth | After |" % when(at(CHANGE)),
+            "|---|---|---|",
+        ]
+        for p in sorted({c["project"] for c in cards if not c["open"]}):
+            old, new = [], []
+            for c in cards:
+                if c["project"] == p and not c["open"]:
+                    (new if c["merged"] >= at(CHANGE) else old).append((c["merged"] - c["cut"]) / 60)
+            show = lambda v: (
+                "%d, %s min, %s min" % (len(v), *flow.med_worst(v))
+                if len(v) >= MIN_CARDS
+                else "%d, too few to say" % len(v)
+            )
+            if len(old) + len(new) >= MIN_CARDS:
+                out.append("| %s | %s | %s |" % (p, show(old), show(new)))
+        out += [
+            "",
+            "Cards merged after the cures were mostly ordered before them, so this table improves late.",
+        ]
+    out += ["", "## How sure this is", ""]
+    if estimated["runs"]:
+        out.append(
+            "- %d test runs say that they waited but not how long. Their wait is counted up to the moment the run before them left the same place, so it is rather too low than too high."
+            % estimated["runs"]
+        )
+    if world.loose > 1800:
+        out.append(
+            "- %s of waiting belongs to test runs that no card in this list started. It is not in the sums."
+            % hours(world.loose)
+        )
+    out.append(
+        "- When an order was rewritten before its start, the first writing time is gone. Such cards really waited longer than shown."
+    )
+    out += ["- Not read: %s." % m for m in dict.fromkeys(missing)] or ["- Every log could be read."]
+    return "\n".join(out) + "\n"
+
+
+def machines():
+    out = {}
+    row = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \S+ \S+ .*?sha=\S+ (\S+) .*?\bwhere=(\S+)")
+    for line in (flow.read(ROOT / "state/out/ci-local/summary.log") or "").splitlines():
+        m = row.match(line)
+        if m:
+            key = (time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")), m.group(2))
+            out[key] = m.group(3) if out.get(key, m.group(3)) == m.group(3) else "-"
+    return out
+
+
+def card_steps(c, where):
+    first, end = c["first_start"], c["merged"]
+    segments = c["segments"]
+    if first < segments[0][0]:
+        segments = [(first, segments[0][0], "work")] + segments
+    out = []
+    for a, b, name in segments:
+        a = max(a, first)
+        if b <= a:
+            continue
+        work = name in WORK
+        runs = (
+            [(r[1], r[2], where.get((r[2], r[3]), "-")) for r in c["runs"]]
+            if name == "check"
+            else []
+        )
+        marks = sorted({a, b} | {t for x, y, _ in runs for t in (x, y) if a < t < b})
+        for x, y in zip(marks, marks[1:]):
+            x, y = int(x), int(y)
+            if y <= x:
+                continue
+            machine = next((m for p, q, m in runs if p <= x + 1 and y <= q + 1), "-")
+            row = [name if work else "wait", machine, x, y, "" if work else name]
+            if out and out[-1][:2] + out[-1][4:] == row[:2] + row[4:] and out[-1][3] == x:
+                out[-1][3] = y
+            else:
+                out.append(row)
+    return out
+
+
+def write_steps(day):
+    since = at(day)
+    world = World(since)
+    folder = flow.OUT
+    where = machines()
+    lines, cards, unknown = ["card\tstep\tmachine\tstart\tend\tcause"], 0, []
+    for c in sorted(world.cards, key=lambda c: c["id"]):
+        if c["open"] or time.strftime("%Y-%m-%d", time.localtime(c["merged"])) != day:
+            continue
+        if not c["first_start"]:
+            unknown.append(c["id"])
+            continue
+        cards += 1
+        lines += ["\t".join(map(str, [c["id"], *row])) for row in card_steps(c, where)]
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / ("steps-%s.tsv" % day)
+    flow_write(path, "\n".join(lines) + "\n")
+    oldest = time.strftime("%Y-%m-%d", time.localtime(NOW - 14 * DAY))
+    for old in folder.glob("steps-*.tsv"):
+        if re.fullmatch(r"steps-\d{4}-\d\d-\d\d", old.stem) and old.stem[6:] < oldest:
+            old.unlink()
+    print("%s: %d cards, %d lines" % (path, cards, len(lines) - 1))
+    if unknown:
+        print("no known start, not written: %s" % " ".join(unknown))
+    for cid, why in sorted(flow.left_out.items()):
+        print("left out %s: %s" % (cid, why))
+    for source in missing:
+        print("cannot read %s" % source)
+
+
+def main(argv):
+    day = time.localtime(NOW)
+    since = time.mktime(
+        (day.tm_year, day.tm_mon, day.tm_mday - (day.tm_hour < 12), 0, 0, 0, 0, 0, -1)
+    )
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    write, one, args = False, None, list(argv)
+    if len(args) == 2 and args[0] == "--steps":
+        if not re.fullmatch(r"\d{4}-\d\d-\d\d", args[1]):
+            print("lost-time: --steps wants YYYY-MM-DD", file=sys.stderr)
+            return 64
+        write_steps(args[1])
+        return 0
+    while args:
+        a = args.pop(0)
+        if a == "--write":
+            write = True
+        elif a in ("--since", "--card") and args:
+            since, one = (at(args.pop(0)), one) if a == "--since" else (since, args.pop(0))
+        else:
+            print("lost-time: unknown argument %s (see --help)" % a, file=sys.stderr)
+            return 64
+    began = time.time()
+    world = World(since)
+    if one:
+        c = world.by_id.get(one)
+        if not c:
+            print("lost-time: no such card in the window: %s" % one, file=sys.stderr)
+            return 1
+        print(
+            "%s %s merged by %s%s"
+            % (c["id"], c["project"], c["how"], ", still open" if c["open"] else "")
+        )
+        for a, b, n in c["segments"]:
+            print("%s  %s  %7.1f  %s" % (when(a), when(b), (b - a) / 60, n))
+        print(
+            "sum %.1f = whole %.1f"
+            % (sum(b - a for a, b, _ in c["segments"]) / 60, (c["merged"] - c["cut"]) / 60)
+        )
+        return 0
+    sums, whole = totals(world)
+    still, rows = idle(world), gains(world)
+    lines, lost = table(world, sums, whole, still)
+    if write:
+        write_all(world, sums, whole, still, rows)
+    print("\n".join(lines))
+    gone = sum(v[0] for v in sums.get("unexplained", {}).values())
+    print(
+        "lost-min=%d unexplained=%.1f%% of the lost, %.1f%% of all card time; %.0f s"
+        % (
+            lost / 60,
+            100 * gone / lost if lost else 0,
+            100 * gone / whole if whole else 0,
+            time.time() - began,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

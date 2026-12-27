@@ -1,0 +1,147 @@
+#!/bin/bash
+# step-time: runs a command, records how long it took and reports a run that is much slower than usual.
+# Wraps programs such as claude-worker.sh, land-card.sh and card-worktree.
+# Without it, steps can slowly get slower and nobody notices.
+ROOT=${MDAAI_ROOT:-/opt/mdaai/hq}
+LABEL=$1; shift
+KEY=""
+[ "${1:-}" != "--" ] && [ $# -gt 1 ] && {
+  KEY=$1; shift
+}
+[ "${1:-}" = "--" ] && shift
+if [ -z "$KEY" ] || [ "$KEY" = "-" ]; then
+  _arg=""
+  _skip=1
+  _b0=${1:-}
+  _b0=${_b0##*/}
+  case "$_b0" in
+  python | python3 | python3.* | bash | sh | dash | zsh | perl | node | ruby | env) _skip=2 ;;
+  esac
+  _i=0
+  _seen_script=0
+  for _a in "$@"; do
+    _i=$((_i + 1))
+    [ "$_i" -eq 1 ] && continue
+    if [ "$_skip" -eq 2 ] && [ "$_seen_script" -eq 0 ]; then
+      case "$_a" in
+      -*) continue ;;
+      *)
+        _seen_script=1; continue
+        ;;
+      esac
+    fi
+    case "$_a" in
+    "" | - | -- | -*) continue ;;
+    *)
+      _arg=$_a; break
+      ;;
+    esac
+  done
+  if [ "$_arg" = "." ]; then
+    _arg=${PWD##*/}
+  elif [ -n "$_arg" ]; then
+    _arg=${_arg%/}
+    _arg=${_arg##*/}
+    _arg=${_arg//[[:space:]]/_}
+  fi
+  if [ -n "$_arg" ] && [ "$_arg" != "-" ]; then
+    KEY="${LABEL}:${_arg}"
+  else
+    KEY="${LABEL}"
+  fi
+fi
+OUT=$ROOT/.htim
+mkdir -p "$OUT" 2>/dev/null
+RFILE=$(mktemp "${TMPDIR:-/tmp}/step-reused.XXXXXX" 2>/dev/null) || RFILE=""
+if [ -n "$RFILE" ]; then export STEP_REUSED_FILE=$RFILE; else unset STEP_REUSED_FILE; fi
+scan=0
+case "${STEP_REUSED_SCAN:-}" in
+1) scan=1 ;;
+0) ;;
+*) [ "$LABEL" = ci-local ] && scan=1 ;;
+esac
+[ -n "$RFILE" ] && command -v perl >/dev/null 2>&1 || scan=0
+scan_pid=""
+if [ "$scan" = 1 ]; then
+  exec {scanfd}> >(
+    exec perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="IGNORE"; my ($f,$buf,$hit,$out)=($ARGV[0],"","",1);
+      sub chk { $hit=$1 if $_[0] =~ /\s(reused=(?:stamp|attach))\s*$/ }
+      while (sysread(STDIN, my $b, 65536)) {
+        if ($out) { my $o=0; while ($o<length $b) { my $w=syswrite(STDOUT,$b,length($b)-$o,$o); if (!defined $w) { $out=0; last } $o+=$w } }
+        my @l=split /\n/, $buf.$b, -1; $buf=pop @l; chk($_) for @l; $buf=substr($buf,-4096) if length $buf > 65536;
+        if ($hit ne "" && open(my $h, ">", $f)) { print $h "$hit\n"; close $h; $hit="" }
+      }
+      chk($buf); if ($hit ne "" && open(my $h, ">", $f)) { print $h "$hit\n"; close $h }' -- "$RFILE"
+  )
+  scan_pid=$!
+fi
+S=$(date +%s.%N)
+if [ -n "$scan_pid" ]; then
+  perl -e '$SIG{INT}="DEFAULT"; $SIG{QUIT}="DEFAULT"; exec @ARGV or exit 127' -- "$@" <&0 >&"$scanfd" &
+elif command -v perl >/dev/null 2>&1; then
+  perl -e '$SIG{INT}="DEFAULT"; $SIG{QUIT}="DEFAULT"; exec @ARGV or exit 127' -- "$@" <&0 &
+else
+  "$@" <&0 &
+fi
+child=$!
+[ -n "$scan_pid" ] && exec {scanfd}>&-
+sigrc=0
+on_sig() {
+  sigrc=$2
+  kill -s "$1" "$child" 2>/dev/null
+  local i=0 max=$((${STEP_TIME_GRACE:-10} * 10))
+  while kill -0 "$child" 2>/dev/null && [ $i -lt $max ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -0 "$child" 2>/dev/null && kill -KILL "$child" 2>/dev/null
+}
+trap 'on_sig TERM 143' TERM
+trap 'on_sig INT 130' INT
+trap 'on_sig HUP 129' HUP
+wait "$child"
+rc=$?
+while kill -0 "$child" 2>/dev/null; do
+  wait "$child"
+  rc=$?
+done
+[ "$sigrc" != 0 ] && rc=$sigrc
+trap - TERM INT HUP
+E=$(date +%s.%N)
+if [ -n "$scan_pid" ]; then
+  _i=0
+  while kill -0 "$scan_pid" 2>/dev/null && [ $_i -lt 20 ]; do
+    sleep 0.1
+    _i=$((_i + 1))
+  done
+fi
+if [ -z "${STEP_REUSED:-}" ] && [ -s "$RFILE" ]; then
+  STEP_REUSED=$(head -n1 "$RFILE" 2>/dev/null | tr -d '\t\r\n')
+fi
+[ -n "$RFILE" ] && rm -f "$RFILE"
+{
+  secs=$(awk -v s="$S" -v e="$E" 'BEGIN{printf "%.1f", e-s}')
+  f=$OUT/steps.tsv
+  med=$(awk -F'\t' -v l="$LABEL" '$3=="step" && $4==l && $5 ~ /^[0-9]+(\.[0-9]+)?$/ && $7 !~ /^(reused=|stamp$)/ && !(l=="ci-local" && $5+0<15){a[++n]=$5+0} END{if(n<5){print 0;exit} s=(n>20)?n-19:1; m=0; for(i=s;i<=n;i++)b[++m]=a[i]; for(i=1;i<=m;i++)for(j=i+1;j<=m;j++)if(b[j]<b[i]){t=b[i];b[i]=b[j];b[j]=t} c=0;g=10; for(i=2;i<=m-2;i++){p=(b[i-1]>0.1)?b[i-1]:0.1; if(b[i]/p>=g){g=b[i]/p;c=i-1}} k=m-c; print (k%2)?b[c+(k+1)/2]:(b[c+k/2]+b[c+k/2+1])/2}' "$f" 2>/dev/null)
+  status=$([ $rc = 0 ] && echo ok || echo fail)
+  is_reused=0
+  if [ -n "${STEP_REUSED:-}" ] && [ "${STEP_REUSED}" != "0" ]; then
+    is_reused=1
+    case "$STEP_REUSED" in
+    reused=*) status="$STEP_REUSED" ;;
+    1 | true | yes) status="reused=stamp" ;;
+    *) status="reused=$STEP_REUSED" ;;
+    esac
+  fi
+  rec=$(printf '%s\tstep-time:%s\tstep\t%s\t%s\tfg\t%s' "$(date -Is)" "$KEY" "$LABEL" "$secs" "$status")
+  case "$status" in
+  reused=* | stamp) is_reused=1 ;;
+  esac
+  [ -s "$f" ] || printf '# time\tsession\ttool\tlabel\tseconds\tmode\tstatus\n' >>"$f"
+  printf '%s\n' "$rec" >>"$f"
+  if [ "$is_reused" = 0 ] && [ "${STEP_GUARD:-1}" = 1 ] && awk -v s="$secs" -v m="${med:-0}" 'BEGIN{exit !(m>0 && s>=15 && s>3*m)}'; then
+    printf '%s\tbg\tALARM-SLOW-%s\tDIDNT\trc=-\tWHY:SLOW %s took %ss (>3x median %ss) key=%s\t-\n' \
+      "$(TZ=${TZ:-UTC} date '+%F %H:%M:%S')" "$LABEL" "$LABEL" "$secs" "$med" "$KEY" >>"$ROOT/state/inbox/inbox.tsv"
+  fi
+} 2>/dev/null
+exit $rc

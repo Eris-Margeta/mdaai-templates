@@ -1,0 +1,10 @@
+# timers.tsv: name<TAB>schedule<TAB>command (relative to the template folder)
+# schedule: every:<seconds> | daily:<HH:MM> (local time). Installed by: setup/mdaai-setup apply timers
+autoland	every:180	bin/main-ops/autoland --full
+watchdog	every:120	bin/main-ops/watchdog
+gc	daily:03:30	bin/main-ops/gc --machine host-main --apply
+worktree-reap	every:1800	bin/main-ops/wt-reap
+inbox	every:60	bin/main-ops/inbox-collect
+entry-doc	every:120	bin/main-ops/entry-doc
+wt-inventory	every:600	bin/main-ops/wt-inventory
+flow-daily	daily:22:00	bin/main-ops/flow-daily run-all

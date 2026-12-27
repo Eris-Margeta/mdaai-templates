@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# card-worktree: creates the separate git worktree and branch for one card.
+# Run by hand or by the programs that start and land cards. It refuses if too many exist.
+# Without it, workers share one folder, or old worktrees pile up and fill the disk.
+"""card-worktree <repo> <ID> [--check]   the ONE entry point that creates a card worktree.
+
+- <repo> is a git repository (its top level): plain `git worktree add -b card/<ID> <wt> HEAD`.
+- A path that is not a git top level, or a bad ID: refused (exit 2).
+Worktree: /opt/mdaai/work/worktrees/<ID> (env CARD_WORKTREE_BASE overrides the parent dir).
+--check: branch card/<ID> exists in <repo>. Prints "OK ..." / "REFUSED ...".
+"""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import wtcap_lib
+
+if not os.environ.get(
+    "HTIM_STEP"
+):
+    os.environ["HTIM_STEP"] = "1"
+    os.execv(
+        "/opt/mdaai/hq/bin/main-ops/step-time",
+        ["step-time", "card-worktree", "--"] + [sys.executable] + sys.argv,
+    )
+
+
+def refuse(msg):
+    print("REFUSED card-worktree: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True)
+
+
+def enforce_cap(repo):
+    cap = wtcap_lib.cap_for(repo)
+    n = len(wtcap_lib.worktrees(repo))
+    if n < cap:
+        return
+    old = wtcap_lib.oldest_terminal(repo)
+    lst = "; ".join(f"{cid} ({age:.0f}h) {p}" for age, cid, p in old) or "none terminal in ledger"
+    unrec = wtcap_lib.unreconciled(repo)
+    if unrec:
+        lst += f" | UNRECONCILED {len(unrec)} branches (reaper refuses until classified in state/cards/BRANCHES-*.tsv)"
+    refuse(
+        f"{repo} has {n} worktrees (cap {cap}). Reap first: bin/main-ops/wt-reap  | 5 oldest terminal: {lst}"
+    )
+
+
+def install_deps(wt):
+    if not any((wt / n).exists() for n in ("bun.lock", "bun.lockb")):
+        return ""
+    if os.environ.get("CARD_WORKTREE_NO_DEPS") == "1":
+        return ""
+    bun = shutil.which("bun")
+    if not bun and (Path.home() / ".bun/bin/bun").exists():
+        bun = str(Path.home() / ".bun/bin/bun")
+    if not bun:
+        print(
+            "card-worktree: WARN deps: bun not found; run bun install in the worktree",
+            file=sys.stderr,
+        )
+        return "none"
+    try:
+        r = subprocess.run(
+            [bun, "install", "--frozen-lockfile"], cwd=str(wt), capture_output=True, text=True
+        )
+    except OSError as e:
+        print(f"card-worktree: WARN deps: {e}", file=sys.stderr)
+        return "none"
+    if r.returncode:
+        last = ((r.stderr or r.stdout).strip().splitlines() or ["?"])[-1]
+        print(f"card-worktree: WARN deps: bun install rc={r.returncode}: {last}", file=sys.stderr)
+        return "none"
+    return "bun"
+
+
+def main(argv):
+    check = "--check" in argv
+    args = [a for a in argv if a != "--check"]
+    if argv == ["--base"]:
+        repo, cid = None, ""
+    elif len(args) == 2:
+        repo, cid = Path(args[0]).resolve(), args[1]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", cid):
+            refuse(f"invalid card ID {cid!r}")
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    wt = Path(os.environ.get("CARD_WORKTREE_BASE", "/opt/mdaai/work/worktrees")) / cid
+    if os.path.normpath(str(wt)).startswith("/opt/mdaai/work/jobs"):
+        print("REFUSED card-worktree: worktrees are not created under the jobs folder", file=sys.stderr)
+        sys.exit(1)
+    if repo is None:
+        print(wt)
+        return 0
+    if not check and not wt.exists():
+        enforce_cap(repo)
+        tg = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(Path(__file__).resolve().parent / "cutgate.py"),
+                "treeguard",
+                str(repo),
+                cid,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if tg.returncode in (9, 11):
+            refuse(tg.stdout.strip())
+    top = git("-C", str(repo), "rev-parse", "--show-toplevel") if repo.is_dir() else None
+    if top is None or top.returncode or Path(top.stdout.strip()).resolve() != repo:
+        refuse(f"{repo} is not the top level of a git repository")
+    if check:
+        if (
+            not wt.exists()
+            or git(
+                "-C", str(repo), "rev-parse", "--verify", "-q", f"refs/heads/card/{cid}"
+            ).returncode
+        ):
+            refuse(f"no worktree/branch card/{cid} for {repo}")
+        print(f"OK git {cid} worktree={wt}")
+        return 0
+    if wt.exists():
+        refuse(f"{wt} already exists")
+    base = "HEAD"
+    if (
+        git("-C", str(repo), "fetch", "-q", "origin", "develop").returncode == 0
+        and git("-C", str(repo), "rev-parse", "-q", "--verify", "origin/develop").returncode == 0
+    ):
+        base = "origin/develop"
+        if (
+            git("-C", str(repo), "rev-parse", "-q", "--verify", "refs/heads/develop").returncode
+            == 0
+        ):
+            if (
+                git(
+                    "-C", str(repo), "merge-base", "--is-ancestor", "origin/develop", "develop"
+                ).returncode
+                == 0
+            ):
+                base = "develop"
+            elif git(
+                "-C", str(repo), "merge-base", "--is-ancestor", "develop", "origin/develop"
+            ).returncode:
+                print(
+                    "card-worktree: local develop diverged from origin/develop; using origin/develop",
+                    file=sys.stderr,
+                )
+    r = git(
+        "-C",
+        str(repo),
+        "-c",
+        "checkout.workers=0",
+        "-c",
+        "checkout.thresholdForParallelism=100",
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        f"card/{cid}",
+        str(wt),
+        base,
+    )
+    if r.returncode:
+        refuse("git worktree add failed: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+    deps = install_deps(wt)
+    print(f"OK git {cid} worktree={wt} base={base}" + (f" deps={deps}" if deps else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

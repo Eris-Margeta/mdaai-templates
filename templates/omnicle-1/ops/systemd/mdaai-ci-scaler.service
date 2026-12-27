@@ -1,0 +1,17 @@
+# host-main, user unit. One pass every 30 s over state/rules/CI-RUNNERS.
+# When it stops, hangs or host-main is gone, each machine starts all its runners by itself after 3 minutes (dead-man timer
+# ci-scaler-dead-* that every pass sets again), so the worst case is the always-on setup from before.
+[Unit]
+Description=CI runner scaler: one runner reserved per machine, more while jobs wait
+After=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/opt/mdaai/hq/bin/main-ops/ci-scaler --loop
+WatchdogSec=300
+Restart=always
+RestartSec=15
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

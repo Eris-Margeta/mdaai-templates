@@ -1,0 +1,9 @@
+[Unit]
+Description=MDAAI-HQ analyst: reads the whole workload and proposes what makes it faster
+
+[Service]
+Type=oneshot
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/bin/main-ops/analyst tick
+Nice=10
+TimeoutStartSec=infinity

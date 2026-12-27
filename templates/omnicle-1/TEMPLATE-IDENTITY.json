@@ -1,7 +1,8 @@
 {
   "schemaVersion": 1,
   "templateName": "Omnicle 0.1",
-  "releaseVersion": "0.1.2",
+  "releaseVersion": "2026.12.27",
   "releaseStatus": "RELEASE",
-  "installCommand": "git clone --depth 1 --branch v0.1.2 https://github.com/Eris-Margeta/omnicle-template.git omnicle-template"
+  "protocolVersion": null,
+  "installCommand": "git clone --depth 1 --branch v2026.12.27 https://github.com/Eris-Margeta/omnicle-template.git omnicle-template"
 }

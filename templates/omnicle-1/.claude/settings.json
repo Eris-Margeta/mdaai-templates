@@ -1,0 +1,268 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/ctx-meter ] || { echo \"HOOK MISSING: bin/gate/ctx-meter. Restore it: git checkout -- bin/gate/ctx-meter\" >&2; exit 1; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/ctx-meter",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/owner-capture.py ] || { echo \"HOOK MISSING: bin/gate/owner-capture.py. Restore it: git checkout -- bin/gate/owner-capture.py\" >&2; exit 1; }; python3 \"$CLAUDE_PROJECT_DIR\"/bin/gate/owner-capture.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/holy-time-is-money.mjs\" post-tool-use",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/ctx-gate.py ] || { echo \"REFUSED: the guard bin/gate/ctx-gate.py is missing. Restore it in a terminal: git checkout -- bin/gate/ctx-gate.py\" >&2; exit 2; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/ctx-gate.py"
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/ctx-preguard.py ] || { echo \"REFUSED: the guard bin/gate/ctx-preguard.py is missing. Restore it in a terminal: git checkout -- bin/gate/ctx-preguard.py\" >&2; exit 2; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/ctx-preguard.py"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/running-script-guard.py ] || { echo \"REFUSED: the guard bin/gate/running-script-guard.py is missing. Restore it in a terminal: git checkout -- bin/gate/running-script-guard.py\" >&2; exit 2; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/running-script-guard.py"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/tree-guard.py ] || { echo \"REFUSED: the guard bin/gate/tree-guard.py is missing. Restore it in a terminal: git checkout -- bin/gate/tree-guard.py\" >&2; exit 2; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/tree-guard.py"
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/holy-time-is-money.mjs\" pre-tool-use",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/issue-repo-guard.py ] || { echo \"REFUSED: the guard bin/gate/issue-repo-guard.py is missing. Restore it in a terminal: git checkout -- bin/gate/issue-repo-guard.py\" >&2; exit 2; }; exec python3 -I \"$CLAUDE_PROJECT_DIR\"/bin/gate/issue-repo-guard.py"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/worker-ci-guard.py ] || { echo \"REFUSED: the guard bin/gate/worker-ci-guard.py is missing. Restore it in a terminal: git checkout -- bin/gate/worker-ci-guard.py\" >&2; exit 2; }; exec python3 -I \"$CLAUDE_PROJECT_DIR\"/bin/gate/worker-ci-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/tree-reuse-guard.py ] || { echo \"REFUSED: the guard bin/gate/tree-reuse-guard.py is missing. Restore it in a terminal: git checkout -- bin/gate/tree-reuse-guard.py\" >&2; exit 2; }; exec python3 -I \"$CLAUDE_PROJECT_DIR\"/bin/gate/tree-reuse-guard.py",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/brief-reuse-guard.py ] || { echo \"REFUSED: the guard bin/gate/brief-reuse-guard.py is missing. Restore it in a terminal: git checkout -- bin/gate/brief-reuse-guard.py\" >&2; exit 2; }; exec python3 -I \"$CLAUDE_PROJECT_DIR\"/bin/gate/brief-reuse-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/hold-guard.py ] || { echo \"REFUSED: the guard bin/gate/hold-guard.py is missing. Restore it in a terminal: git checkout -- bin/gate/hold-guard.py\" >&2; exit 2; }; exec python3 -I \"$CLAUDE_PROJECT_DIR\"/bin/gate/hold-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/main-ops/place-run ] || { echo \"REFUSED: the guard bin/main-ops/place-run is missing. Restore it in a terminal: git checkout -- bin/main-ops/place-run\" >&2; exit 2; }; exec python3 -I \"$CLAUDE_PROJECT_DIR\"/bin/main-ops/place-run hook"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/inplace-guard.py ] || { echo \"REFUSED: the guard bin/gate/inplace-guard.py is missing. Restore it in a terminal: git checkout -- bin/gate/inplace-guard.py\" >&2; exit 2; }; exec python3 -I \"$CLAUDE_PROJECT_DIR\"/bin/gate/inplace-guard.py"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/sanitize-wrap.py ] || { echo \"REFUSED: the guard bin/gate/sanitize-wrap.py is missing. Restore it in a terminal: git checkout -- bin/gate/sanitize-wrap.py\" >&2; exit 2; }; exec python3 -I \"$CLAUDE_PROJECT_DIR\"/bin/gate/sanitize-wrap.py"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/bell-guard.py ] || { echo \"HOOK MISSING: bin/gate/bell-guard.py. Restore it: git checkout -- bin/gate/bell-guard.py\" >&2; exit 1; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/bell-guard.py"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/owner-capture.py ] || { echo \"HOOK MISSING: bin/gate/owner-capture.py. Restore it: git checkout -- bin/gate/owner-capture.py\" >&2; exit 1; }; python3 \"$CLAUDE_PROJECT_DIR\"/bin/gate/owner-capture.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/entry-stop.py ] || { echo \"HOOK MISSING: bin/gate/entry-stop.py. Restore it: git checkout -- bin/gate/entry-stop.py\" >&2; exit 1; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/entry-stop.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/tree-guard.py ] || { echo \"HOOK MISSING: bin/gate/tree-guard.py. Restore it: git checkout -- bin/gate/tree-guard.py\" >&2; exit 1; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/tree-guard.py"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/worker-stop-guard.py ] || { echo \"HOOK MISSING: bin/gate/worker-stop-guard.py. Restore it: git checkout -- bin/gate/worker-stop-guard.py\" >&2; exit 1; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/worker-stop-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/owner-cmd-lint.py ] || { echo \"HOOK MISSING: bin/gate/owner-cmd-lint.py. Restore it: git checkout -- bin/gate/owner-cmd-lint.py\" >&2; exit 1; }; exec python3 -I \"$CLAUDE_PROJECT_DIR\"/bin/gate/owner-cmd-lint.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/owner-capture.py ] || { echo \"HOOK MISSING: bin/gate/owner-capture.py. Restore it: git checkout -- bin/gate/owner-capture.py\" >&2; exit 1; }; python3 \"$CLAUDE_PROJECT_DIR\"/bin/gate/owner-capture.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/holy-time-is-money.mjs\" user-prompt-submit",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR\"/bin/gate/tree-guard.py ] || { echo \"HOOK MISSING: bin/gate/tree-guard.py. Restore it: git checkout -- bin/gate/tree-guard.py\" >&2; exit 1; }; \"$CLAUDE_PROJECT_DIR\"/bin/gate/tree-guard.py"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/holy-time-is-money.mjs\" post-tool-use-failure",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/holy-time-is-money.mjs\" session-start",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

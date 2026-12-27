@@ -1,0 +1,10 @@
+[Unit]
+Description=Every 5 min: launch dependency-held cards whose deps have landed
+
+[Timer]
+OnBootSec=5min
+OnCalendar=*:2/5
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

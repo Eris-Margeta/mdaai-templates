@@ -1,0 +1,9 @@
+[Unit]
+Description=mdaai main session check every 5 min
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

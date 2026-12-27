@@ -1,0 +1,8 @@
+[Unit]
+Description=every tool of the projects on every machine
+
+[Service]
+Type=oneshot
+TimeoutStartSec=120
+ExecStart=/opt/mdaai/hq/bin/main-ops/machines-ready --features
+SuccessExitStatus=1 2

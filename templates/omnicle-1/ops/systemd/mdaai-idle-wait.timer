@@ -1,0 +1,9 @@
+[Unit]
+Description=a job waits while a machine is idle: alarm
+
+[Timer]
+OnCalendar=*:*:05
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

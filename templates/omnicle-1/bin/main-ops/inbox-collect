@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# inbox-collect: gathers new worker and helper results into one inbox file for the main session.
+# Runs from a timer.
+# Without it, finished or failed work sits unread in scattered result files.
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+STATUS = re.compile(r"^\s*(DIDNT|DID)\b[:\s]*(.*)$")
+
+
+def parse(line, default_id):
+    line = " ".join(line.split())
+    m = STATUS.match(line)
+    if not m:
+        return "DIDNT", default_id, ("unparsed: " + line)[:80]
+    status, rest = m.group(1), m.group(2)
+    ident = default_id
+    first = rest.split(" ", 1)
+    if first and first[0].rstrip(":") == default_id:
+        rest = first[1] if len(first) > 1 else ""
+    elif default_id.startswith("oracle-") and first and first[0]:
+        ident, rest = first[0].rstrip(":"), (first[1] if len(first) > 1 else "")
+    return status, ident, rest[:80]
+
+
+def first_line(path):
+    with open(path, errors="replace") as f:
+        lines = [ln for ln in f.read(65536).splitlines() if ln.strip()]
+    status = [ln for ln in lines if STATUS.match(" ".join(ln.split()))]
+    return status[-1] if status else (lines[0] if lines else "")
+
+
+def collect(root, now=None):
+    inbox_dir = root / "state/inbox"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    state_path = inbox_dir / "collect.json"
+    baseline = not state_path.exists()
+    state = {"results": {}, "oracle": {}}
+    if not baseline:
+        state.update(json.loads(state_path.read_text()))
+    rows = []
+    for p in sorted((root / "state/jobs").glob("*.result")):
+        try:
+            mt = p.stat().st_mtime_ns
+        except OSError:
+            continue
+        if state["results"].get(p.name) == mt:
+            continue
+        state["results"][p.name] = mt
+        if baseline:
+            continue
+        try:
+            cid = p.name[: -len(".result")]
+            st, ident, text = parse(first_line(p), cid)
+        except OSError:
+            continue
+        rows.append(("jobs", ident, st, text, str(p.relative_to(root))))
+    for p in sorted((root / "state/oracle").glob("*/inbox")):
+        key = str(p.relative_to(root))
+        try:
+            size = p.stat().st_size
+        except OSError:
+            continue
+        off = state["oracle"].get(key, 0)
+        if off > size:
+            off = 0
+        if baseline:
+            state["oracle"][key] = size
+            continue
+        with open(p, "rb") as f:
+            f.seek(off)
+            data = f.read(size - off)
+        end = data.rfind(b"\n") + 1
+        for raw in data[:end].decode("utf-8", "replace").splitlines():
+            if raw.strip():
+                st, ident, text = parse(raw, "oracle-" + p.parent.name)
+                rows.append(("oracle", ident, st, text, key))
+        state["oracle"][key] = off + end
+    if rows:
+        ts = time.strftime("%F %T", time.localtime(now))
+        lines = "".join(
+            "\t".join((ts, kind, ident, st, "-", text.replace("\t", " "), src)) + "\n"
+            for kind, ident, st, text, src in rows
+        )
+        with open(inbox_dir / ".bg.lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            with open(inbox_dir / "inbox.tsv", "a") as f:
+                f.write(lines)
+    tmp = state_path.with_name(f".collect.{os.getpid()}")
+    tmp.write_text(json.dumps(state, sort_keys=True) + "\n")
+    os.replace(tmp, state_path)
+    return baseline, len(rows)
+
+
+def is_digest(line):
+    f = line.rstrip("\n").split("\t")
+    if len(f) < 4:
+        return False
+    return (f[1] == "bg" and f[3] == "DID") or f[1] == "capidle"
+
+
+def digest_pass(root):
+    d = root / "state/inbox"
+    inbox = d / "inbox.tsv"
+    if not inbox.exists():
+        return 0
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / ".digest.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        off_path = d / "digest.offset"
+        had_off = off_path.exists()
+        if had_off:
+            try:
+                off = int(off_path.read_text().strip())
+            except (OSError, ValueError):
+                off = 0
+        else:
+            try:
+                off = int((d / "cursor").read_text().strip())
+            except (OSError, ValueError):
+                off = 0
+        size = inbox.stat().st_size
+        if off < 0 or off > size:
+            off = 0
+        with open(inbox, "rb") as f:
+            f.seek(off)
+            data = f.read()
+        end = data.rfind(b"\n") + 1
+        digested = [
+            raw
+            for raw in data[:end].splitlines(keepends=True)
+            if is_digest(raw.decode("utf-8", "replace"))
+        ]
+        if digested:
+            dg = root / "state/main/inbox-digest.md"
+            dg.parent.mkdir(parents=True, exist_ok=True)
+            with open(dg, "ab") as f:
+                f.write(b"".join(digested))
+                f.flush()
+                os.fsync(f.fileno())
+        if end > 0 or not had_off:
+            tmp = d / f".digest.offset.{os.getpid()}"
+            with open(tmp, "w") as f:
+                f.write(f"{off + end}\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, off_path)
+        return len(digested)
+
+
+def main():
+    os.umask(0o022)
+    os.environ.setdefault("TZ", "UTC")
+    time.tzset()
+    root = Path(os.environ.get("MDAAI_ROOT", Path(__file__).resolve().parents[2])).resolve()
+    (root / "state/inbox").mkdir(parents=True, exist_ok=True)
+    with open(root / "state/inbox/.collect.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            baseline, n = collect(root)
+            digest_pass(root)
+        except (OSError, ValueError) as e:
+            print(f"FAIL inbox-collect {type(e).__name__}: {e}", file=sys.stderr)
+            return 1
+    print(f"{'BASELINE' if baseline else 'OK'} inbox-collect lines={n}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

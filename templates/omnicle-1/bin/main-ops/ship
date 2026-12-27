@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+# ship: releases a repository: full checks, push, deploy, app builds and screen comparison.
+# The main session runs it after the owner asks to ship; daily and idle modes only check
+# and repair. Prevents releasing code that was not tested or that nobody asked to release.
+"""ship <repo>          MAIN only, after the owner said "ship" (state/main/SHIP-REQUEST names <repo> or all)
+ship <repo> --sha <sha> MAIN only: ship exactly <sha> (also `ship --sha <sha> <repo>`), not the moving tip of rev
+ship --daily <repo>     mdaai-daily-ci.timer, 18:00 local time: full CI of the tip; red -> bisect -> fix/revert
+ship --idle <repo>      crunch only: MODE CRUNCH, ci-local queue empty, >= 5 ledger cards since green, not red
+(bundled CI; model ops/bundle/tla/BundleShip.tla)
+
+ship <repo>: refused (rc 3) under a worker (MDAAI_WORKER_ID) or without a SHIP-REQUEST line for <repo>|all; the
+request is consumed when the attempt starts (one owner "ship" = one attempt). Then, stopping at the first red with ONE
+line `SHIP-RED <repo> <job|step>` (stdout + inbox, rc 1):
+  red marker state/bundle/<repo>.red (same/unknown/non-ancestor sha stops; strict ancestor of wanted sha -> moved to
+  state/bundle/old/ with `RED-OLD <repo> <sha9> <parts>: a newer version is tested` and full check runs) -> every step
+  "-" (unconfigured) -> ci-local parity (missing = parity-missing)
+  -> htim bundle run -- ci-local . --full (same tree as the green full run = no rerun) -> the green marker must hold
+  the tip's tree -> push (once) -> ghci (hosted CI) -> deploy -> cd (app builds)
+  -> sweep (screens against their references) -> ONE inbox line `SHIPPED <repo> <sha9> <links>`, rc 0.
+--sha <sha> (freeze a sha while autoland keeps landing): <sha> is resolved in the repo and must be
+an ancestor of (or equal to) rev, else rc 2. Then the full run (htim bundle run --rev <sha>: tree == green tree = BUNDLE-SKIP,
+no ci-local call; the green marker is keyed by tree, so the green run MAIN started by hand with --rev <sha> is reused), the
+green-tree check, push (`<sha>:refs/heads/develop`; origin/develop already past <sha> -> SHIP-RED <repo> push-not-ff, never
+forced), ghci, deploy, cd and sweep all use exactly that sha. --daily/--idle reject --sha (rc 2).
+ghci/deploy of shopapp: bin/main-ops/ship-ghci (GitHub Actions runs of the sha; autodeploy + health check).
+--daily / --idle never push or deploy. They end in ONE line `DAILY-CI|IDLE-CI <repo> GREEN|RED <sha9> cards=<n> ...`:
+  tip tree == green tree -> skipped (no ci-local call); tip tree == red tree -> no rerun (still RED).
+  Red: the red jobs (ci-local summary fails=) go into the .red marker; htim bundle bisect --good <green> -- ci-local .
+  --jobs <red jobs> names the culprit merge; first time -> ONE opus fix round <card>-BF1 (SHIP_FIX_CMD, default:
+  card-worktree + claude-worker.sh, the autoland fix-brief shape; autoland then smokes, judges and lands it like any
+  DID card); while that fix is neither landed nor DIDNT -> pending; landed/DIDNT and still the culprit -> revert of
+  its merge on card/<card>-RV1 (SHIP_REVERT_CMD) + state/bundle/reopened.tsv row + BUNDLE-REVERT inbox line to MAIN.
+Per-repo steps: ops/bundle/ship-repos.tsv (SHIP_REPOS): name path rev push ghci deploy cd sweep; step cells are sh
+templates with {path} {sha} {sha9} {name} {mdaai} {prev}; "-" = not configured (ship refuses before anything runs).
+Lines a step prints that start with "LINK " go into the SHIPPED inbox line.
+Env (tests): MDAAI_ROOT SHIP_REPOS SHIP_HTIM SHIP_CI_LOCAL SHIP_PARITY (- = missing) SHIP_FIX_CMD SHIP_REVERT_CMD
+SHIP_CI_QUEUE SHIP_APPS_POLL (seconds between two looks of a waiting app build).
+Two flocks per repo (a long app build must not hold up the next release):
+  state/bundle/<repo>.lock       ship up to and with `deploy`, daily and idle: these never overlap.
+  state/bundle/<repo>.apps.lock  the steps cd + sweep of one release; the next release, daily and idle do not wait for it.
+  The newest release replaces an older one that still WAITS for the apps lock: that one ends with the one line
+  `SHIP-APPS <repo> <sha9> replaced by <sha9>` (stdout + inbox, rc 0). One that already builds is never killed; the
+  newest waits behind it, those in between fall away.
+  A red cd/sweep is `SHIP-RED <repo> <step> (web version <sha9> is live)`: the deploy has already happened.
+Two markers, both `<sha> <tree> <date> <time>` (.live has a 5th word, the id of the run that deployed it):
+  .live     the web version. Written right after a green deploy, BEFORE the first lock is given back, so the order of
+            the markers is the order of the deploys. Its run id also tells a waiting app build that it was replaced.
+  .shipped  the base of the next picture sweep ({prev}): everything up to it is built and swept. Written only after a
+            green sweep, under the apps lock, and {prev} is read under that same lock. Why there: written at the
+            deploy, a release whose sweep is red, killed or replaced would count as swept and its changes would never
+            be pictured; read before the lock, two releases would sweep from the same base. It never goes back to an
+            ancestor of what it names. A repo without .shipped gets <sha>~1 of its first deployed release as the base,
+            so a first release that never sweeps is not skipped either.
+  .live names another commit than .shipped = the apps of the live version are not (yet) built and swept: still
+  running, red, or killed. The next release then builds its own apps and sweeps from the old .shipped.
+Exit: 0 green/skipped, 1 red, 2 usage, 3 refused."""
+
+import datetime, fcntl, os, re, shlex, subprocess, sys, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MDAAI = HERE.parent.parent
+ROOT = Path(os.environ.get("MDAAI_ROOT", "/opt/mdaai/hq"))
+BUNDLE = ROOT / "state/bundle"
+REQUEST = ROOT / "state/main/SHIP-REQUEST"
+INBOX = ROOT / "state/inbox/inbox.tsv"
+REPOS = Path(os.environ.get("SHIP_REPOS", MDAAI / "ops/bundle/ship-repos.tsv"))
+HTIM = shlex.split(os.environ.get("SHIP_HTIM", str(HERE / "htim")))
+CI_LOCAL = shlex.split(
+    os.environ.get("SHIP_CI_LOCAL", "%s -- %s" % (HERE / "heavy-lock", HERE / "ci-local"))
+)
+SYNC_REPOS = ("shopapp",)
+SYNC_CHECK = os.environ.get("SHIP_SYNC_CHECK", str(HERE / "shopapp-sync-check"))
+WEB_STEPS = ("push", "ghci", "deploy")
+APP_STEPS = ("cd", "sweep")
+STEPS = WEB_STEPS + APP_STEPS
+APPS_POLL = float(os.environ.get("SHIP_APPS_POLL", "2"))
+COLS = ("name", "path", "rev") + STEPS
+IDLE_MIN = 5
+
+
+def local_now():
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC"))
+    except Exception:
+        return datetime.datetime.now().astimezone()
+
+
+def stamp():
+    return local_now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def inbox(name, status, rc, text):
+    INBOX.parent.mkdir(parents=True, exist_ok=True)
+    flat = " ".join(text.split())[:600]
+    with open(INBOX, "a", encoding="utf-8") as f:
+        f.write("%s\tship\t%s\t%s\t%s\t%s\t-\n" % (stamp(), name, status, rc, flat))
+
+
+def say(line, name=None, status=None, rc=0):
+    print(line, flush=True)
+    if name:
+        inbox(name, status, rc, line)
+
+
+def git(path, *a):
+    p = subprocess.run(["git", "-C", str(path), *a], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def repo_row(name):
+    if not REPOS.is_file():
+        return None
+    for line in REPOS.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        cells = line.split("\t")
+        if cells[0] == name:
+            cells += ["-"] * (len(COLS) - len(cells))
+            return dict(zip(COLS, cells))
+    return None
+
+
+def repo_names():
+    if not REPOS.is_file():
+        return []
+    return [
+        l.split("\t")[0]
+        for l in REPOS.read_text(encoding="utf-8").splitlines()
+        if l.strip() and not l.startswith("#")
+    ]
+
+
+def ledger(name):
+    return BUNDLE / (name + ".tsv")
+
+
+def marker(name, kind):
+    p = BUNDLE / ("%s.%s" % (name, kind))
+    try:
+        w = p.read_text(encoding="utf-8").split()
+    except OSError:
+        return None
+    if len(w) < 2:
+        return None
+    return w[0], w[1], (w[2].split(",") if len(w) > 2 else [])
+
+
+def write_marker(name, kind, *words):
+    tmp = BUNDLE / ("%s.%s.%d.tmp" % (name, kind, os.getpid()))
+    tmp.write_text(" ".join(words) + "\n", encoding="utf-8")
+    os.replace(tmp, BUNDLE / ("%s.%s" % (name, kind)))
+
+
+def status(name, path):
+    p = subprocess.run(
+        [*HTIM, "bundle", "status", "--ledger", str(ledger(name)), "--repo", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    m = re.search(r"^cards (\d+)", p.stdout, re.M)
+    return int(m.group(1)) if m else 0
+
+
+def red_jobs(text):
+    jobs = []
+    for m in re.finditer(r" sha=\S+ RED .*?(?: fails=(\S+))", text):
+        jobs = [j for j in m.group(1).split(";") if j]
+    return jobs
+
+
+def run_logged(cmd, log, cwd=None, shell=False):
+    p = subprocess.run(
+        cmd, cwd=cwd, shell=shell, capture_output=True, text=True, stdin=subprocess.DEVNULL
+    )
+    out = (p.stdout or "") + (p.stderr or "")
+    with open(log, "a", encoding="utf-8") as f:
+        f.write("$ %s\n%s\nrc=%d\n" % (cmd if shell else shlex.join(cmd), out, p.returncode))
+    sys.stderr.write(out)
+    return p.returncode, out
+
+
+def full_run(name, row, sha, tag, log):
+    cmd = [
+        *HTIM,
+        "bundle",
+        "run",
+        "--ledger",
+        str(ledger(name)),
+        "--repo",
+        row["path"],
+        "--rev",
+        sha,
+        "--",
+        *CI_LOCAL,
+        ".",
+        "--full",
+        "--id",
+        "%s-%s-%s" % (tag, name, sha[:9]),
+    ]
+    rc, out = run_logged(cmd, log)
+    if rc == 0:
+        return 0, "BUNDLE-SKIP" in out, []
+    jobs = red_jobs(out)
+    red = marker(name, "red")
+    if red and jobs:
+        (BUNDLE / (name + ".red")).write_text("%s %s %s\n" % (red[0], red[1], ",".join(jobs)))
+    return rc, False, jobs
+
+
+def take_request(name):
+    try:
+        lines = [l.split() for l in REQUEST.read_text(encoding="utf-8").splitlines() if l.strip()]
+    except OSError:
+        return False
+    targets = [l[0] for l in lines]
+    if name not in targets and "all" not in targets:
+        return False
+    rest = []
+    for t in targets:
+        if t == name:
+            continue
+        if t == "all":
+            rest += [n for n in repo_names() if n != name]
+        else:
+            rest.append(t)
+    rest = list(dict.fromkeys(rest))
+    REQUEST.write_text("".join(t + "\n" for t in rest), encoding="utf-8")
+    return True
+
+
+def parity_cmd():
+    env = os.environ.get("SHIP_PARITY")
+    if env is not None:
+        return None if env.strip() in ("", "-") else shlex.split(env)
+    try:
+        if re.search(r"ci-local parity <repo>", (HERE / "ci-local").read_text(encoding="utf-8")):
+            return [str(HERE / "ci-local"), "parity"]
+    except OSError:
+        pass
+    return None
+
+
+def red_is_old(path, red_sha, sha):
+    if not sha or not red_sha or not re.fullmatch(r"[0-9a-fA-F]{4,40}", red_sha):
+        return False
+    red_full = git(path, "rev-parse", "--verify", "-q", red_sha + "^{commit}")
+    if not red_full or red_full == sha:
+        return False
+    return (
+        subprocess.run(
+            ["git", "-C", str(path), "merge-base", "--is-ancestor", red_full, sha],
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def archive_old_red(name, red):
+    src = BUNDLE / (name + ".red")
+    old_dir = BUNDLE / "old"
+    old_dir.mkdir(parents=True, exist_ok=True)
+    base = "%s.red.%s" % (name, red[0][:9])
+    dst = old_dir / base
+    n = 1
+    while dst.exists():
+        dst = old_dir / ("%s.%d" % (base, n))
+        n += 1
+    os.rename(src, dst)
+    return dst
+
+
+def ship_web(name, want=None):
+    if not take_request(name):
+        print(
+            "SHIP-REFUSED %s no-request (no state/main/SHIP-REQUEST line for %s|all)" % (name, name)
+        )
+        return 3, None
+    row = repo_row(name)
+    if not row or not os.path.isdir(row["path"]):
+        say("SHIP-RED %s no-config" % name, name, "SHIP-RED", 1)
+        return 1, None
+    sha = git(row["path"], "rev-parse", "--verify", "-q", row["rev"] + "^{commit}")
+    if want and sha:
+        sha = want
+    red = marker(name, "red")
+    if red and not red_is_old(row["path"], red[0], sha):
+        say(
+            "SHIP-RED %s red %s %s" % (name, red[0][:9], ",".join(red[2]) or "-"),
+            name,
+            "SHIP-RED",
+            1,
+        )
+        return 1, None
+    for st in STEPS:
+        if row[st].strip() in ("", "-"):
+            say(
+                "SHIP-RED %s %s-unconfigured (ops/bundle/ship-repos.tsv)" % (name, st),
+                name,
+                "SHIP-RED",
+                1,
+            )
+            return 1, None
+    log = BUNDLE / ("%s.ship.log" % name)
+    pc = parity_cmd()
+    if pc is None:
+        say("SHIP-RED %s parity-missing" % name, name, "SHIP-RED", 1)
+        return 1, None
+    rc, _ = run_logged([*pc, name], log)
+    if rc:
+        say(
+            "SHIP-RED %s %s" % (name, "parity" if rc == 1 else "parity-missing"),
+            name,
+            "SHIP-RED",
+            1,
+        )
+        return 1, None
+    tree = git(row["path"], "rev-parse", sha + "^{tree}") if sha else ""
+    if not tree:
+        say("SHIP-RED %s no-rev %s" % (name, row["rev"]), name, "SHIP-RED", 1)
+        return 1, None
+    if (
+        want and row["push"].strip() != "-"
+    ):
+        subprocess.run(
+            ["git", "-C", row["path"], "fetch", "-q", "origin", row["rev"]], capture_output=True
+        )
+        up = git(row["path"], "rev-parse", "--verify", "-q", "origin/%s^{commit}" % row["rev"])
+        if (
+            up
+            and subprocess.run(
+                ["git", "-C", row["path"], "merge-base", "--is-ancestor", up, sha],
+                capture_output=True,
+            ).returncode
+        ):
+            say(
+                "SHIP-RED %s push-not-ff %s (origin/%s %s is not behind it)"
+                % (name, sha[:9], row["rev"], up[:9]),
+                name,
+                "SHIP-RED",
+                1,
+            )
+            return 1, None
+    if name in SYNC_REPOS and run_logged([SYNC_CHECK, "main-in", sha], log)[0]:
+        say("SHIP-RED %s main-not-in %s" % (name, sha[:9]), name, "SHIP-RED", 1)
+        return 1, None
+    if red:
+        archive_old_red(name, red)
+        print(
+            "RED-OLD %s %s %s: a newer version is tested"
+            % (name, red[0][:9], ",".join(red[2]) or "-"),
+            flush=True,
+        )
+    rc, _, jobs = full_run(name, row, sha, "SHIP", log)
+    if rc:
+        say("SHIP-RED %s %s" % (name, ",".join(jobs) or "full-ci"), name, "SHIP-RED", 1)
+        return 1, None
+    green = marker(name, "green")
+    if not green or green[1] != tree:
+        say("SHIP-RED %s no-green %s" % (name, sha[:9]), name, "SHIP-RED", 1)
+        return 1, None
+    rel = {
+        "row": row,
+        "sha": sha,
+        "tree": tree,
+        "log": log,
+        "links": [],
+        "run": "%d-%d" % (os.getpid(), time.time_ns()),
+    }
+    if not run_steps(name, rel, WEB_STEPS):
+        return 1, None
+    base = git(row["path"], "rev-parse", "--verify", "-q", sha + "~1^{commit}")
+    if base and not marker(name, "shipped"):
+        write_marker(
+            name, "shipped", base, git(row["path"], "rev-parse", base + "^{tree}"), stamp()
+        )
+    write_marker(name, "live", sha, tree, stamp(), rel["run"])
+    return 0, rel
+
+
+def run_steps(name, rel, steps):
+    row, sha = rel["row"], rel["sha"]
+    shipped = marker(name, "shipped")
+    vals = {
+        "path": row["path"],
+        "sha": sha,
+        "sha9": sha[:9],
+        "name": name,
+        "mdaai": str(MDAAI),
+        "prev": shipped[0] if shipped else sha + "~1",
+    }
+    for st in steps:
+        cmd = row[st]
+        for k, v in vals.items():
+            cmd = cmd.replace("{%s}" % k, shlex.quote(v))
+        rc, out = run_logged(cmd, rel["log"], cwd=row["path"], shell=True)
+        rel["links"] += [l[5:].strip() for l in out.splitlines() if l.startswith("LINK ")]
+        if rc:
+            live = " (web version %s is live)" % sha[:9] if st in APP_STEPS else ""
+            say("SHIP-RED %s %s%s" % (name, st, live), name, "SHIP-RED", 1)
+            return False
+    return True
+
+
+def replaced_by(name, rel):
+    try:
+        w = (BUNDLE / (name + ".live")).read_text(encoding="utf-8").split()
+    except OSError:
+        return None
+    return w[0] if len(w) == 5 and w[4] != rel["run"] else None
+
+
+def ship_apps(name, rel):
+    sha, path = rel["sha"], rel["row"]["path"]
+    with open(BUNDLE / (name + ".apps.lock"), "w") as lk:
+        while True:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+            except BlockingIOError:
+                held = False
+            newer = replaced_by(name, rel)
+            if newer:
+                say(
+                    "SHIP-APPS %s %s replaced by %s" % (name, sha[:9], newer[:9]),
+                    name,
+                    "SHIP-APPS",
+                    0,
+                )
+                return 0
+            if held:
+                break
+            time.sleep(APPS_POLL)
+        if not run_steps(name, rel, APP_STEPS):
+            return 1
+        cur = marker(name, "shipped")
+        older = (
+            cur
+            and cur[0] != sha
+            and subprocess.run(
+                ["git", "-C", path, "merge-base", "--is-ancestor", sha, cur[0]],
+                capture_output=True,
+            ).returncode
+            == 0
+        )
+        if not older:
+            write_marker(name, "shipped", sha, rel["tree"], stamp())
+    say("SHIPPED %s %s %s" % (name, sha[:9], " ".join(rel["links"]) or "-"), name, "SHIPPED", 0)
+    return 0
+
+
+def landed(fid):
+    try:
+        return fid in (ROOT / "state/jobs/LANDED.txt").read_text(encoding="utf-8").split()
+    except OSError:
+        return False
+
+
+def didnt(fid):
+    try:
+        last = (ROOT / "state/workers" / (fid + ".result")).read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return last.splitlines()[-1].startswith("DIDNT") if last else False
+
+
+def culprit_state(name):
+    try:
+        w = (BUNDLE / (name + ".culprit")).read_text(encoding="utf-8").split("\t")
+        return {"card": w[0], "merge": w[1], "fix": w[2], "state": w[3].strip()}
+    except (OSError, IndexError):
+        return None
+
+
+def default_fix(path, card, merge, fid, jobs, log):
+    wt = Path(os.environ.get("CARD_WORKTREE_BASE", "/opt/mdaai/work/worktrees")) / fid
+    p = subprocess.run([str(HERE / "card-worktree"), path, fid], capture_output=True, text=True)
+    if p.returncode or not wt.is_dir():
+        return 1, "card-worktree %s: %s" % (fid, (p.stdout + p.stderr).strip()[-300:])
+    try:
+        tail = Path(log).read_text(encoding="utf-8")[-6000:]
+    except OSError:
+        tail = "-"
+    brief = f"""ID {fid}
+ROLE: Opus fix round (bundle full CI red) for landed card {card} (bundled CI; max ONE such round, then revert).
+Worktree {wt}, branch card/{fid} from the base tip (stay on it). Repo {path}.
+The full CI of the base tip is RED in jobs {jobs}; htim bundle bisect names merge {merge} (card {card}) as the first red one.
+The original card brief still binds (scope, project AGENTS.md/docs/adr): state/jobs/prompts/src/{card}.md
+DO: find the real cause in what {card} changed and fix it (never skip/disable a test or weaken a check). Run the red jobs:
+`bin/main-ops/ci-local <worktree> --jobs {jobs}` is autoland's step, not yours: run the filtered tests of those jobs.
+If the failure is infra (runner/disk/network), stop with DIDNT WHY:INFRA.
+Commit to card/{fid} (author: the owner, no trailers). Never land, push, or merge into the base. autoland smokes, judges, lands.
+NO SHORTCUTS: no fakes/mocks/stand-ins, no skipped tests.
+--- ci-local log tail ---
+{tail}
+--- end ---
+Final line exactly: `DID {fid} <evidence: commits + tests run>` or `DIDNT {fid} WHY:<OWN|DEP|SPEC|TOOL|INFRA> <reason>`.
+"""
+    bp = ROOT / "state/workers" / (fid + ".brief.md")
+    bp.parent.mkdir(parents=True, exist_ok=True)
+    bp.write_text(brief, encoding="utf-8")
+    p = subprocess.run(
+        [str(HERE / "claude-worker.sh"), fid, "opus", str(bp), str(wt)],
+        capture_output=True,
+        text=True,
+    )
+    ok = p.returncode == 0 and "LAUNCHED" in p.stdout
+    return (0 if ok else 1), (p.stdout + p.stderr).strip()[-300:]
+
+
+def default_revert(path, card, merge, name):
+    rid = card + "-RV1"
+    wt = Path(os.environ.get("CARD_WORKTREE_BASE", "/opt/mdaai/work/worktrees")) / rid
+    p = subprocess.run([str(HERE / "card-worktree"), path, rid], capture_output=True, text=True)
+    if p.returncode or not wt.is_dir():
+        return 1, "card-worktree %s: %s" % (rid, (p.stdout + p.stderr).strip()[-300:])
+    p = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(wt),
+            "revert",
+            "-m",
+            "1",
+            "--no-edit",
+            merge,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return p.returncode, "branch card/%s %s" % (rid, (p.stdout + p.stderr).strip()[-200:])
+
+
+def act_on_culprit(name, row, card, merge, jobs, log):
+    cs = culprit_state(name)
+    cpath = BUNDLE / (name + ".culprit")
+    if cs and cs["card"] == card and cs["state"] == "reverted":
+        return "reverted"
+    if cs and cs["card"] == card:
+        if not (landed(cs["fix"]) or didnt(cs["fix"])):
+            return "pending"
+        env = os.environ.get("SHIP_REVERT_CMD")
+        if env:
+            rc, out = run_logged([*shlex.split(env), row["path"], card, merge, name], log)
+        else:
+            rc, out = default_revert(row["path"], card, merge, name)
+        if rc:
+            inbox(name, "BUNDLE-REVERT-FAIL", rc, "%s %s: %s" % (card, merge[:9], out[-300:]))
+            return "revert-failed"
+        with open(BUNDLE / "reopened.tsv", "a", encoding="utf-8") as f:
+            f.write("%s\t%s\t%s\t%s\t%s\n" % (card, merge, name, cs["fix"], stamp()))
+        cpath.write_text("%s\t%s\t%s\treverted\n" % (card, merge, cs["fix"]), encoding="utf-8")
+        inbox(
+            name,
+            "BUNDLE-REVERT",
+            1,
+            "BUNDLE-REVERT %s %s merge %s reverted (%s still red after fix %s): land the revert, card reopened %s"
+            % (name, card, merge[:9], ",".join(jobs) or "full", cs["fix"], out),
+        )
+        return "revert"
+    fid = card + "-BF1"
+    env = os.environ.get("SHIP_FIX_CMD")
+    if env:
+        rc, out = run_logged(
+            [*shlex.split(env), row["path"], card, merge, fid, ",".join(jobs) or "-", str(log)], log
+        )
+    else:
+        rc, out = default_fix(row["path"], card, merge, fid, ",".join(jobs) or "-", str(log))
+    if rc:
+        inbox(name, "BUNDLE-FIX-FAIL", rc, "%s %s: %s" % (card, fid, out[-300:]))
+        return "fix-failed"
+    cpath.write_text("%s\t%s\t%s\tfixing\n" % (card, merge, fid), encoding="utf-8")
+    return "fix"
+
+
+def full_mode(name, tag):
+    row = repo_row(name)
+    if not row or not os.path.isdir(row["path"]):
+        say("%s %s RED - cards=0 no-config" % (tag, name), name, tag, 2)
+        return 2
+    sha = git(row["path"], "rev-parse", "--verify", "-q", row["rev"] + "^{commit}")
+    tree = git(row["path"], "rev-parse", sha + "^{tree}") if sha else ""
+    if not tree:
+        say("%s %s RED - cards=0 no-rev %s" % (tag, name, row["rev"]), name, tag, 2)
+        return 2
+    cards = status(name, row["path"])
+    red = marker(name, "red")
+    if red and red[1] == tree:
+        print(
+            "%s %s RED %s cards=%d same-red-tree jobs=%s"
+            % (tag, name, sha[:9], cards, ",".join(red[2]) or "-")
+        )
+        return 1
+    log = BUNDLE / ("%s.%s.log" % (name, tag.split("-")[0].lower()))
+    green_before = marker(name, "green")
+    rc, skipped, jobs = full_run(name, row, sha, tag.split("-")[0], log)
+    if rc == 0:
+        (BUNDLE / (name + ".culprit")).unlink(missing_ok=True)
+        line = "%s %s GREEN %s cards=%d%s" % (
+            tag,
+            name,
+            sha[:9],
+            0 if skipped else cards,
+            " skipped=same-tree" if skipped else "",
+        )
+        say(line, None if skipped else name, tag, 0)
+        return 0
+    extra = " jobs=%s" % (",".join(jobs) or "-")
+    if not green_before:
+        line = "%s %s RED %s cards=%d%s culprit=- (no green full run to bisect from)" % (
+            tag,
+            name,
+            sha[:9],
+            cards,
+            extra,
+        )
+        say(line, name, tag, 1)
+        return 1
+    bis = [
+        *HTIM,
+        "bundle",
+        "bisect",
+        "--ledger",
+        str(ledger(name)),
+        "--repo",
+        row["path"],
+        "--good",
+        green_before[0],
+        "--bad",
+        sha,
+        "--",
+        *CI_LOCAL,
+        ".",
+        *(["--jobs", ",".join(jobs)] if jobs else ["--full"]),
+        "--id",
+        "BISECT-%s-%s" % (name, sha[:9]),
+    ]
+    brc, bout = run_logged(bis, log)
+    m = re.search(r"^BUNDLE-CULPRIT (\S+) (\S+)", bout, re.M)
+    if brc or not m or m.group(2) == "-":
+        why = (
+            m.group(1)[:9] + " no-card"
+            if m
+            else ("noculprit" if brc == 3 else "bisect-rc=%d" % brc)
+        )
+        say(
+            "%s %s RED %s cards=%d%s culprit=- %s" % (tag, name, sha[:9], cards, extra, why),
+            name,
+            tag,
+            1,
+        )
+        return 1
+    merge, card = m.group(1), m.group(2)
+    action = act_on_culprit(name, row, card, merge, jobs, log)
+    line = "%s %s RED %s cards=%d%s culprit=%s merge=%s action=%s" % (
+        tag,
+        name,
+        sha[:9],
+        cards,
+        extra,
+        card,
+        merge[:9],
+        action,
+    )
+    say(line, name, tag, 1)
+    return 1
+
+
+def queue_busy():
+    q = Path(os.environ.get("SHIP_CI_QUEUE", "/tmp/ci-local-queue"))
+    try:
+        names = os.listdir(q)
+    except OSError:
+        return False
+    for t in names:
+        parts = t.split("-")
+        if len(parts) >= 2 and parts[1].isdigit():
+            try:
+                os.kill(int(parts[1]), 0)
+                return True
+            except PermissionError:
+                return True
+            except OSError:
+                continue
+    return False
+
+
+def crunch():
+    try:
+        for l in (ROOT / "state/rules/MODE").read_text(encoding="utf-8").splitlines():
+            if l.strip() and not l.lstrip().startswith("#"):
+                return l.split()[0].upper() in ("CRUNCH", "MODE=CRUNCH")
+    except OSError:
+        pass
+    return False
+
+
+def idle(name):
+    row = repo_row(name)
+    if not crunch():
+        print("IDLE-SKIP %s mode (state/rules/MODE is not CRUNCH)" % name)
+        return 0
+    if marker(name, "red"):
+        print(
+            "IDLE-SKIP %s red (state/bundle/%s.red: only a daily or ship full run clears it)"
+            % (name, name)
+        )
+        return 0
+    if queue_busy():
+        print("IDLE-SKIP %s queue (ci-local tickets waiting)" % name)
+        return 0
+    n = status(name, row["path"]) if row else 0
+    if n < IDLE_MIN:
+        print("IDLE-SKIP %s cards=%d (< %d since green)" % (name, n, IDLE_MIN))
+        return 0
+    return full_mode(name, "IDLE-CI")
+
+
+def main(argv):
+    mode = "ship"
+    if argv and argv[0] in ("--daily", "--idle"):
+        mode, argv = argv[0][2:], argv[1:]
+    want = None
+    if "--sha" in argv:
+        i = argv.index("--sha")
+        if i + 1 >= len(argv) or argv[i + 1].startswith("-") or mode != "ship":
+            sys.stderr.write(
+                "ship: --sha <sha> only with `ship <repo>`\n" + __doc__.split("\n\n")[0] + "\n"
+            )
+            return 2
+        want = argv[i + 1]
+        del argv[i : i + 2]
+    if len(argv) != 1 or argv[0].startswith("-"):
+        sys.stderr.write(__doc__.split("\n\n")[0] + "\n")
+        return 2
+    name = argv[0]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        sys.stderr.write("ship: bad repo name %r\n" % name)
+        return 2
+    if os.environ.get("MDAAI_WORKER_ID"):
+        print(
+            "SHIP-REFUSED %s worker (%s): ship/daily/idle are MAIN and timer only"
+            % (name, os.environ["MDAAI_WORKER_ID"])
+        )
+        return 3
+    if want:
+        row = repo_row(name)
+        if not row or not os.path.isdir(row["path"]):
+            sys.stderr.write("ship: no config/path for %s\n" % name)
+            return 2
+        full = git(row["path"], "rev-parse", "--verify", "-q", want + "^{commit}")
+        rev = git(row["path"], "rev-parse", "--verify", "-q", row["rev"] + "^{commit}")
+        if (
+            not full
+            or not rev
+            or subprocess.run(
+                ["git", "-C", row["path"], "merge-base", "--is-ancestor", full, rev],
+                capture_output=True,
+            ).returncode
+        ):
+            sys.stderr.write(
+                "ship: --sha %s is not an ancestor of (or equal to) %s in %s\n"
+                % (want, row["rev"], name)
+            )
+            return 2
+        want = full
+    BUNDLE.mkdir(parents=True, exist_ok=True)
+    with open(BUNDLE / (name + ".lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if mode == "daily":
+            return full_mode(name, "DAILY-CI")
+        if mode == "idle":
+            return idle(name)
+        rc, rel = ship_web(name, want)
+    return ship_apps(name, rel) if rel else rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

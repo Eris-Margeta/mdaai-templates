@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+# scratch-dir: Gives a scratch folder in memory when it fits, else on disk.
+"""scratch-dir <id> <need_gb> [--pid <n> | --unit] [--mem-only]   scratch folder in memory, else on disk
+scratch-dir --tmpdir <id> [--repo <dir>] [--disk <dir>] [--pid <n> | --unit | --unit-name <u>]
+                           TMPDIR in memory (/dev/shm/mdaai-scratch/<id>) for repo MDAAI-HQ, else disk
+scratch-dir --rm <dir>     remove a folder this tool made (the job calls it when it ends)
+scratch-dir --sweep [--daily | --min-age-h <h>]
+                           remove memory folders of dead jobs (daily/tmpdir: no live process, older than 6 h)
+scratch-dir --status       one line per memory folder
+scratch-dir --install      install user timer mdaai-scratch-sweep (daily 04:50, --sweep --daily)
+
+Prints the new folder.
+- Sized mode (<id> <need_gb>): in memory (/dev/shm/mdaai-scratch/<id>.XXXXXX) only when, after <need_gb> and what the
+  other jobs reserved but have not used yet, 25 GB stay free, all folders together stay under 40 GB and the caller's
+  own unit has no lower memory limit. Else on disk ($TMPDIR when under /opt/mdaai/work/tmp, else /opt/mdaai/work/tmp); with
+  --mem-only: no folder, rc 75.
+- TMPDIR mode (--tmpdir <id> --repo <dir>): /dev/shm/mdaai-scratch/<id> for repo MDAAI-HQ, disk folder (--disk or
+  /opt/mdaai/work/tmp/<id>) for every other repository. Below 15 GB available memory, or above 12 GB used by mdaai-scratch,
+  gives the disk folder and logs one line on stderr.
+Owner of the folder = the calling script (--pid / --unit / --unit-name). DATASAFE P1: only folders under mdaai-scratch
+without a live process are removed; P2: a folder whose owner cannot be read stays; P3: scratch only.
+tmpfs lists files in another order than the disk: no trees of repos whose tests depend on that (exampledb/examplelib).
+Env (tests): SCRATCH_DIR_ROOT, SCRATCH_DIR_DISK, SCRATCH_DIR_MEMINFO, SCRATCH_DIR_MIN_FREE_GB, SCRATCH_DIR_CAP_GB,
+SCRATCH_DIR_TMP_MIN_FREE_GB, SCRATCH_DIR_TMP_MAX_USED_GB, SCRATCH_DIR_TMP_SWEEP_AGE_H, SCRATCH_DIR_NOW,
+SCRATCH_DIR_UNIT_DIR, SCRATCH_DIR_SYSTEMCTL; SCRATCH_DIR_OFF=1 = always disk."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+GB = 1 << 30
+ROOT = Path(os.environ.get("SCRATCH_DIR_ROOT") or "/dev/shm/mdaai-scratch")
+DISK = Path(os.environ.get("SCRATCH_DIR_DISK") or "/opt/mdaai/work/tmp")
+JOBS = ROOT / ".jobs"
+MIN_FREE = float(os.environ.get("SCRATCH_DIR_MIN_FREE_GB") or 25)
+CAP = float(os.environ.get("SCRATCH_DIR_CAP_GB") or 40)
+TMP_MIN_FREE = float(
+    os.environ.get("SCRATCH_DIR_TMP_MIN_FREE_GB") or os.environ.get("SCRATCH_DIR_MIN_FREE_GB") or 15
+)
+TMP_MAX_USED = float(os.environ.get("SCRATCH_DIR_TMP_MAX_USED_GB") or 12)
+TMP_SWEEP_AGE_H = float(os.environ.get("SCRATCH_DIR_TMP_SWEEP_AGE_H") or 6)
+SWEEP_UNIT = "mdaai-scratch-sweep"
+LOCK_WAIT = 10.0
+
+
+def now_ts():
+    v = os.environ.get("SCRATCH_DIR_NOW")
+    return float(v) if v else time.time()
+
+
+def stat_fields(pid):
+    try:
+        f = Path("/proc/%d/stat" % pid).read_text().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except PermissionError:
+        return "unreadable"
+    except (OSError, IndexError):
+        return None
+    return None if f[0] in "ZX" else f
+
+
+def cgroup_of(pid):
+    try:
+        return Path("/proc/%d/cgroup" % pid).read_text().strip().rsplit("::", 1)[-1]
+    except OSError:
+        return ""
+
+
+def cmdline(pid):
+    try:
+        return Path("/proc/%d/cmdline" % pid).read_bytes()
+    except OSError:
+        return b""
+
+
+def caller():
+    pid = os.getppid()
+    while True:
+        f = stat_fields(pid)
+        if not f or f == "unreadable":
+            return pid
+        up = int(f[1])
+        if up <= 1 or not cmdline(pid) or cmdline(up) != cmdline(pid):
+            return pid
+        pid = up
+
+
+def unit_name_alive(name):
+    if not name or "/" in name or ".." in name:
+        return False
+    svc = name if name.endswith(".service") else name + ".service"
+    uid = os.getuid()
+    base = Path("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service" % (uid, uid))
+    candidates = [base / "app.slice" / svc / "cgroup.events", base / svc / "cgroup.events"]
+    try:
+        if base.is_dir():
+            candidates.extend(base.glob("*/%s/cgroup.events" % svc))
+    except OSError:
+        pass
+    seen = set()
+    for ev in candidates:
+        if ev in seen:
+            continue
+        seen.add(ev)
+        try:
+            if "populated 1" in ev.read_text():
+                return True
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def alive(m):
+    if m.get("unreadable"):
+        return True
+    if m.get("unit"):
+        try:
+            return "populated 1" in Path("/sys/fs/cgroup%s/cgroup.events" % m["unit"]).read_text()
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    if m.get("unit_name") and unit_name_alive(m["unit_name"]):
+        return True
+    pid, start = m.get("pid"), m.get("start")
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(start, str) or not start:
+        return not bool(m.get("unit_name"))
+    f = stat_fields(pid)
+    if f == "unreadable":
+        return True
+    return bool(f) and f[19] == start
+
+
+def users(path):
+    pre, out = str(path) + "/", []
+    env_exact = b"TMPDIR=" + os.fsencode(str(path))
+    env_pre = env_exact + b"/"
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or int(p) == os.getpid():
+            continue
+        links = ["/proc/%s/cwd" % p, "/proc/%s/exe" % p]
+        try:
+            links += ["/proc/%s/fd/%s" % (p, n) for n in os.listdir("/proc/%s/fd" % p)]
+        except OSError:
+            pass
+        found = False
+        for ln in links:
+            try:
+                if (os.readlink(ln) + "/").startswith(pre):
+                    out.append(int(p))
+                    found = True
+                    break
+            except OSError:
+                continue
+        if found:
+            continue
+        try:
+            env = Path("/proc/%s/environ" % p).read_bytes()
+            for kv in env.split(b"\0"):
+                if kv == env_exact or kv.startswith(env_pre):
+                    out.append(int(p))
+                    break
+        except OSError:
+            continue
+    return out
+
+
+def stop_postgres(path):
+    for pat in ("postmaster.pid", "*/postmaster.pid", "*/*/postmaster.pid"):
+        for f in list(path.glob(pat)):
+            try:
+                pid = int(f.read_text().split("\n", 1)[0])
+                if os.path.realpath("/proc/%d/cwd" % pid) != os.path.realpath(f.parent):
+                    continue
+                os.kill(pid, signal.SIGQUIT)
+            except (OSError, ValueError):
+                continue
+            end = time.time() + 10
+            while stat_fields(pid) and time.time() < end:
+                time.sleep(0.05)
+
+
+def remove(path):
+    common = set()
+    for pat in (".git", "*/.git", "*/*/.git"):
+        for g in path.glob(pat):
+            try:
+                if g.is_file():
+                    gd = Path(g.read_text().split("gitdir:", 1)[1].strip())
+                    if gd.parent.name == "worktrees":
+                        common.add(str(gd.parent.parent))
+            except (OSError, IndexError):
+                pass
+
+    def retry(_fn, p, _exc):
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+            if os.path.isdir(p) and not os.path.islink(p):
+                os.chmod(p, 0o700)
+                shutil.rmtree(p, onerror=lambda *_: None)
+            else:
+                os.unlink(p)
+        except OSError:
+            pass
+
+    for dp, _dns, _fns in os.walk(path):
+        try:
+            if os.lstat(dp).st_mode & 0o700 != 0o700:
+                os.chmod(dp, 0o700)
+        except OSError:
+            pass
+    shutil.rmtree(path, onerror=retry)
+    for c in common:
+        subprocess.run(["git", "--git-dir=" + c, "worktree", "prune"], capture_output=True)
+    return not os.path.lexists(path)
+
+
+def _parse_note(j):
+    try:
+        m = json.loads(j.read_text())
+        if not isinstance(m, dict):
+            raise ValueError("not a dict")
+        has_unit = isinstance(m.get("unit"), str) and bool(m["unit"])
+        has_uname = isinstance(m.get("unit_name"), str) and bool(m["unit_name"])
+        has_pid = (
+            isinstance(m.get("pid"), int)
+            and m["pid"] > 0
+            and isinstance(m.get("start"), str)
+            and bool(m["start"])
+        )
+        if not (has_unit or has_uname or has_pid):
+            raise ValueError("missing owner")
+        return m
+    except (OSError, ValueError):
+        return {"unreadable": True, "need": 0}
+
+
+def jobs():
+    return [
+        (j, ROOT / j.name[: -len(".json")], _parse_note(j)) for j in sorted(JOBS.glob("*.json"))
+    ]
+
+
+def used(path):
+    r = subprocess.run(["du", "-sk", "--", str(path)], capture_output=True, text=True)
+    try:
+        return int(r.stdout.split()[0]) * 1024
+    except (IndexError, ValueError):
+        return 0
+
+
+def sweep(min_age_h=None):
+    n = kept = 0
+    now = now_ts()
+    for note, path, m in jobs():
+        if m.get("unreadable"):
+            kept += 1
+            continue
+        if alive(m):
+            continue
+        req_age_h = (
+            min_age_h
+            if min_age_h is not None
+            else (TMP_SWEEP_AGE_H if m.get("kind") == "tmpdir" else 0.0)
+        )
+        if req_age_h > 0:
+            ts = float(m.get("made") or 0)
+            if path.is_dir() and not path.is_symlink():
+                try:
+                    ts = max(ts, path.stat().st_mtime)
+                except OSError:
+                    kept += 1
+                    continue
+            if ts <= 0 or (now - ts) < req_age_h * 3600:
+                kept += 1
+                continue
+        if path.parent != ROOT or path.name.startswith(".") or path.is_symlink():
+            kept += 1
+            continue
+        if path.is_dir():
+            stop_postgres(path)
+            if users(path) or not remove(path):
+                kept += 1
+                continue
+        note.unlink(missing_ok=True)
+        n += 1
+    return n, kept
+
+
+def lock():
+    try:
+        ROOT.mkdir(mode=0o700, exist_ok=True)
+        st = os.lstat(ROOT)
+        if ROOT.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            return None
+        JOBS.mkdir(mode=0o700, exist_ok=True)
+        f = open(ROOT / ".lock", "w")
+    except OSError:
+        return None
+    end = time.time() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            if time.time() > end:
+                f.close()
+                return None
+            time.sleep(0.05)
+
+
+def mem_available():
+    t = Path(os.environ.get("SCRATCH_DIR_MEMINFO") or "/proc/meminfo").read_text()
+    return int(re.search(r"^MemAvailable:\s+(\d+) kB", t, re.M).group(1)) * 1024
+
+
+def unit_room(cg, held):
+    top = "/sys/fs/cgroup"
+    room, p = float("inf"), Path(top + cg)
+    while cg and str(p) not in (top, "/"):
+        for name in ("memory.max", "memory.high"):
+            try:
+                lim = (p / name).read_text().strip()
+                if lim != "max":
+                    cur = int((p / "memory.current").read_text())
+                    rel = str(p)[len(top) :] + "/"
+                    mine = sum(b for c, b in held if (c + "/").startswith(rel))
+                    room = min(room, int(lim) - cur - mine)
+            except (OSError, ValueError):
+                pass
+        p = p.parent
+    return room
+
+
+def in_memory(ident, need, owner):
+    if os.environ.get("SCRATCH_DIR_OFF") == "1":
+        return None, "SCRATCH_DIR_OFF=1"
+    lk = lock()
+    if lk is None:
+        return None, "no lock on or no own folder %s" % ROOT
+    with lk:
+        sweep()
+        total, held = 0, []
+        for _n, path, m in jobs():
+            u, r = used(path), int(m.get("need", 0) * GB)
+            total += max(u, r)
+            held.append((m.get("cg", ""), max(0, r - u)))
+        want = need * GB
+        promised = sum(b for _c, b in held)
+        free = mem_available() - promised
+        if free - want < MIN_FREE * GB:
+            return None, "memory short: %.0f GB free, need %g, %g must stay" % (
+                free / GB,
+                need,
+                MIN_FREE,
+            )
+        if total + want > CAP * GB:
+            return None, "cap: %.0f of %g GB taken, need %g" % (total / GB, CAP, need)
+        if os.statvfs(ROOT).f_flag & os.ST_NOEXEC:
+            return None, "%s is mounted noexec, so no program can run there" % ROOT
+        if shutil.disk_usage(ROOT).free - promised < want:
+            return None, "%s is full" % ROOT
+        if unit_room(owner["cg"], held) < want + GB:
+            return None, "memory limit of the unit"
+        while True:
+            name = "%s.%s" % (ident, os.urandom(3).hex())
+            path, note = ROOT / name, JOBS / (name + ".json")
+            if not note.exists() and not path.exists():
+                break
+        note.write_text(json.dumps(dict(owner, need=need, made=int(time.time()))))
+        path.mkdir(mode=0o700)
+        return path, ""
+
+
+def repo_name(repo_arg):
+    if not repo_arg:
+        return ""
+    if repo_arg == "MDAAI-HQ":
+        return "MDAAI-HQ"
+    try:
+        cur = Path(repo_arg).resolve()
+    except OSError:
+        return ""
+    if cur.is_file():
+        cur = cur.parent
+    if not cur.is_dir():
+        return ""
+    for p in (cur, *cur.parents):
+        g = p / ".git"
+        if g.is_dir():
+            return p.name
+        if g.is_file():
+            try:
+                line = g.read_text().splitlines()[0]
+                if not line.startswith("gitdir:"):
+                    return ""
+                gd = Path(line.split("gitdir:", 1)[1].strip())
+                if not gd.is_absolute():
+                    gd = (p / gd).resolve()
+                else:
+                    gd = gd.resolve()
+                cd = gd / "commondir"
+                if cd.is_file():
+                    common = (gd / cd.read_text().strip()).resolve()
+                else:
+                    common = gd
+                if common.name == ".git":
+                    return common.parent.name
+                return common.name[:-4] if common.name.endswith(".git") else common.name
+            except (OSError, IndexError):
+                return ""
+        if (p / "HEAD").is_file() and (p / "objects").is_dir():
+            return p.name[:-4] if p.name.endswith(".git") else p.name
+    return ""
+
+
+def is_mdaai_repo(repo_arg):
+    return repo_name(repo_arg) == "MDAAI-HQ"
+
+
+def _same_tmpdir_owner(old, owner):
+    if old.get("kind") != "tmpdir" or old.get("unreadable"):
+        return False
+    if owner.get("unit_name") and old.get("unit_name") == owner.get("unit_name"):
+        return True
+    if (
+        owner.get("pid")
+        and old.get("pid") == owner.get("pid")
+        and old.get("start") == owner.get("start")
+    ):
+        return True
+    return False
+
+
+def in_memory_tmpdir(ident, owner):
+    if os.environ.get("SCRATCH_DIR_OFF") == "1":
+        return None, "SCRATCH_DIR_OFF=1"
+    lk = lock()
+    if lk is None:
+        return None, "no lock on or no own folder %s" % ROOT
+    with lk:
+        sweep()
+        avail = mem_available()
+        if avail < TMP_MIN_FREE * GB:
+            return None, "available memory %.1f GB < %g GB" % (avail / GB, TMP_MIN_FREE)
+        cur_used = used(ROOT)
+        if cur_used > TMP_MAX_USED * GB:
+            return None, "%s uses %.1f GB > %g GB" % (ROOT, cur_used / GB, TMP_MAX_USED)
+        if shutil.disk_usage(ROOT).free < GB:
+            return None, "%s has < 1 GB free" % ROOT
+        path, note = ROOT / ident, JOBS / (ident + ".json")
+        if path.is_symlink():
+            return None, "%s is a symlink" % path
+        if note.exists():
+            old = _parse_note(note)
+            if _same_tmpdir_owner(old, owner):
+                note.write_text(json.dumps(dict(owner, need=0, made=int(now_ts()), kind="tmpdir")))
+                path.mkdir(mode=0o700, exist_ok=True)
+                return path, ""
+            if (
+                not old.get("unreadable")
+                and not alive(old)
+                and (not path.exists() or (not users(path) and remove(path)))
+            ):
+                note.unlink(missing_ok=True)
+            else:
+                while True:
+                    name = "%s.%s" % (ident, os.urandom(3).hex())
+                    path, note = ROOT / name, JOBS / (name + ".json")
+                    if not note.exists() and not path.exists():
+                        break
+        elif path.exists():
+            return None, "%s exists without owner note" % path
+        note.write_text(json.dumps(dict(owner, need=0, made=int(now_ts()), kind="tmpdir")))
+        path.mkdir(mode=0o700)
+        return path, ""
+
+
+def on_disk_tmpdir(ident, disk_arg):
+    target = Path(disk_arg) if disk_arg else (DISK / ident)
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def install_daily_sweep():
+    units = Path(os.environ.get("SCRATCH_DIR_UNIT_DIR") or (Path.home() / ".config/systemd/user"))
+    systemctl = os.environ.get("SCRATCH_DIR_SYSTEMCTL") or "systemctl"
+    script = Path(__file__).resolve()
+    units.mkdir(parents=True, exist_ok=True)
+    (units / (SWEEP_UNIT + ".service")).write_text(
+        "[Unit]\nDescription=MDAAI-HQ daily sweep of dead mdaai-scratch memory folders\n\n"
+        "[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I %s --sweep --daily\nNice=19\n"
+        % script
+    )
+    (units / (SWEEP_UNIT + ".timer")).write_text(
+        "[Unit]\nDescription=MDAAI-HQ daily sweep of dead mdaai-scratch memory folders\n\n"
+        "[Timer]\nOnCalendar=*-*-* 04:50:00 local time\nPersistent=true\n\n"
+        "[Install]\nWantedBy=timers.target\n"
+    )
+    for args in (["daemon-reload"], ["enable", "--now", SWEEP_UNIT + ".timer"]):
+        if subprocess.run([systemctl, "--user", *args]).returncode:
+            print("scratch-dir: systemctl %s failed" % " ".join(args), file=sys.stderr)
+            return 2
+    print(
+        "REGISTRY row (state/fleet/REGISTRY.md): host-main | user timer %s.timer (04:50) | %s --sweep --daily | "
+        "%s | no port, no secret" % (SWEEP_UNIT, script, ROOT)
+    )
+    return 0
+
+
+def on_disk(ident):
+    t = os.environ.get("TMPDIR") or ""
+    ours = os.path.realpath(DISK) + os.sep
+    base = t if t and os.path.isdir(t) and os.path.realpath(t).startswith(ours) else DISK
+    return Path(tempfile.mkdtemp(prefix=ident + ".sd-", dir=base))
+
+
+def rm(arg):
+    p = Path(os.path.abspath(arg))
+    if p.parent == ROOT and not p.name.startswith("."):
+        if p.is_symlink():
+            return 64
+        note = JOBS / (p.name + ".json")
+        if not note.exists():
+            return 64 if os.path.lexists(p) else 0
+        lk = lock()
+        if lk is None:
+            return 75
+        with lk:
+            stop_postgres(p)
+            if os.path.lexists(p) and not remove(p):
+                return 1
+            note.unlink(missing_ok=True)
+        return 0
+    under = os.path.realpath(p.parent) + os.sep
+    if re.search(r"\.sd-[a-z0-9_]{8}$", p.name) and under.startswith(
+        os.path.realpath(DISK) + os.sep
+    ):
+        if p.is_symlink():
+            return 64
+        return 0 if not p.exists() or remove(p) else 1
+    return 64
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("id", nargs="?")
+    ap.add_argument("need_gb", nargs="?", type=float)
+    ap.add_argument("--tmpdir", action="store_true")
+    ap.add_argument("--repo", metavar="DIR")
+    ap.add_argument("--disk", metavar="DIR")
+    ap.add_argument("--pid", type=int)
+    ap.add_argument("--unit", action="store_true")
+    ap.add_argument("--unit-name", metavar="NAME")
+    ap.add_argument("--mem-only", action="store_true")
+    ap.add_argument("--rm", metavar="DIR")
+    ap.add_argument("--sweep", action="store_true")
+    ap.add_argument("--daily", action="store_true")
+    ap.add_argument("--min-age-h", type=float)
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--install", action="store_true")
+    a = ap.parse_args()
+    if a.install:
+        return install_daily_sweep()
+    if a.rm:
+        rc = rm(a.rm)
+        if rc:
+            print("scratch-dir: not removed (rc %d): %s" % (rc, a.rm), file=sys.stderr)
+        return rc
+    if a.sweep:
+        lk = lock()
+        if lk is None:
+            print("scratch-dir sweep: no lock", file=sys.stderr)
+            return 75
+        age = a.min_age_h if a.min_age_h is not None else (TMP_SWEEP_AGE_H if a.daily else None)
+        with lk:
+            print("scratch-dir sweep removed=%d in-use=%d" % sweep(min_age_h=age))
+        return 0
+    if a.status:
+        for _n, path, m in jobs():
+            if m.get("unreadable"):
+                print("%s need=0 used=%.2f owner=unreadable kept" % (path, used(path) / GB))
+                continue
+            who = m.get("unit") or m.get("unit_name") or m.get("pid")
+            st = "alive" if alive(m) else "dead"
+            print(
+                "%s need=%g used=%.2f owner=%s %s"
+                % (path, m.get("need", 0), used(path) / GB, who, st)
+            )
+        return 0
+    good = a.id and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", a.id)
+    if a.tmpdir:
+        if not good:
+            print(__doc__.split("\n\n", 1)[0], file=sys.stderr)
+            return 64
+        if not is_mdaai_repo(a.repo):
+            print(on_disk_tmpdir(a.id, a.disk))
+            return 0
+        pid = a.pid or caller()
+        f, cg = stat_fields(pid), cgroup_of(pid)
+        if not f or f == "unreadable":
+            print("scratch-dir: no process %d" % pid, file=sys.stderr)
+            return 64
+        owner = {
+            "pid": pid,
+            "start": f[19],
+            "cg": cg,
+            "unit": cg if a.unit else "",
+            "unit_name": a.unit_name or "",
+        }
+        try:
+            path, why = in_memory_tmpdir(a.id, owner)
+        except Exception as e:
+            path, why = None, "%s: %s" % (type(e).__name__, e)
+        if path is None:
+            print("scratch-dir: disk (%s)" % why, file=sys.stderr)
+            if a.mem_only:
+                return 75
+            path = on_disk_tmpdir(a.id, a.disk)
+        print(path)
+        return 0
+    if not good or not a.need_gb or not 0 < a.need_gb < 1e4:
+        print(__doc__.split("\n\n", 1)[0], file=sys.stderr)
+        return 64
+    pid = a.pid or caller()
+    f, cg = stat_fields(pid), cgroup_of(pid)
+    if not f or f == "unreadable":
+        print("scratch-dir: no process %d" % pid, file=sys.stderr)
+        return 64
+    owner = {"pid": pid, "start": f[19], "cg": cg, "unit": cg if a.unit else ""}
+    try:
+        path, why = in_memory(a.id, a.need_gb, owner)
+    except Exception as e:
+        path, why = None, "%s: %s" % (type(e).__name__, e)
+    if path is None:
+        print("scratch-dir: disk (%s)" % why, file=sys.stderr)
+        if a.mem_only:
+            return 75
+        path = on_disk(a.id)
+    print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1140 @@
+#!/usr/bin/env python3
+# handover-pack: packs every handover file for a new main session and checks it was all read.
+# Run by the handover script, its timer and the handover checks; the old session then watches.
+# Without it, a new session can start from cut or half-read notes and lose open work.
+"""handover-pack: the new MAIN gets every handover file in full, and that is proven
+
+  build <ver>     freeze the live state and the WHOLE handover notes into private/main/pack/v<ver>/ (no trimming; long files split
+                  at line ends, each file = one plain Read) + MANIFEST.tsv; pack/current -> it. Each fact stands once, in its
+                  full version: files 1-4 = the four parts of ENTRY-more.md + any ENTRY line that is not in it, 5 = the notes,
+                  6 = the rest of ENTRY-more.md. Prints the size. Only live work is in the
+                  pack: the last section of ENTRY-more.md (old to-do lines, promises without a near date) stays there, whole;
+                  the pack has one line per group with its count and the command that lists it.
+  size [--next]   KB of the pack of this version (--next, or no such pack: of the one that would be built now); above LIMIT_KB
+                  exit 1 with the biggest section named. handover-gate --start and rehearse run it.
+  check [--ver N] the debug statement: per file bytes and read in full yes/no, proven from the session's own transcript
+                  (what the model received is compared line by line with the file), running workers, open promises.
+                  exit 0 = everything read in full, 1 = something is missing (named)
+  swap <ver>      run by the timer main-handover.sh sets: the new MAIN starts in a second window of tmux session main, the old
+                  one moves, alive, to session standby-v<old>. Then it goes on as watch. state/main/handover.json = the open
+                  handover (both session ids); the gates refuse the old session everything but the check.
+  watch <ver>     one at a time, until the handover is closed: sends the new session what it has not read, brings its debug
+                  statement to the old session, carries the old session's messages and owner messages that still reached the
+                  old session to the new one, archives the old one ONLY after `handover-confirm ok`. New session dead: the
+                  old one is MAIN again (rollback). Whatever does not move on by itself starts bin/main-ops/handover-doctor.
+  rollback <ver> <why>  the old session is MAIN again, the new one is closed.
+  rehearse        run by ctx-gate 50k before the handover is due: dry run now, so that nothing is left to clear later.
+                  Result: state/main/rehearsal.txt; a refusal is sent to MAIN at once.
+Test hooks: MDAAI_ROOT, MDAAI_TRANSCRIPTS, MDAAI_LOOP, HP_WAKE (command, gets the text as $1), and in seconds HP_POLL,
+HP_NUDGE, HP_GIVEUP, HP_START (new session up), HP_ANSWER (old session's answer), HP_QUIET, HP_QUIET_MAX, HP_KEY.
+"""
+
+import contextlib
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+ROOT = Path(os.environ.get("MDAAI_ROOT") or HERE.parent.parent)
+PACK = ROOT / "private/main/pack"
+TRANS = Path(
+    os.environ.get("MDAAI_TRANSCRIPTS") or Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(ROOT.resolve()))
+)
+SOURCES = (
+    ("1-ENTRY", "private/main/ENTRY.md"),
+    ("2-ENTRY-2", "private/main/ENTRY-2.md"),
+    ("3-ENTRY-3", "private/main/ENTRY-3.md"),
+    ("4-ENTRY-4", "private/main/ENTRY-4.md"),
+    ("5-NOTES", "private/main/handover-notes.md"),
+    ("6-MORE", "private/main/ENTRY-more.md"),
+)
+PART = 36000
+LINE = 1800
+KEEP_PACKS = 3
+LIMIT_KB = 120
+MORE = "private/main/ENTRY-more.md"
+NOTES = "private/main/handover-notes.md"
+NOT_SHOWN = "## 7 NOT SHOWN AT THE START"
+
+
+os.environ.setdefault("TZ", "UTC")
+time.tzset()
+os.environ["TMUX_TMPDIR"] = os.environ.get("MDAAI_TMUX_TMPDIR") or os.path.expanduser("~/.mdaai-tmux")
+
+
+def env_s(name, default):
+    return float(os.environ.get(name) or default)
+
+
+def log(line):
+    with open(ROOT / "state/main/restarts.log", "a") as f:
+        f.write(time.strftime("%FT%TZ ", time.gmtime()) + line + "\n")
+
+
+def wrap(text):
+    out = []
+    for line in text.splitlines():
+        line = re.sub(r"[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]", " ", line)
+        while len(line) > LINE:
+            cut = line.rfind(" ", LINE // 2, LINE) + 1 or LINE
+            out.append(line[:cut])
+            line = "  (line goes on) " + line[cut:]
+        out.append(line)
+    return out
+
+
+def split(lines):
+    parts, cur, size = [], [], 0
+    for l in lines:
+        n = len(l.encode()) + 1
+        if cur and size + n > PART:
+            parts.append(cur)
+            cur, size = [], 0
+        cur.append(l)
+        size += n
+    return parts + [cur] if cur else parts
+
+
+def flat(line):
+    return " ".join(line.split())
+
+
+def without_notes(more, notes):
+    have, out, inside = {flat(l) for l in notes}, [], False
+    for l in more:
+        if l.startswith("### Handover notes") and flat(l.split(" | shortened here")[0]).lstrip(
+            "# "
+        ) in {h.lstrip("# ") for h in have}:
+            inside = True
+            out.append("### Handover notes: whole in 5-NOTES")
+            continue
+        if inside and re.match(r"#{1,3} ", l):
+            inside = False
+        row = re.sub(r"^- (?:notes\d+ \| )?", "", l)
+        if not (inside and (flat(l) in have or flat(row) in have)):
+            out.append(l)
+    return out
+
+
+def by_part(more):
+    out, cur, n, chat = {"6-MORE": []}, "6-MORE", 0, False
+    for l in more:
+        if l.startswith("## OWNER CHAT (verbatim"):
+            chat = True
+        elif l.startswith("## END OWNER CHAT"):
+            chat = False
+        elif not chat and n < 4 and l.startswith(f"# ENTRY {n + 1}/4 - "):
+            cur, n = SOURCES[n][0], n + 1
+        elif not chat and n == 4 and l.startswith("## 6 WHERE THINGS LIVE"):
+            cur = "6-MORE"
+        out.setdefault(cur, []).append(l)
+    return out
+
+
+def shown(more):
+    chat, at = False, None
+    for i, l in enumerate(more):
+        if l.startswith("## OWNER CHAT (verbatim"):
+            chat = True
+        elif l.startswith("## END OWNER CHAT"):
+            chat = False
+        elif not chat and l.startswith(NOT_SHOWN + " ("):
+            at = i
+    if at is None:
+        return more, {}
+    top, said, rows, cur = more[:at], {}, {}, None
+    for l in more[at + 1 :]:
+        m = re.match(r"### (\S+) \((\d+)\)$", l)
+        if m:
+            cur = m[1]
+            said[cur], rows[cur] = int(m[2]), []
+        elif l.strip():
+            rows.setdefault(cur, []).append(l)
+    for g, ls in rows.items():
+        line = re.compile(
+            rf"- {said.get(g)} .* not shown; list them: \S+ --hidden {re.escape(str(g))}$"
+        )
+        if said.get(g) != len(ls) or not any(line.match(l) for l in top):
+            raise ValueError(
+                f"{MORE}: group {g} left out with {len(ls)} lines, but the line that counts them is missing or says something else"
+            )
+    return top, {g: (len(ls), sum(len(l.encode()) + 1 for l in ls)) for g, ls in rows.items()}
+
+
+def left_out():
+    groups = shown((ROOT / MORE).read_text(encoding="utf-8", errors="replace").splitlines())[1]
+    return "left out (listed by bin/main-ops/entry-doc --hidden): " + (
+        ", ".join(f"{g} {n} lines {b / 1000:.1f} KB" for g, (n, b) in groups.items()) or "nothing"
+    )
+
+
+def only_here(entry, more):
+    lines, whole, out = set(more), "\n".join(more), []
+    for l in entry:
+        if not l.strip() or l in lines:
+            continue
+        if l.endswith("…") and ("\n" + l[:-1]) in "\n" + whole:
+            continue
+        if MORE in l and re.match(r"- \+?\d+ |\(CUT at ", l):
+            continue
+        m = re.match(r"- ([A-Z-]+) \(\d+\): (.+)$", l)
+        if m:
+            ids = re.sub(
+                r"(\w+)-\{([^{}\s]+)\}",
+                lambda g: " ".join(f"{g[1]}-{x}" for x in g[2].split(",")),
+                m[2],
+            ).split()
+            if all(
+                f"CARD {m[1]}{' WAITING' if i.endswith('!') else ''} {i.rstrip('!')} " in whole
+                for i in ids
+            ):
+                continue
+        out.append(l)
+    return out
+
+
+def plan():
+    src = {}
+    for name, rel in SOURCES:
+        f = ROOT / rel
+        body = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
+        if not body.strip():
+            raise FileNotFoundError(f"{rel} is missing or empty")
+        src[name] = body.splitlines()
+    more, notes = shown(src["6-MORE"])[0], src["5-NOTES"]
+    parts = by_part(without_notes(more, notes))
+    rows = []
+    for name, rel in SOURCES:
+        if name == "5-NOTES":
+            rows.append((name, rel, wrap("\n".join(notes))))
+            continue
+        full = parts.get(name, [])
+        extra = only_here(src[name], more) if name != "6-MORE" else []
+        used = [MORE] * bool(full) + [rel] * bool(extra)
+        if used:
+            rows.append((name, "+".join(used), wrap("\n".join(full + extra))))
+    return rows
+
+
+def sections(files):
+    out, cur, before = {}, "", None
+    for name, lines in files:
+        base = re.sub(r"^\d-|(-\d+of\d+)?(\.md)?$", "", name)
+        if base != before:
+            cur = before = base
+        for l in lines:
+            if base == "NOTES":
+                pass
+            elif cur == "OWNER CHAT":
+                if l.startswith("## END OWNER CHAT"):
+                    cur = base
+            elif l.startswith("## OWNER CHAT (verbatim"):
+                cur = "OWNER CHAT"
+            elif re.match(r"#{1,3} \S", l):
+                cur = re.split(r" \(| - |: ", l.lstrip("# "))[0][:60]
+            out[cur] = out.get(cur, 0) + len(l.encode()) + 1
+    return sorted(((n, s) for s, n in out.items()), reverse=True)
+
+
+def size_line(files, todo=""):
+    secs = sections(files)
+    total = sum(n for n, _ in secs)
+    top = ", ".join(f"{s} {n / 1000:.1f} KB" for n, s in secs[:3])
+    if total <= LIMIT_KB * 1000:
+        return False, f"PACK SIZE {total / 1000:.1f} KB (limit {LIMIT_KB} KB), biggest: {top}"
+    return True, (
+        f"REFUSE PACK SIZE {total / 1000:.1f} KB > {LIMIT_KB} KB, biggest: {top}. Do: sort state/main/QUEUE.md (live to-dos stay, "
+        "the others move whole to state/main/QUEUE-ARCHIVE.md), close what is over in the biggest section, run "
+        f"bin/main-ops/entry-doc{todo}. Never trim to fit."
+    )
+
+
+def size(nxt=False, notes=None):
+    ver = current("version")
+    d = PACK / f"v{ver}"
+    if not nxt and (d / "MANIFEST.tsv").is_file():
+        files = [
+            (fn, (d / fn).read_text(encoding="utf-8").splitlines()) for fn, _, _ in manifest(ver)
+        ]
+        return size_line(
+            files, f" and bin/main-ops/handover-pack build {ver}, then read the new files"
+        )
+    try:
+        files = [(name, lines) for name, _, lines in plan()]
+    except ValueError as e:
+        return True, f"REFUSE PACK {e}. Run bin/main-ops/entry-doc."
+    except FileNotFoundError as e:
+        return False, f"PACK SIZE unknown: {e} (bin/main-ops/entry-doc writes it)"
+    if notes:
+        new = wrap(notes.read_text(encoding="utf-8", errors="replace"))
+        files = [(n, new if n == "5-NOTES" else l) for n, l in files]
+    return size_line(files)
+
+
+def build(ver):
+    d = PACK / f"v{ver}"
+    tmp = PACK / f".v{ver}.{os.getpid()}"
+    try:
+        files = plan()
+        out = left_out()
+    except (FileNotFoundError, ValueError) as e:
+        sys.exit(f"REFUSE handover pack: {e}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True, mode=0o700)
+    (PACK / ".gitignore").write_text("*\n")
+    rows = []
+    for name, rel, lines in files:
+        parts = split(lines)
+        for i, p in enumerate(parts, 1):
+            fn = f"{name}{f'-{i}of{len(parts)}' if len(parts) > 1 else ''}.md"
+            data = ("\n".join(p) + "\n").encode()
+            (tmp / fn).write_bytes(data)
+            rows.append((fn, len(data), hashlib.sha256(data).hexdigest()[:16], rel))
+    (tmp / "MANIFEST.tsv").write_text("".join("%s\t%d\t%s\t%s\n" % r for r in rows))
+    shutil.rmtree(d, ignore_errors=True)
+    tmp.rename(d)
+    link = PACK / f".current.{os.getpid()}"
+    link.symlink_to(d.name)
+    os.replace(link, PACK / "current")
+    olds = sorted(
+        (p for p in PACK.glob("v*") if re.fullmatch(r"v\d+", p.name)), key=lambda p: int(p.name[1:])
+    )
+    for p in olds[:-KEEP_PACKS]:
+        shutil.rmtree(p, ignore_errors=True)
+    line = size_line([(n, l) for n, _, l in files])[1].replace("REFUSE ", "RED ", 1)
+    print(
+        f"PASS pack v{ver}: {len(rows)} files, {sum(r[1] for r in rows)} B, nothing trimmed; {line}; {out}"
+    )
+
+
+def manifest(ver):
+    out = []
+    for l in (PACK / f"v{ver}/MANIFEST.tsv").read_text().splitlines():
+        fn, size, _, rel = l.split("\t")
+        out.append((fn, int(size), rel))
+    return out
+
+
+def reads(sid):
+    got, calls = {}, {}
+    try:
+        f = open(TRANS / f"{sid}.jsonl", encoding="utf-8", errors="replace")
+    except OSError:
+        return got
+    with f:
+        for raw in f:
+            if "main/pack/" not in raw and "tool_result" not in raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            content = (d.get("message") or {}).get("content")
+            for c in content if isinstance(content, list) else ():
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_use" and c.get("name") == "Read":
+                    m = re.search(
+                        r"private/main/pack/(current|v\d+)/([^/]+)$",
+                        str((c.get("input") or {}).get("file_path", "")),
+                    )
+                    if m:
+                        calls[c.get("id")] = m.groups()
+                elif c.get("type") == "tool_result" and c.get("tool_use_id") in calls:
+                    body = c.get("content")
+                    if isinstance(body, list):
+                        body = "\n".join(x.get("text", "") for x in body if isinstance(x, dict))
+                    seen = got.setdefault(calls[c["tool_use_id"]], {})
+                    for l in str(body or "").split("\n"):
+                        m = re.match(r"\s*(\d+)[\t→](.*)$", l)
+                        if m:
+                            seen[int(m[1])] = m[2]
+    return got
+
+
+def status(ver, sid):
+    got, out = reads(sid), []
+    for fn, size, rel in manifest(ver):
+        want = (PACK / f"v{ver}" / fn).read_text(encoding="utf-8").split("\n")[:-1]
+        seen = dict(got.get(("current", fn), {}))
+        seen.update(got.get((f"v{ver}", fn), {}))
+        miss = sum(seen.get(n, "\0").rstrip() != l.rstrip() for n, l in enumerate(want, 1))
+        out.append((fn, size, rel, miss, len(want)))
+    return out
+
+
+def one(cmd):
+    try:
+        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=90)
+        return (r.stdout.strip().splitlines() or ["unknown"])[0][:300]
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def current(name):
+    try:
+        return (ROOT / "state/main" / name).read_text().strip()
+    except OSError:
+        return ""
+
+
+def check(ver):
+    rows = status(ver, current("session-id"))
+    bad = [r for r in rows if r[3]]
+    print(f"HANDOVER CHECK v{ver} ({time.strftime('%F %H:%M')})")
+    for fn, size, rel, miss, n in rows:
+        print(
+            f"  {'yes' if not miss else 'NO '} {fn}  {size} B{f'  {miss} of {n} lines not read' if miss else ''}"
+        )
+    print("  running workers: " + one([str(ROOT / "bin/main-ops/cards-running")]))
+    try:
+        t = (ROOT / "state/owner/PROMISES.md").read_text(encoding="utf-8", errors="replace")
+        n = str(len(re.findall(r"^- \d\d\.\d\d \d\d:\d\d OPEN\b", t, re.M)))
+    except OSError:
+        n = "unknown"
+    print(f"  open promises: {n}")
+    print(
+        "  everything read in full: YES"
+        if not bad
+        else "  everything read in full: NO -> Read whole: "
+        + ", ".join(f"private/main/pack/current/{r[0]}" for r in bad)
+    )
+    return 1 if bad else 0
+
+
+def module(name, path):
+    ld = importlib.machinery.SourceFileLoader(name, str(path))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ld))
+    sys.modules[name] = m
+    ld.exec_module(m)
+    return m
+
+
+def sender():
+    m = module("hp_watchdog", HERE / "watchdog")
+    host = m.Host(ROOT)
+    host.processes()
+    return host
+
+
+def wake(text):
+    if os.environ.get("HP_WAKE"):
+        return subprocess.run([os.environ["HP_WAKE"], text]).returncode == 0
+    try:
+        return bool(sender().wake(f"<system-reminder>{text}</system-reminder>"))
+    except Exception as e:
+        log(f"handover-pack wake failed: {type(e).__name__}: {e}")
+        return False
+
+
+OPEN = ROOT / "state/main/handover.json"
+
+
+def load():
+    try:
+        h = json.loads(OPEN.read_text())
+        return h if isinstance(h, dict) and h.get("old") else None
+    except (OSError, ValueError):
+        return None
+
+
+def save(h):
+    tmp = OPEN.with_name(f".handover.{os.getpid()}")
+    tmp.write_text(json.dumps(h, indent=1, ensure_ascii=False) + "\n")
+    os.replace(tmp, OPEN)
+
+
+@contextlib.contextmanager
+def edit():
+    with open(ROOT / "state/main/.handover.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        h = load()
+        yield h
+        if h is not None and not h.get("closed"):
+            save(h)
+
+
+def close(h, name):
+    d = ROOT / f"state/out/v{h['ver']}"
+    d.mkdir(parents=True, exist_ok=True)
+    h["closed"] = time.strftime("%F %T")
+    (d / name).write_text(json.dumps(h, indent=1, ensure_ascii=False) + "\n")
+    OPEN.unlink(missing_ok=True)
+
+
+def ids(name, drop=None):
+    p = ROOT / "state/main" / name
+    got = p.read_text().split() if p.is_file() else []
+    if drop in got:
+        got = [i for i in got if i != drop]
+        if got:
+            p.write_text("".join(i + "\n" for i in got))
+        else:
+            p.unlink()
+    return got
+
+
+def tmux(*a):
+    try:
+        r = subprocess.run(["tmux", *a], capture_output=True, text=True, timeout=20)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def proc(pid):
+    try:
+        head, rest = Path(f"/proc/{pid}/stat").read_text(errors="replace").rsplit(")", 1)
+        f = rest.split()
+        return None if f[0] in "ZX" else (int(f[1]), f[19], head.split("(", 1)[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def below(root):
+    kids = {}
+    for p in os.listdir("/proc"):
+        if p.isdigit() and (f := proc(p)):
+            kids.setdefault(f[0], []).append(int(p))
+    out, stack = [], [int(root)]
+    while stack:
+        out.append(p := stack.pop())
+        stack.extend(kids.get(p, ()))
+    return out
+
+
+def pane_of(target):
+    v = (
+        tmux("display-message", "-p", "-t", target, "#{pane_id} #{pane_dead} #{pane_pid}") or ""
+    ).split()
+    return (v[0], int(v[2])) if len(v) == 3 and v[1] == "0" and v[2].isdigit() else None
+
+
+def claude_in(target):
+    p = pane_of(target)
+    return (
+        next((q for q in below(p[1]) if (proc(q) or (0, 0, ""))[2] == "claude"), None)
+        if p
+        else None
+    )
+
+
+def old_claude(h):
+    f = proc(h["old_claude"]) if h.get("old_claude") else None
+    return h["old_claude"] if f and f[1] == h.get("old_start") else None
+
+
+def caller():
+    up, pid = set(), os.getpid()
+    while pid > 1 and pid not in up:
+        up.add(pid)
+        pid = (proc(pid) or (0,))[0]
+    h = load()
+    if h and old_claude(h) in up:
+        return "old"
+    for who, target in (("doctor", "=handover-doctor:"), ("main", "=main:")):
+        if (p := pane_of(target)) and p[1] in up:
+            return who
+    return None
+
+
+def type_into(target, text):
+    if tmux("send-keys", "-t", target, "-l", "--", " ".join(text.split())) is None:
+        return False
+    for _ in range(2):
+        time.sleep(env_s("HP_KEY", 1.5))
+        tmux("send-keys", "-t", target, "Enter")
+    return True
+
+
+def inbox(ident, status, text, path="-"):
+    d = ROOT / "state/inbox"
+    d.mkdir(parents=True, exist_ok=True)
+    text = " ".join(text.split())[:120]
+    with open(d / "inbox.tsv", "a") as f:
+        f.write(f"{time.strftime('%F %T')}\thandover\t{ident}\t{status}\t-\t{text}\t{path}\n")
+
+
+def unit(name, *cmd, after=None):
+    a = ["systemd-run", "--user", "-q", "--collect", f"--unit={name}-{int(time.time())}"]
+    a += [f"--on-active={after}"] if after else []
+    a += [f"--setenv=TMUX_TMPDIR={os.environ['TMUX_TMPDIR']}"]
+    return subprocess.run([*a, *map(str, cmd)], cwd=ROOT).returncode == 0
+
+
+def doctor(reason):
+    log(f"handover doctor called: {reason}")
+    r = subprocess.run([str(HERE / "handover-doctor"), "start", reason], cwd=ROOT)
+    return r.returncode == 0
+
+
+@contextlib.contextmanager
+def watching():
+    with open(ROOT / "state/main/.handover-watch.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
+def ensure_watch(h):
+    with watching() as free:
+        pass
+    if free:
+        unit(f"mdaai-handover-watch-v{h['ver']}", HERE / "handover-pack", "watch", h["ver"])
+
+
+FRESH = ROOT / "state/main/fresh-start.prompt"
+
+
+def back_to(ver, new):
+    (ROOT / "state/main/version").write_text(f"{ver}\n")
+    FRESH.unlink(missing_ok=True)
+    p = ROOT / "state/main/restarts.log"
+    t = re.sub(rf"start fresh v{new}\b", f"start undone v{new}", p.read_text())
+    p.write_text(re.sub(rf"(handover v\d+->v{new}) requested", r"\1 undone", t))
+    subprocess.run([sys.executable, str(HERE / "entry-doc")], cwd=ROOT, stdout=subprocess.DEVNULL)
+
+
+def swap(ver):
+    h = load()
+    if h:
+        return watch(ver)
+    end = time.time() + env_s("HP_QUIET_MAX", 120)
+    while time.time() < end:
+        last = [
+            int(x)
+            for x in (tmux("list-clients", "-t", "=main", "-F", "#{client_activity}") or "").split()
+        ]
+        if not last or time.time() - max(last) >= env_s("HP_QUIET", 10):
+            break
+        time.sleep(env_s("HP_POLL", 3))
+    pane, pid = pane_of("=main:"), claude_in("=main:")
+    old_ver = int(ver) - 1
+    m = re.findall(
+        rf"handover v(\d+)->v{ver} requested", (ROOT / "state/main/restarts.log").read_text()
+    )
+    h = {
+        "ver": int(ver),
+        "old_ver": int(m[-1]) if m else old_ver,
+        "old": current("session-id"),
+        "new": "",
+        "old_pane": pane[0] if pane else "",
+        "old_claude": pid,
+        "old_start": proc(pid)[1] if pid and proc(pid) else "",
+        "armed": (ROOT / "private/main/handover-notes.md").stat().st_mtime - 1,
+        "swapped": time.time(),
+        "messages": [],
+        "forwarded": [],
+        "doctor": {},
+    }
+    if not FRESH.is_file():
+        h["new"], h["old"] = h["old"], (ids("pending-archive") or [""])[-1]
+        h.update(old_pane="", old_claude=None, old_start="")
+        if not h["old"]:
+            log(f"ALERT handover v{ver}: no fresh-start.prompt and no old session; nothing swapped")
+            return 1
+        save(h)
+        return watch(ver)
+    save(h)
+    loop = os.environ.get("MDAAI_LOOP") or str(ROOT / "bin/main-loop.sh")
+    standby = f"standby-v{h['old_ver']}"
+    show = ("-P", "-F", "#{pane_id}")
+    if pane:
+        new = tmux("new-window", "-d", "-t", "=main:", *show, loop)
+    else:
+        new = tmux("new-session", "-d", "-s", "main", "-x", "200", "-y", "50", *show, loop)
+    if not new:
+        OPEN.unlink()
+        back_to(h["old_ver"], ver)
+        log(f"ALERT handover v{ver}: the new window did not open; v{h['old_ver']} stays MAIN")
+        doctor(
+            f"the window for v{ver} did not open; v{h['old_ver']} is still MAIN and the handover must be done"
+        )
+        return 1
+    if (
+        pane and not pid
+    ):
+        tmux("kill-pane", "-t", pane[0])
+    elif pane:
+        tmux("kill-session", "-t", f"={standby}")
+        hold = tmux("new-session", "-d", "-s", standby, *show, "/bin/sleep", "60")
+        if tmux("move-window", "-s", pane[0], "-t", f"={standby}:") is None:
+            tmux("select-window", "-t", new)
+        if hold:
+            tmux("kill-pane", "-t", hold)
+    with edit() as h:
+        h["new_pane"] = new
+    log(f"handover v{ver}: new window {new}; v{h['old_ver']} waits in tmux session {standby}")
+    return watch(ver)
+
+
+def rollback(ver, why):
+    with edit() as h:
+        if not h or str(h["ver"]) != str(ver) or not old_claude(h):
+            return False
+        ghost = current("session-id")
+        main_pane = pane_of("=main:")
+        if main_pane and main_pane[0] != h["old_pane"]:
+            tmux("move-window", "-s", h["old_pane"], "-t", "=main:")
+            tmux("select-window", "-t", h["old_pane"])
+            tmux("kill-window", "-t", main_pane[0])
+        elif not main_pane:
+            tmux("new-session", "-d", "-s", "main", "-x", "200", "-y", "50", "/bin/sleep", "5")
+            tmux("move-window", "-s", h["old_pane"], "-t", "=main:")
+            tmux("select-window", "-t", h["old_pane"])
+        (ROOT / "state/main/session-id").write_text(h["old"] + "\n")
+        ids("pending-archive", drop=h["old"])
+        if ghost and ghost != h["old"]:
+            with open(ROOT / "state/main/retired-ids", "a") as f:
+                f.write(ghost + "\n")
+        back_to(h["old_ver"], ver)
+        h["undone"] = why
+        close(h, f"handover-undone-{int(time.time())}.json")
+        (ROOT / "state/main/.handover-armed").unlink(missing_ok=True)
+    log(f"ALERT handover v{ver} UNDONE: {why}; v{h['old_ver']} ({h['old']}) is MAIN again")
+    inbox(f"v{ver}", "UNDONE", f"{why}; v{h['old_ver']} is MAIN again")
+    type_into(
+        h["old_pane"],
+        f"<system-reminder>HANDOVER UNDONE: {why}. You (v{h['old_ver']}) are MAIN again with all rights; nothing is lost. "
+        "Start your bell again if the memory gate allows it. The handover doctor starts by itself and does the handover; "
+        "do not hand over a second time yourself.</system-reminder>",
+    )
+    return True
+
+
+def records(sid):
+    try:
+        with open(TRANS / f"{sid}.jsonl", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                try:
+                    yield json.loads(raw)
+                except ValueError:
+                    continue
+    except OSError:
+        return
+
+
+def said(sid):
+    for d in records(sid):
+        c = (d.get("message") or {}).get("content")
+        if d.get("type") == "assistant" and isinstance(c, list):
+            yield from (
+                x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text"
+            )
+
+
+def owner_said(sid, since):
+    cap = module("hp_capture", HERE.parent / "gate/owner-capture.py")
+    skip = module("hp_activity", HERE.parent / "gate/owner-activity.py").SKIP_PREFIXES
+    out, seen = [], set()
+    for d in records(sid):
+        for ts, text in cap.owner_texts(d):
+            at = cap.local_time(ts)
+            body = cap.owner_body(text)
+            if at.timestamp() < since or not body or body.startswith(skip):
+                continue
+            if any(m in body for m in cap.SKIP_MARKERS) or body.startswith(cap.RESUME_MARKER):
+                continue
+            key = hashlib.sha1(body.encode()).hexdigest()[:12]
+            if (
+                key not in seen
+            ):
+                seen.add(key)
+                out.append((key, at.strftime("%H:%M:%S"), body))
+    return out
+
+
+def add_message(h, text, by):
+    n = len(h["messages"]) + 1
+    rel = f"state/out/v{h['ver']}/handover-message-{n}.md"
+    p = ROOT / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(
+        f"# HANDOVER MESSAGE {n} for v{h['ver']} from {by} ({time.strftime('%F %H:%M')})\n{text}\n"
+    )
+    h["messages"].append({"n": n, "file": rel, "by": by, "at": time.time(), "sent": 0, "taken": 0})
+    log(f"handover v{h['ver']} message {n} from {by}: {rel}")
+    return n
+
+
+def deliver(h):
+    texts = None
+    for m in h["messages"]:
+        if m["taken"]:
+            continue
+        if m["sent"]:
+            texts = list(said(h["new"])) if texts is None else texts
+            line = next(
+                (
+                    l
+                    for t in texts
+                    for l in t.splitlines()
+                    if re.search(rf"HANDOVER MESSAGE {m['n']}\b", l)
+                ),
+                None,
+            )
+            if line:
+                m["taken"], m["line"] = time.time(), line.strip()[:300]
+                log(f"handover v{h['ver']} message {m['n']} taken in by v{h['ver']}")
+                continue
+        if time.time() - m["sent"] < env_s("HP_NUDGE", 240):
+            continue
+        body = (ROOT / m["file"]).read_text().split("\n", 1)[1]
+        what = f"«{' '.join(body.split())}»" if len(body) <= 1200 else f"Read {m['file']} whole."
+        ok = wake(
+            f"HANDOVER MESSAGE {m['n']} from {m['by']}: {what} (also in {m['file']}). Take it in, write it down "
+            '(bin/main-ops/note "<what>"; an owner order: private/orders/), act on it, and tell the owner in one line that '
+            f'begins with "HANDOVER MESSAGE {m["n"]}" what you did with it.'
+        )
+        if ok:
+            m["sent"] = time.time()
+        elif time.time() - m["at"] > env_s("HP_NUDGE", 240) / 4 and not m.get("belled"):
+            m["belled"] = m["sent"] = time.time()
+            inbox(f"HANDOVER-MESSAGE-{m['n']}", "READ", m["file"], m["file"])
+
+
+def statement(ver, sid):
+    got = ""
+    for t in said(sid):
+        if f"HANDOVER CHECK v{ver}" in t:
+            got = t[t.index(f"HANDOVER CHECK v{ver}") :]
+    return got
+
+
+def ask(h, text):
+    if type_into(h["old_pane"], f"<system-reminder>{text}</system-reminder>"):
+        h["asked"] = time.time()
+        log(f"handover v{h['ver']}: v{h['old_ver']} asked to check")
+
+
+ANSWER = (
+    'Something missing or wrong: bin/main-ops/handover-confirm send "<what the new session must know>" (or a file; may be '
+    "repeated). All right: bin/main-ops/handover-confirm ok . Only ok archives you. Answer with that command, nothing else."
+)
+
+
+def archive(h):
+    pid = old_claude(h)
+    if h.get("old_pane"):
+        tmux("kill-pane", "-t", h["old_pane"])
+    for sig, wait in ((None, 5), (15, 5), (9, 2)):
+        if pid and sig and old_claude(h):
+            with contextlib.suppress(OSError):
+                os.kill(pid, sig)
+        end = time.time() + wait
+        while pid and old_claude(h) and time.time() < end:
+            time.sleep(0.1)
+    for b in h.get("bells", []):
+        stop_bell(*b)
+    with open(ROOT / "state/main/retired-ids", "a") as f:
+        f.write(h["old"] + "\n")
+    ids("pending-archive", drop=h["old"])
+    close(h, "handover.json")
+    log(f"handover v{h['ver']} CONFIRMED by {h['ok']['by']}; archived {h['old']}")
+    inbox(
+        f"v{h['ver']}", "DID", f"v{h['old_ver']} checked by {h['ok']['by']}, confirmed and archived"
+    )
+
+
+def stop_bell(pid, start):
+    f = proc(pid)
+    if f and f[1] == start:
+        with contextlib.suppress(OSError):
+            os.kill(pid, 15)
+
+
+def old_bells(h):
+    for p in below(h["old_claude"]):
+        try:
+            argv = Path(f"/proc/{p}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        f = proc(p)
+        if f and any(a.endswith(b"main-ops/inbox-wait") for a in argv[:3]):
+            h.setdefault("bells", []).append([p, f[1]])
+            stop_bell(p, f[1])
+
+
+def where(h):
+    if not h:
+        return "no handover is open"
+    old, new = f"v{h['old_ver']}", f"v{h['ver']}"
+    if not h.get("up"):
+        at = f"{new} is starting"
+    elif not h.get("read"):
+        at = f"{new} is MAIN and has not yet read everything and shown its debug statement"
+    elif h.get("ok"):
+        at = f"{h['ok']['by']} said ok; {new} still has to take in its messages"
+    else:
+        at = f"{new} is MAIN and has read everything; {old} has not yet said ok"
+    at += f"; {old} is dead" if h.get("old_dead") else ""
+    taken = sum(bool(m["taken"]) for m in h["messages"])
+    return f"{old} -> {new}: {at}; messages taken in: {taken} of {len(h['messages'])}"
+
+
+END, PAGE = 100_000, 20_000
+
+
+def end_pages(sid):
+    out = []
+    for d in records(sid):
+        c = (d.get("message") or {}).get("content")
+        att = d.get("attachment") or {}
+        if d.get("type") == "attachment" and att.get("type") == "queued_command":
+            d, c = {"type": "user", "timestamp": d.get("timestamp")}, str(att.get("prompt"))
+        if d.get("type") not in ("user", "assistant") or d.get("isSidechain"):
+            continue
+        for x in [{"type": "text", "text": c}] if isinstance(c, str) else c or []:
+            if not isinstance(x, dict):
+                continue
+            if x.get("type") == "text":
+                body = x.get("text", "")
+            elif x.get("type") == "tool_use":
+                body = f"[{x.get('name')}] {json.dumps(x.get('input'), ensure_ascii=False)[:600]}"
+            else:
+                continue
+            out.append(f"--- {d['type']} {str(d.get('timestamp') or '')[:19]}\n{body}")
+    text = "\n".join(out)[-END:]
+    return [text[i : i + PAGE] for i in range(0, len(text), PAGE)], len(out)
+
+
+def unread_end(h):
+    pages, count = end_pages(h["old"])
+    r = h.get("doctor_read") or {}
+    if r.get("count") != count:
+        r = {}
+    left = [str(i) for i in range(1, len(pages) + 1) if i not in r.get("pages", [])]
+    return (
+        f"read page {', '.join(left)} of bin/main-ops/handover-doctor transcript <page>"
+        if left
+        else ""
+    )
+
+
+def call_doctor(h, key, reason):
+    if key not in h["doctor"]:
+        h["doctor"][key] = {"at": time.time(), "why": reason}
+        return reason
+    return None
+
+
+def step(h, mem):
+    now, ver, old = time.time(), h["ver"], h["old_ver"]
+    pinned = current("session-id")
+    if pinned != h["old"] and pinned != h["new"]:
+        h["new"] = pinned
+        log(f"handover v{ver}: {pinned} is MAIN, {h['old']} only checks")
+    alive, there = old_claude(h), claude_in("=main:")
+    if (
+        h["new"]
+        and not h.get("up")
+        and any(d.get("type") == "assistant" for d in records(h["new"]))
+    ):
+        h["up"] = now
+    if h.get("up") and there:
+        mem["seen"] = now
+    if h["new"]:
+        if alive:
+            old_bells(h)
+        size = (
+            (TRANS / f"{h['old']}.jsonl").stat().st_size
+            if (TRANS / f"{h['old']}.jsonl").exists()
+            else 0
+        )
+        if size != mem.get("size"):
+            mem["size"] = size
+            for key, at, body in owner_said(h["old"], h["armed"]):
+                if key not in h["forwarded"]:
+                    h["forwarded"].append(key)
+                    text = f"The owner wrote this at {at} to v{old}, during the handover:\n{body}"
+                    add_message(h, text, "the owner")
+    if now - mem.setdefault("seen", max(h["swapped"], mem["start"])) > env_s("HP_START", 180):
+        why = f"the new session v{ver} " + ("is not alive" if h.get("up") else "did not come up")
+        if alive:
+            mem["rollback"] = why
+            return False, None
+        return False, call_doctor(h, "new-dead", f"{why}, and v{old} is dead too")
+    if h.get("up"):
+        deliver(h)
+    if h.get("ok") and there and all(m["taken"] for m in h["messages"]):
+        archive(h)
+        return True, None
+    if not alive and not h.get("ok") and not h.get("old_dead"):
+        h["old_dead"] = now
+        if h.get("old_pane"):
+            tmux("kill-pane", "-t", h["old_pane"])
+        why = f"the old session v{old} died before it had checked v{ver}: do its check"
+        return False, call_doctor(h, "old-dead", why)
+    if not h.get("up"):
+        return False, None
+    late = [m for m in h["messages"] if not m["taken"] and now - m["at"] > env_s("HP_ANSWER", 600)]
+    if late:
+        why = f"v{ver} has not taken in handover message {late[0]['n']} ({late[0]['file']})"
+        if r := call_doctor(h, f"message-{late[0]['n']}", why):
+            return False, r
+    if not h.get("read"):
+        bad = [r for r in status(ver, h["new"]) if r[3]]
+        text = statement(ver, h["new"])
+        if not bad and text:
+            h["read"] = now
+            d = ROOT / f"state/out/v{ver}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "handover-check.txt").write_text(text + "\n")
+            log(f"handover v{ver} READ-IN-FULL proven")
+        elif now - h["up"] > env_s("HP_GIVEUP", 1800):
+            names = (
+                " ".join(r[0] for r in bad)
+                or "all read, but the statement was not shown to the owner"
+            )
+            return False, call_doctor(
+                h, "not-read", f"v{ver} has not read everything in time: {names}"
+            )
+        elif now - mem.setdefault("nudged", h["up"]) > env_s("HP_NUDGE", 240):
+            mem["nudged"] = now
+            nudge(ver, bad)
+        return False, None
+    if h.get("ok") or not alive:
+        return False, None
+    if not h.get("asked"):
+        text = " | ".join(l.strip() for l in statement(ver, h["new"]).splitlines() if l.strip())[
+            :3000
+        ]
+        ask(
+            h,
+            f"HANDOVER: v{ver} is MAIN now. You (v{h['old_ver']}) stay awake only to check it. Its debug statement: «{text}». "
+            "Compare it with the end of your own conversation: last owner messages, promises, running work, decisions. "
+            + ANSWER,
+        )
+    elif h["messages"] and h["messages"][-1]["by"] == f"v{old}":
+        m = h["messages"][-1]
+        if (
+            m["taken"]
+            and h.get("again") != m["n"]
+            and now - m["taken"] > env_s("HP_NUDGE", 240) / 4
+        ):
+            h["again"] = m["n"]
+            ask(h, f"HANDOVER: v{ver} took your message {m['n']} in: «{m['line']}». " + ANSWER)
+    if h.get("asked") and now - max(h["asked"], *(m["at"] for m in h["messages"]), 0) > env_s(
+        "HP_ANSWER", 600
+    ):
+        return False, call_doctor(
+            h,
+            "no-answer",
+            f"v{h['old_ver']} did not answer the check within {int(env_s('HP_ANSWER', 600)) // 60} minutes",
+        )
+    return False, None
+
+
+def nudge(ver, bad):
+    names = ", ".join(f"private/main/pack/current/{r[0]} ({r[3]} of {r[4]} lines)" for r in bad)
+    if not bad:
+        text = (
+            "HANDOVER RULE: everything is read. Now run bin/main-ops/handover-pack check and put its output, "
+            "as it is, into a message to the owner."
+        )
+    else:
+        text = (
+            f"HANDOVER RULE: not yet read in full: {names}. Read each one whole now (plain Read), then run "
+            "bin/main-ops/handover-pack check and show the owner its output."
+        )
+    if wake(text):
+        log(f"handover v{ver} read check: told MAIN what is missing: {len(bad)} file(s)")
+
+
+def watch(ver):
+    with watching() as mine:
+        if not mine:
+            print("the handover is already being watched")
+            return 0
+        mem = {"start": time.time()}
+        while True:
+            reason = done = None
+            with edit() as h:
+                if not h or str(h["ver"]) != str(ver):
+                    return 0
+                try:
+                    done, reason = step(h, mem)
+                except Exception as e:
+                    err = f"{type(e).__name__}: {e}"
+                    if mem.get("error") != err:
+                        mem["error"] = err
+                        log(f"ALERT handover v{ver} watch: {err}")
+            if done:
+                return 0
+            if mem.get("rollback"):
+                why = mem.pop("rollback")
+                if rollback(ver, why):
+                    doctor(f"{why}; the old session is MAIN again and the handover must be done")
+                    return 1
+            if reason:
+                log(f"ALERT handover v{ver}: {reason}")
+                doctor(reason)
+            time.sleep(env_s("HP_POLL", 3))
+
+
+def rehearse():
+    ver = current("version") or "?"
+    notes = ROOT / f"state/out/v{ver}/handover-notes.md"
+    if not notes.is_file():
+        notes = ROOT / "state/main/CORE.md"
+    r = subprocess.run(
+        ["bash", str(ROOT / "bin/main-handover.sh"), "--dry-run", str(notes)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    lines = [l for l in (r.stdout + r.stderr).splitlines() if l.strip()]
+    red, line = size(nxt=True, notes=notes if notes.name == "handover-notes.md" else None)
+    lines.append(line)
+    rc = r.returncode or int(red)
+    head = f"REHEARSAL v{ver} {time.strftime('%F %H:%M')} {'RED' if rc else 'GREEN'}"
+    (ROOT / "state/main/rehearsal.txt").write_text("\n".join([head] + lines) + "\n")
+    print(head)
+    print(line)
+    if rc:
+        why = (
+            " | ".join(l for l in lines if l.startswith(("REFUSE", "HANDOVER"))) or lines[-1][:300]
+        )
+        text = f"{head}: clear this NOW, before the handover is due: {why[:900]}"
+        for _ in range(30):
+            if wake(text):
+                break
+            time.sleep(env_s("HP_POLL", 20))
+    return rc
+
+
+def main(a):
+    if a[:1] == ["build"] and len(a) == 2 and a[1].isdigit():
+        return build(a[1]) or 0
+    if a[:1] == ["size"]:
+        red, line = size(nxt="--next" in a)
+        print(line)
+        return int(red)
+    if a[:1] == ["check"]:
+        return check(a[a.index("--ver") + 1] if "--ver" in a else current("version"))
+    if a[:1] == ["watch"] and len(a) == 2:
+        return watch(a[1])
+    if a[:1] == ["swap"] and len(a) == 2 and a[1].isdigit():
+        return swap(a[1])
+    if a[:1] == ["rollback"] and len(a) == 3:
+        return 0 if rollback(a[1], a[2]) else 1
+    if a == ["rehearse"]:
+        return rehearse()
+    print(__doc__.strip())
+    return 0 if a[:1] in (["-h"], ["--help"]) else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

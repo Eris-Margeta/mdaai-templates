@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+# card-lint: checks that a card has all required fields, safe paths and safe commands.
+# Run by hand on a card file. It prints OK or the broken rules and runs nothing in the card.
+# Without it, a worker can start from a vague or risky card.
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+
+
+def _owner_identity():
+    name = subprocess.run(["git", "config", "--get", "user.name"], capture_output=True, text=True).stdout.strip()
+    email = subprocess.run(["git", "config", "--get", "user.email"], capture_output=True, text=True).stdout.strip()
+    return f"{name} <{email}>" if name and email else "Owner <owner@example.com>"
+
+
+IDENTITY = _owner_identity()
+FIELDS = {
+    "lane",
+    "model",
+    "build/test",
+    "do not",
+    "stop",
+    "finish",
+    "id",
+    "repo",
+    "worktree",
+    "branch",
+    "base",
+    "goal",
+    "spec",
+    "own",
+    "ro",
+    "depends",
+    "steps",
+    "ok",
+}
+REASONS = ("OWN", "DEP", "SPEC", "TOOL", "INFRA", "SIZE", "GRANT")
+OPTIONAL = {"class": "unknown", "size": "unknown"}
+
+
+def inside(path, root):
+    return path == root or root in path.parents
+
+
+def lint(text):
+    errors = set()
+
+    def fail(rule):
+        errors.add(rule)
+
+    if len(text.splitlines()) >= 60:
+        fail("C09")
+    if re.search(
+        r"\b(?:should|maybe|appropriate|as\s+needed|if\s+necessary|probably|consider|etc)\b|\badd\s+tests\b(?!/)|\?",
+        text,
+        re.I,
+    ):
+        fail("C08")
+    fields = {}
+    current = None
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([a-z][a-z /]*):\s*(.*)", line)
+        if match:
+            current, value = match.groups()
+            if current in fields or current not in FIELDS | OPTIONAL.keys():
+                fail("C11")
+            fields[current] = [value] if value else []
+        elif line.startswith("  ") and current in {"own", "ro", "spec", "steps", "ok"}:
+            fields[current].append(line.strip())
+        else:
+            fail("C11")
+    if not FIELDS <= fields.keys() or any(not fields.get(k) for k in FIELDS):
+        fail("C11")
+
+    def scalar(k):
+        return " ".join(fields.get(k, [OPTIONAL.get(k, "")]))
+
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", scalar("class")) or scalar("size") not in {
+        "XS",
+        "S",
+        "M",
+        "L",
+        "XL",
+        "unknown",
+    }:
+        fail("C11")
+    if (
+        not re.fullmatch(r"[0-9a-f]{40}", scalar("base"))
+        or not re.fullmatch(r"[A-Z][A-Z0-9-]*", scalar("id"))
+        or scalar("branch") != "card/" + scalar("id")
+    ):
+        fail("C11")
+    if not re.fullmatch(r"[A-Za-z0-9-]+@[0-9a-f]{40}", scalar("depends")):
+        fail("C11")
+    identities = re.findall(r"[^:;,\n]*<[^<>\n]+@[^<>\n]+>", text)
+    if text.count(IDENTITY) != 1 or len(identities) != 1:
+        fail("C06")
+    if not all(reason in scalar("stop").split() for reason in REASONS):
+        fail("C11")
+    roots = []
+    for key in ("repo", "worktree"):
+        value = scalar(key)
+        if not value.startswith("/") or any(c in value for c in "*?[]"):
+            fail("C01")
+        roots.append(pathlib.Path(value).resolve())
+    repo, worktree = roots
+    if not inside(worktree, repo):
+        fail("C01")
+
+    def path(value):
+        p = pathlib.Path(value).resolve()
+        if not value.startswith("/") or not inside(p, repo) or any(c in value for c in "*?[]"):
+            fail("C01")
+        return p
+
+    own = [path(v.removeprefix("- ")) for v in fields.get("own", [])]
+    ro = [path(v.removeprefix("- ")) for v in fields.get("ro", [])]
+    if any(not inside(p, worktree) for p in own):
+        fail("C02")
+    specs = fields.get("spec", [])
+    if not 1 <= len(specs) <= 3:
+        fail("C10")
+    for value in specs:
+        match = re.fullmatch(r"(\/[^#]+)#([0-9]+(?:\.[0-9]+)*)", value.removeprefix("- "))
+        if not match:
+            fail("C07")
+            continue
+        filename, section = match.groups()
+        p = path(filename)
+        ro.append(p)
+        if not inside(p, repo):
+            continue
+        try:
+            content = p.read_text()
+            if not re.search(
+                r"^(?:#{1,6}\s+)?" + re.escape(section) + r"(?:[.)]|\s)", content, re.M
+            ):
+                fail("C07")
+        except (OSError, UnicodeError):
+            fail("C07")
+    if any(inside(p, q) or inside(q, p) for p in own for q in ro):
+        fail("C02")
+    for key in ("steps", "ok"):
+        for i, value in enumerate(fields.get(key, []), 1):
+            prefix = rf"{i}\. " if key == "steps" else r"- "
+            if not re.match(prefix, value):
+                fail("C12" if key == "steps" else "C03")
+                continue
+            value = re.sub("^" + prefix, "", value)
+            parts = value.split(" | ")
+            if not any(p.startswith("machine ") for p in parts[1:]):
+                fail("C05")
+            if not any(p.startswith("exit ") for p in parts[1:]):
+                fail("C04")
+            if len(parts) != 3:
+                fail("C12" if key == "steps" else "C03")
+                continue
+            command, machine, expected = parts
+            if not re.fullmatch(r"machine (?:Mac|pool node|host-main|host-[bc])", machine):
+                fail("C05")
+            if (
+                not re.fullmatch(r"exit (?:0|[1-9][0-9]{0,2})", expected)
+                or (
+                    expected.startswith("exit ")
+                    and expected[5:].isdigit()
+                    and int(expected[5:]) > 255
+                )
+                or (key == "ok" and expected != "exit 0")
+            ):
+                fail("C04")
+            try:
+                args = shlex.split(command)
+            except ValueError:
+                args = []
+            if not args or re.search(r"[;$`<>\n&|]", command):
+                fail("C03")
+                continue
+
+            def operand(value, write=False, root=False):
+                p = path(value if value.startswith("/") else str(worktree / value))
+                grants = own if write else own + ro
+                if not (root and p in (repo, worktree)) and not any(inside(p, q) for q in grants):
+                    fail("C02")
+                return p
+
+            def command_argv(argv, pooled=False):
+                if not argv:
+                    return False
+                executable = argv[0]
+                exe = pathlib.Path(executable).name
+                tail = argv[1:]
+                if executable.startswith("/"):
+                    if executable not in {"/usr/bin/python3", "/bin/zsh"}:
+                        path(executable)
+                elif "/" in executable:
+                    operand(executable)
+
+                if exe == "pool.sh":
+                    if pooled or not tail or tail[0] != "submit" or "--" not in tail:
+                        return False
+                    split = tail.index("--")
+                    options = tail[1:split]
+                    seen = set()
+                    while options:
+                        flag = options.pop(0)
+                        if (
+                            flag not in {"--src", "--name", "--prefer", "--weight"}
+                            or not options
+                            or flag in seen
+                        ):
+                            return False
+                        seen.add(flag)
+                        value = options.pop(0)
+                        if flag == "--src":
+                            operand(value, root=True)
+                        elif not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+                            return False
+                    return "--src" in seen and command_argv(tail[split + 1 :], pooled=True)
+
+                if exe == "git":
+                    if len(tail) != 4 or tail[0] != "-C" or tail[2:] != ["diff", "--check"]:
+                        return False
+                    operand(tail[1], root=True)
+                    return True
+
+                if exe == "python3" and tail[:3] == ["-m", "unittest", "discover"]:
+                    options = tail[3:]
+                    seen_start = False
+                    while options:
+                        flag = options.pop(0)
+                        if flag == "-v":
+                            continue
+                        if flag not in {"-s", "-p", "-t"} or not options:
+                            return False
+                        value = options.pop(0)
+                        if flag in {"-s", "-t"}:
+                            operand(value)
+                            seen_start |= flag == "-s"
+                        elif "/" in value or value.startswith("-"):
+                            return False
+                    return seen_start
+
+                if exe in {"cargo", "pnpm"}:
+                    if not pooled or not tail:
+                        return False
+                    if exe == "cargo" and tail[0] not in {"test", "nextest", "check"}:
+                        return False
+                    if exe == "cargo" and tail[0] == "nextest" and tail[1:2] != ["run"]:
+                        return False
+                    if exe == "pnpm" and (
+                        tail[0] not in {"test", "run"}
+                        or (tail[0] == "run" and (len(tail) < 2 or tail[1].startswith("-")))
+                    ):
+                        return False
+                elif exe in {"python3", "zsh"}:
+                    if not tail or tail[0].startswith("-"):
+                        return False
+                    script = operand(tail[0])
+                    if exe == "python3" and script.suffix != ".py":
+                        return False
+                    tail = tail[1:]
+                elif exe in {
+                    "cat",
+                    "ls",
+                    "test",
+                    "touch",
+                    "mkdir",
+                    "rm",
+                    "cp",
+                    "mv",
+                    "install",
+                    "tee",
+                }:
+                    if not tail or any(
+                        a.startswith("-") and a not in {"-p", "-s", "-f", "-e", "-d", "--"}
+                        for a in tail
+                    ):
+                        return False
+                    operands = [a for a in tail if not a.startswith("-")]
+                    if not operands or (exe in {"cp", "mv", "install"} and len(operands) < 2):
+                        return False
+                    for index, value in enumerate(operands):
+                        write = exe not in {"cat", "ls", "test"}
+                        if exe in {"cp", "install"} and index < len(operands) - 1:
+                            write = False
+                        operand(value, write=write)
+                    return True
+                else:
+                    if "/" not in executable:
+                        return False
+                    script = operand(executable)
+                    if (
+                        not any(inside(script, q) for q in own)
+                        or not script.is_file()
+                        or not os.access(script, os.X_OK)
+                    ):
+                        return False
+
+                write_flags = {
+                    "--output",
+                    "--out",
+                    "--output-dir",
+                    "--target-dir",
+                    "--prefix",
+                    "--dir",
+                    "-o",
+                }
+                read_flags = {"--manifest-path", "--input"}
+                options = iter(tail)
+                for arg in options:
+                    flag, equals, value = arg.partition("=")
+                    if flag in write_flags | read_flags:
+                        if not equals:
+                            value = next(options, "")
+                        if not value or value.startswith("-"):
+                            return False
+                        operand(value, write=flag in write_flags)
+                    else:
+                        value = value if arg.startswith("-") and equals else arg
+                        if "/" in value:
+                            operand(value)
+                return True
+
+            if not command_argv(args):
+                fail("C03")
+    return sorted(errors)
+
+
+def main():
+    try:
+        errors = lint(pathlib.Path(sys.argv[1]).read_text()) if len(sys.argv) == 2 else ["C11"]
+    except (OSError, UnicodeError, ValueError, RuntimeError):
+        errors = ["C11"]
+    print("\n".join(errors) if errors else "OK")
+    return bool(errors)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,7 @@
+[Unit]
+Description=a job waits while a machine is idle: alarm
+
+[Service]
+Type=oneshot
+TimeoutStartSec=20
+ExecStart=/opt/mdaai/hq/bin/main-ops/idle-wait-alarm

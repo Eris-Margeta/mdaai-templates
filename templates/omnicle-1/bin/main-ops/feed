@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+# feed: Keeps the machines fed: starts the next card when a place is free.
+import fcntl, importlib.machinery, importlib.util, json, os, re, subprocess as sp, sys, time, zlib
+
+sys.dont_write_bytecode = True
+_work = importlib.machinery.SourceFileLoader(
+    "work", os.path.join(os.path.dirname(os.path.realpath(__file__)), "work")
+)
+WORK_TOOL = importlib.util.module_from_spec(importlib.util.spec_from_loader("work", _work))
+_work.exec_module(WORK_TOOL)
+
+R = os.environ.get("FEED_ROOT") or "/opt/mdaai/hq"
+os.chdir(R)
+os.umask(0o022)
+os.environ["NEW_TREE_OK"] = "cards that write side by side"
+D = os.path.join(R, (sys.argv[1:] or [os.environ.get("FEED_DIR") or "state/out/feed-run"])[0], "")
+MAX = int(open(D + "feed.max").read()) if os.path.exists(D + "feed.max") else 33
+PER = {"opus": 29, "sonnet": 20, "haiku": 6, "extlane": 1}
+
+
+def run(a, t=170):
+    try:
+        p = sp.run(a, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=t)
+        return p.returncode, p.stdout
+    except sp.TimeoutExpired:
+        return 124, "timeout"
+
+
+def units():
+    return re.findall(
+        r"mdaai-w-(\S+)\.service",
+        run(["systemctl", "--user", "list-units", "--no-legend", "--state=active", "mdaai-w-*"])[1],
+    )
+
+
+def disk():
+    return float(re.search(r"some avg10=([\d.]+)", open("/proc/pressure/io").read()).group(1))
+
+
+def full():
+    try:
+        at, job, idle = open(R + "/state/idle-wait/alarm.last").read().rstrip("\n").split("\t")
+        ago = (time.time() - float(at)) / 60
+        if ago <= 30:
+            return "%s waited while %s stood idle, %d min ago" % (job[:60], idle, ago)
+    except (OSError, ValueError):
+        pass
+    try:
+        psi = open(os.environ.get("FEED_PSI") or "/proc/pressure/io").read()
+        wait = float(re.search(r"some .*avg60=([\d.]+)", psi).group(1))
+    except (OSError, AttributeError):
+        return "the disk wait of host-main cannot be read"
+    return "the disk wait of host-main is %.0f %% (limit 50)" % wait if wait > 50 else ""
+
+
+def builders():
+    flow, mem = R + "/state/rules/FLOW.tsv", R + "/state/idle-wait/builders.json"
+    try:
+        text = open(flow).read()
+    except OSError:
+        return
+    try:
+        was = json.load(open(mem))
+    except (OSError, ValueError):
+        was = {}
+    now, said, lines = dict(was), [], text.split("\n")
+    for n, l in enumerate(lines):
+        f = l.split("\t")
+        if len(f) < 4 or not l.startswith("/") or not f[3].strip().isdigit():
+            continue
+        repo, new = f[0].strip().rstrip("/"), int(f[3])
+        old = was.get(repo, new)
+        why = full() if new > old else ""
+        if why:
+            f[3] = str(old)
+            lines[n] = "\t".join(f)
+            said.append(
+                "FLOW.tsv %s builders %d -> %d REFUSED, %d stays: %s" % (repo, old, new, old, why)
+            )
+        now[repo] = old if why else new
+    if said:
+        if open(flow).read() != text:
+            return
+        open(flow + ".feed", "w").write("\n".join(lines))
+        os.chmod(flow + ".feed", os.stat(flow).st_mode & 0o777)
+        os.replace(flow + ".feed", flow)
+        for s in said:
+            print(time.strftime("%H:%M"), s, flush=True)
+            inbox("builders refused", s)
+    if now != was:
+        os.makedirs(os.path.dirname(mem), exist_ok=True)
+        open(mem + ".new", "w").write(json.dumps(now))
+        os.replace(mem + ".new", mem)
+
+
+def fault(r):
+    if len(r) < 2 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", r[0]):
+        return "no card id and model in tab separated columns"
+    if not re.fullmatch(r"extlane:\S+|(?!extlane)[a-z][a-z0-9.-]*(:\S+)?", r[1]):
+        return "column 2 is no model"
+    o = (r + ["-"] * 3)[4]
+    if o in ("", "-") or round_tree(r[0], o) or (not o.startswith("/") and "|" in o):
+        return None
+    return "column 5 is neither -, files|title nor the existing tree of this round"
+
+
+def round_tree(i, p):
+    m = re.fullmatch(r"([^-]+-.+)-R\d+", i)
+    if not m or not p.startswith("/") or not os.path.isdir(p):
+        return False
+    p = os.path.realpath(p)
+    return os.path.dirname(p) == os.path.realpath(WORK + "/worktrees") and bool(
+        re.fullmatch(re.escape(m.group(1)) + r"(-R\d+)?", os.path.basename(p))
+    )
+
+
+def rows():
+    try:
+        lines = open(D + "feed.tsv", errors="replace").read().split("\n")
+    except FileNotFoundError:
+        return []
+    good = []
+    for n, l in enumerate(lines, 1):
+        if not l.strip() or l[0] == "#":
+            continue
+        r = l.split("\t")
+        why = fault(r)
+        if why:
+            told(
+                "line %d %08x" % (n, zlib.crc32(l.encode())),
+                "FEED feed.tsv line %d skipped: %s: %s" % (n, why, " ".join(l.split())),
+            )
+        else:
+            good.append([c or "-" for c in (r + ["-"] * 3)[:5]])
+    return good
+
+
+LASTING = (
+    r"WHY:WALL|(?i:brief refused)|brief (has no|missing)|ABANDONED|abandoned\.txt|gave up after"
+)
+PASSING = (
+    (
+        "stopped",
+        r"WHY:STOPPED\b",
+        "bin/main-ops/work status",
+    ),
+    (
+        "conformance",
+        r"no cardgate conformance PASS(?:.*?test-cardgate-lane\.sh (\w+))?",
+        "bin/main-ops/test-cardgate-lane.sh {hit}",
+    ),
+    (
+        "lock",
+        r"WHY:LAUNCHING|another launch of \S+ is in progress|WHY:LOCK|index\.lock|[Cc]ould not lock",
+        "systemctl --user list-units 'mdaai-*'",
+    ),
+    (
+        "load",
+        r"WHY:(?:LOAD|MEM|DISK|QUOTA)\b",
+        "cat /proc/loadavg /proc/pressure/io",
+    ),
+    ("brief", r"^no brief file", "ls state/workers/{i}.brief.md"),
+    ("folder", r"WHY:NO-WORKTREE|^REFUSED tree ", "bin/main-ops/card-worktree {repo} {i}"),
+    (
+        "slot",
+        r"WHY:(?:SLOTS?|PLACE)\b|no free (?:slot|place)|no (?:slot|place) free|WAIT (?:slot|place)"
+        r"|^REFUSED \S+: claude total \d+ >= \d+ \(TOTAL \d+"
+        r"|^REFUSED \S+: \S+ running \d+ >= cap \d+ \(state/rules/WORKER-LIMITS",
+        "systemctl --user list-units 'mdaai-w-*'",
+    ),
+    (
+        "overlap",
+        r"WAIT overlap(?: \S+ held by (\S+))?|earlier round (\S+) still running",
+        "systemctl --user status 'mdaai-w-{hit}*'",
+    ),
+    (
+        "timeout",
+        r"^timeout$|not running \(timeout",
+        "systemctl --user list-units 'mdaai-w-{i}*'; ls state/workers/{i}.*",
+    ),
+)
+PLACE = {"load", "slot", "stopped"}
+LIMIT = 6 * 3600
+USED = (
+    "used",
+    "ID already used",
+    "ls state/workers/{i}.*; git branch --list card/{i}",
+)
+
+
+def passing(o):
+    if re.search(LASTING, o):
+        return None
+    return next((k for k, pat, _ in PASSING if re.search(pat, o, re.M)), None)
+
+
+def has_result(i):
+    return any(os.path.exists(R + "/state/workers/%s.result" % x) for x in (i, "W9999-" + i))
+
+
+LIVE = {"active", "activating", "reloading", "deactivating", "failed"}
+
+
+def started(i):
+    if has_result(i):
+        return True
+    unknown = False
+    for x in (i, "W9999-" + i):
+        rc, o = run(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "-p",
+                "ActiveState",
+                "--value",
+                "mdaai-w-%s.service" % x,
+            ]
+        )
+        s = o.strip()
+        if rc == 0 and s in LIVE:
+            return True
+        if rc != 0 or s != "inactive":
+            unknown = True
+    return None if unknown else False
+
+
+def doubt(i, wt):
+    ids = (i, "W9999-" + i)
+    try:
+        for f in sorted(os.listdir(R + "/state/workers")):
+            if any(f.startswith(x + ".") and f != x + ".brief.md" for x in ids):
+                return "state/workers/%s exists" % f
+    except OSError:
+        return "state/workers cannot be read"
+    st = started(i)
+    if st is not False:
+        return "the card has a unit or a result" if st else "systemctl gave no answer"
+
+    def git(*a):
+        rc, o = run(["git", "-C", wt, *a])
+        return o.strip() if rc == 0 else None
+
+    b = "refs/heads/card/" + i
+    if git("symbolic-ref", "-q", "HEAD") != b:
+        return "%s is not on branch card/%s" % (wt, i)
+    gitdir = git("rev-parse", "--absolute-git-dir")
+    if gitdir is None:
+        return "git cannot read " + wt
+    try:
+        base = json.load(open(gitdir + "/examplelib-card.json"))["git_base"]
+    except FileNotFoundError:
+        log = (git("reflog", "show", "--format=%H %gs", b) or "").split("\n")
+        base, _, how = log[-1].partition(" ")
+        src = re.fullmatch(r"branch: Created from (\S+)", how)
+        if not src:
+            return "the reflog of card/%s does not name its base" % i
+        ff = {"merge %s%s: Fast-forward" % (p, src.group(1)) for p in ("", "refs/heads/")}
+        if len(log) > 1 and all(l.partition(" ")[2] in ff for l in log[:-1]):
+            base = src.group(1)
+    except (OSError, ValueError, KeyError):
+        return "examplelib-card.json of the tree cannot be read"
+    n = git("rev-list", "--count", "%s..%s" % (base, b))
+    if n != "0":
+        return "card/%s has %s commits of its own" % (i, n or "uncounted")
+    if git("status", "--porcelain", "--untracked-files=all") != "":
+        return "%s has changes that are not committed" % wt
+    return ""
+
+
+def done():
+    try:
+        d = {l.split("\t")[0]: l for l in open(D + "feed.done")}
+    except FileNotFoundError:
+        return {}
+    return {
+        i: l
+        for i, l in d.items()
+        if not (s := l.rstrip("\n").split("\t")[-1]).startswith("REFUSED")
+        or not passing(s)
+        or has_result(i)
+    }
+
+
+def waits():
+    try:
+        return json.load(open(D + "feed.wait"))
+    except (OSError, ValueError):
+        return {}
+
+
+def keep(i, w):
+    a = waits()
+    if w:
+        a[i] = w
+    elif a.pop(i, None) is None:
+        return
+    open(D + "feed.wait.new", "w").write(json.dumps(a))
+    os.replace(D + "feed.wait.new", D + "feed.wait")
+
+
+def tried(i):
+    try:
+        return any(l.split("\t")[0] == i for l in open(D + "feed.tried"))
+    except FileNotFoundError:
+        return False
+
+
+def wait(i, kind, why, unknown=False):
+    now = time.time()
+    w = waits().get(i) or {"since": now, "n": 0}
+    gap = max(0, now - w.get("at", w["since"]))
+    if w.get("kind") in PLACE:
+        w["free"] = w.get("free", 0) + gap
+    elif "at" in w:
+        w["free"] = w.get("free", 0) + max(0, gap - 600)
+    if kind not in PLACE and now - w["since"] - w.get("free", 0) >= LIMIT:
+        note(i, "REFUSED gave up after 6 h: " + why)
+        keep(i, None)
+        return
+    w.update(
+        n=w["n"] + 1,
+        at=now,
+        next=now + (180 if not w["n"] else 300),
+        kind=kind,
+        why=why,
+        unknown=unknown,
+    )
+    keep(i, w)
+    if not no_place(w) or w["n"] % 15 == 1:
+        print(time.strftime("%H:%M"), i, "waits (%s), try" % kind, w["n"], why[-160:], flush=True)
+
+
+def no_place(w):
+    return bool(w) and w["kind"] == "load" and "WHY:LOAD pipe " in w["why"]
+
+
+def behind(i, first, why):
+    now = time.time()
+    w = waits().get(i) or {"since": now, "n": 0}
+    if w.get("kind") in PLACE:
+        w["free"] = w.get("free", 0) + max(0, now - w.get("at", w["since"]))
+    w.update(
+        at=now,
+        next=now,
+        kind="load",
+        why="behind %s, which waits first: %s" % (first, why[max(why.find("WHY:"), 0) :]),
+        unknown=False,
+    )
+    keep(i, w)
+
+
+def crowd(ids):
+    now = time.time()
+    a = {i: w for i, w in waits().items() if i in ids and w.get("kind") in PLACE}
+    if not a:
+        return
+    i = min(a, key=lambda x: a[x]["since"])
+    if now - a[i]["since"] < 600:
+        return
+    try:
+        if 0 <= now - float(open(D + "feed.place").read()) < LIMIT:
+            return
+    except (OSError, ValueError):
+        pass
+    open(D + "feed.place", "w").write(str(now))
+    why = re.sub(r"^.*?(?=WHY:)", "", a[i]["why"]).split(" (override")[0]
+    s = "FEED %d cards wait for a free place, none is dropped; longest %s, %.1f h: %s" % (
+        len(a),
+        i,
+        (now - a[i]["since"]) / 3600,
+        why[:160],
+    )
+    print(s, flush=True)
+    inbox("feed waits for a place", s)
+
+
+def nag(i, repo, w):
+    pat, cure = next((p, c) for k, p, c in PASSING + (USED,) if k == w["kind"])
+    m = re.search(pat, w["why"], re.M)
+    hit = next(
+        (g for g in (m.groups() if m else ()) if g), "claude" if w["kind"] == "conformance" else i
+    )
+    told(
+        "wait %s %s" % (i, w["kind"]),
+        "FEED %s waits 10 min (%s), cure: %s"
+        % (i, w["kind"], cure.format(i=i, repo=repo, hit=hit)),
+    )
+
+
+def note(i, s):
+    open(D + "feed.done", "a").write("%s\t%s\t%s\n" % (i, time.strftime("%H:%M"), s))
+    print(i, s, flush=True)
+    if s.startswith("REFUSED"):
+        back = "sed -i '/^%s\\t/d' %sfeed.done" % (i.replace(".", "\\."), D)
+        inbox("refused " + i, "FEED %s REFUSED, not started: %s | back: %s" % (i, s[8:228], back))
+
+
+def met(n):
+    if n in ("-", ""):
+        return True
+    st = APP + "/plan/STATUS.tsv"
+    if os.path.exists(st) and re.search(r"(?m)^%s\t.*\bdone\b" % re.escape(n), open(st).read()):
+        return True
+    if re.search(r"(?m)^%s\tLANDED\b" % re.escape(n), open(R + "/state/cards/LEDGER.tsv").read()):
+        return True
+    try:
+        return (
+            json.load(open(R + "/state/autoland/%s.json" % n)).get("end") == "LANDED"
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def hold(
+    i, needs
+):
+    b = R + "/state/workers/%s.brief.md" % i
+    try:
+        t = open(b).read()
+    except OSError:
+        return
+    if re.search(r"(?m)^HOLD:", t) or "\n" not in t:
+        return
+    h, rest = t.split("\n", 1)
+    open(b, "w").write(
+        "%s\nHOLD: FEED waits for %s; the feeder removes this line and launches\n%s"
+        % (h, needs, rest)
+    )
+
+
+SKIP = set()
+WORK = os.environ.get("FEED_WORK") or "/opt/mdaai/work"
+APP = os.environ.get("FEED_APP") or "/opt/mdaai/work/sample-runtime"
+WK = R + "/state/workers/"
+
+
+def told(key, text):
+    f = D + "auto.told"
+    if os.path.exists(f) and key in open(f).read().split("\n"):
+        return
+    open(f, "a").write(key + "\n")
+    print(text, flush=True)
+    inbox(key, text)
+
+
+def inbox(key, text):
+    with open(R + "/state/inbox/.bg.lock", "a") as k:
+        fcntl.flock(k, fcntl.LOCK_EX)
+        open(R + "/state/inbox/inbox.tsv", "a").write(
+            "\t".join(
+                [
+                    time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "bg",
+                    key.replace(" ", "-")[:40],
+                    "DID",
+                    "-",
+                    text[:500],
+                    "state/out/bg-feed.log",
+                ]
+            )
+            + "\n"
+        )
+
+
+def not_running(r):
+    try:
+        tab = WORK_TOOL.table(R)
+        p = WORK_TOOL.feed_project(tab, r)
+    except (OSError, ValueError) as e:
+        told("work-table %s" % e, "FEED starts nothing: %s" % e)
+        return str(e)
+    if not p or p.state == "running":
+        return ""
+    told(
+        "work %s %s %s" % (p.project, p.state, p.since),
+        "FEED starts no card of %s, first waiting: %s. %s" % (p.project, r[0], p.why()),
+    )
+    return p.why()
+
+
+def after(u):
+    for l in open(APP + "/plan/STATUS.tsv"):
+        c = l.split("\t")
+        if len(c) < 2 or c[1] != "running" or c[0] in SKIP:
+            continue
+        c = c[0]
+        i = "W9999-" + c
+        w = WORK + "/worktrees/" + i
+        if not os.path.isdir(w) or any(
+            re.fullmatch(r"(W9999-%s(-R\d+)?|J9999-%s-\d+)" % (re.escape(c), re.escape(c)), x)
+            for x in u
+        ):
+            continue
+        fs = [
+            f for f in os.listdir(WK) if re.fullmatch(r"W9999-%s(-R\d+)?\.result" % re.escape(c), f)
+        ]
+        if not fs:
+            continue
+        f = max(fs, key=lambda x: os.path.getmtime(WK + x))
+        res = open(WK + f, errors="replace").read()
+        S = run(["git", "-C", w, "rev-parse", "HEAD"])[1].strip()
+        rv = R + "/state/jobs/%s.review.md" % i
+        t = open(rv, errors="replace").read() if os.path.exists(rv) else ""
+        if S[:7] in t:
+            if t.startswith("GOOD"):
+                key = "merge " + S
+                if os.path.exists(D + "auto.told") and key in open(D + "auto.told").read().split(
+                    "\n"
+                ):
+                    continue
+                h = open(WK + i + ".brief.md").readline()
+                title = h.split("Samplert:", 1)[-1].strip() or c
+                rc, o = run(["bash", D + "appmerge.sh", c, title], 600)
+                ok = c + ": done" in o
+                told(
+                    key,
+                    "SAMPLERT %s %s"
+                    % (
+                        c,
+                        "MERGED into main, tree deleted, main is tested"
+                        if ok
+                        else "GOOD but merge STOPPED: " + " ".join(o.split())[-150:],
+                    ),
+                )
+                continue
+            n = 1 + max(
+                [1] + [int(m.group(1)) for x in fs for m in [re.search(r"-R(\d+)\.", x)] if m]
+            )
+            if n > 3:
+                told(
+                    "bad " + S,
+                    "SAMPLERT %s failed again after %d repairs: MAIN decides" % (c, n - 2),
+                )
+                continue
+            if not_running([c, "-", "-", "-", "samplert|repair"]):
+                continue
+            m = re.search(r"\((opus|sonnet|haiku)", open(WK + i + ".brief.md").readline())
+            told("rep " + S, "SAMPLERT %s judged BAD, repair round %d" % (c, n - 1))
+            run(["bash", D + "apprepair.sh", c, m.group(1) if m else "opus", str(n)])
+            continue
+        if (
+            re.search(r"DID W9999-%s(-R\d+)? sha=" % re.escape(c), res)
+            and "DIDNT W9999-%s" % c not in res.replace("(was: DID", "")
+            or "(was: DID W9999-" in res
+        ):
+            js = [
+                int(m.group(1))
+                for x in os.listdir(WK)
+                for m in [re.fullmatch(r"J9999-%s-(\d+)\.brief\.md" % re.escape(c), x)]
+                if m
+            ]
+            if ("judge " + S) in (
+                open(D + "auto.told").read().split("\n") if os.path.exists(D + "auto.told") else []
+            ):
+                continue
+            told("judge " + S, "SAMPLERT %s finished, judge %d" % (c, 1 + max([0] + js)))
+            print(run(["bash", D + "appjudge.sh", c, str(1 + max([0] + js))])[1][-200:], flush=True)
+        else:
+            told(
+                "stop " + f + str(int(os.path.getmtime(WK + f))),
+                "SAMPLERT %s stopped: %s"
+                % (c, res.strip().splitlines()[-1][:160] if res.strip() else "no result"),
+            )
+
+
+print("feeder on", flush=True)
+beat = 0
+while not os.path.exists(D + "feed.stop"):
+    try:
+        MAX = int(
+            open(D + "feed.max").read()
+        )
+    except (OSError, ValueError):
+        MAX = 33
+    try:
+        LIM = {
+            **PER,
+            **{k: int(v) for k, v in (x.split("=") for x in open(D + "feed.per").read().split())},
+        }
+    except (OSError, ValueError):
+        LIM = PER
+    try:
+        DISKMAX = float(
+            open(D + "feed.disk").read()
+        )
+    except (OSError, ValueError):
+        DISKMAX = 85
+    u, dn = units(), done()
+    model = {r[0]: r[1] for r in rows()}
+    beat += 1
+    try:
+        builders()
+    except Exception as e:
+        print("builders:", repr(e)[:200], flush=True)
+    try:
+        after(u)
+    except Exception as e:
+        print("after:", repr(e)[:200], flush=True)
+    if beat % 15 == 0:
+        print(time.strftime("%H:%M"), "workers", len(u), "disk", disk(), flush=True)
+    crowd({r[0] for r in rows()} - set(dn) - set(u))
+    turn = {}
+    for r in rows():
+        i, m, needs, repo, smpl = (r + ["-"] * 5)[:5]
+        if i in dn or i in u or "W9999-" + i in u or not_running([i, m, needs, repo, smpl]):
+            continue
+        w = waits().get(i)
+        if w and w["kind"] not in PLACE and time.time() - w["since"] >= 600:
+            nag(i, repo, w)
+        if w and not w.get("unknown") and not no_place(w) and time.time() < w["next"]:
+            continue
+        st = started(i)
+        if st is True:
+            if tried(i):
+                note(i, "LAUNCHED " + m)
+                keep(i, None)
+            continue
+        if st is None:
+            continue
+        if w and w.get("unknown"):
+            w["unknown"] = False
+            keep(i, w)
+        if w and not no_place(w) and time.time() < w["next"]:
+            continue
+        if not all(met(n.strip()) for n in needs.split(",")):
+            hold(i, needs)
+            continue
+        if repo in turn:
+            behind(i, *turn[repo])
+            continue
+        if repo != "-" and no_place(w):
+            turn[repo] = (i, w["why"])
+        if len(u) >= MAX or disk() > DISKMAX:
+            break
+        k = m.split(":")[0]
+        if sum(
+            1 for x in u if model.get(x, model.get(x.replace("W9999-", ""), "")).split(":")[0] == k
+        ) >= LIM.get(k, 5):
+            continue
+        turn.pop(repo, None)
+        if (smpl == "-" or round_tree(i, smpl)) and not os.path.exists(WK + i + ".brief.md"):
+            wait(i, "brief", "no brief file state/workers/%s.brief.md" % i)
+            continue
+        had, against = tried(i), ""
+        tree = smpl if round_tree(i, smpl) else None
+        if smpl != "-" and not tree:
+            files, title = smpl.split("|", 1)
+            if not had:
+                open(D + "feed.tried", "a").write("%s\t%s\n" % (i, time.strftime("%H:%M")))
+            rc, o = run(["bash", D + "appcard.sh", i, m, files, title])
+        else:
+            wt = tree or WORK + ("/worktrees/" if repo != "-" else "/tmp/") + i
+            if repo != "-" and not os.path.isdir(wt):
+                rc, o = run([R + "/bin/main-ops/card-worktree", repo, i])
+                if not os.path.isdir(wt):
+                    k = "load" if "WHY:LOAD" in o else "timeout" if rc == 124 else "folder"
+                    wait(i, k, "tree " + o.strip()[-200:].replace("\n", " "))
+                    if k == "folder":
+                        continue
+                    time.sleep(20)
+                    break
+            if repo == "-" and not tree:
+                os.makedirs(wt, exist_ok=True)
+            b = "state/workers/%s.brief.md" % i
+            t = open(b).read()
+            open(b, "w").write(re.sub(r"(?m)^HOLD: FEED .*\n", "", t))
+            os.environ["ID_REUSE"] = ""
+            cmd = (
+                ["bin/main-ops/extlane-worker.sh", i, m.split(":", 1)[1], b, wt]
+                if k == "extlane"
+                else ["bin/main-ops/claude-worker.sh", i, m, b, wt]
+            )
+            if not had:
+                open(D + "feed.tried", "a").write("%s\t%s\n" % (i, time.strftime("%H:%M")))
+            rc, o = run(cmd)
+            if USED[1] in o and not re.search(LASTING, o):
+                against = doubt(i, wt)
+                if not against:
+                    print(time.strftime("%H:%M"), i, "own empty tree: ID_REUSE=1", flush=True)
+                    os.environ["ID_REUSE"] = "1"
+                    rc, o = run(cmd)
+                    os.environ["ID_REUSE"] = ""
+        if re.search(r"LAUNCHED|QUEUED", o):
+            note(i, "LAUNCHED " + m)
+            keep(i, None)
+            u.append(i)
+            continue
+        why = (
+            " ".join(l for l in o.splitlines() if re.search("REFUSED|DIDNT|STOP|WAIT", l))[:300]
+            or o.strip()[-200:]
+        )
+        why = why.replace("\n", " ")
+        if against:
+            why = "%s, not started again: %s" % (USED[1], against)
+        kind = "timeout" if rc == 124 else passing(o)
+        if kind is None and had and USED[1] in o and not re.search(LASTING, o):
+            kind = USED[0]
+        if kind in ("timeout", USED[0]):
+            st = started(i)
+            if st is True:
+                note(i, "LAUNCHED " + m)
+                keep(i, None)
+            else:
+                wait(i, kind, why, unknown=(st is None))
+        elif kind:
+            wait(i, kind, why)
+            if repo != "-" and no_place(waits().get(i)):
+                turn[repo] = (i, why)
+        else:
+            note(i, "REFUSED " + why)
+            keep(i, None)
+    time.sleep(20)
+print("feeder off")

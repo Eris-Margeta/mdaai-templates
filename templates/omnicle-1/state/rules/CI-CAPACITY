@@ -1,0 +1,10 @@
+# How many runs of bin/main-ops/ci-local one machine works on at once. Read at every start of a run.
+#   <machine> <n>            the limit; the name is the one from setup.toml [machines]
+#   heavy <job id> ...       jobs that need a machine for themselves
+#   heavy-excludes heavy     then a heavy job only keeps other heavy jobs away
+#   crunch <machine> <n>     the limit while state/rules/MODE says CRUNCH
+# Start with 1. Raise it when memory stays free while a heavy job runs.
+host-main 1
+# host-b 2
+# crunch host-main 2
+heavy rust-backend stack

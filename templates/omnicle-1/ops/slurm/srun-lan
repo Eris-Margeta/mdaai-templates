@@ -1,0 +1,5 @@
+#!/bin/sh
+# srun-lan: starts srun so that the other machines can call it back.
+# Called by slurm-run.
+# Without it, srun can wait for ever on a machine that calls itself by a local address.
+exec bwrap --die-with-parent --dev-bind / / --ro-bind /etc/slurm/hosts /etc/hosts -- srun "$@"

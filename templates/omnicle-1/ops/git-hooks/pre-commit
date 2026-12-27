@@ -1,0 +1,64 @@
+#!/bin/sh
+# pre-commit: refuses a commit with the wrong author, a risky delete in a script, or a failed formatter.
+# Runs as a git hook before every commit.
+# Without it, these mistakes get into history and are harder to fix later.
+[ "${FMT_SKIP:-}" = 1 ] && exit 0
+top=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+case "$top/" in
+/tmp/* | /var/tmp/* | "${TMPDIR:-/tmp}"/* | "${SITE_JOB_TMP:-/nonexistent}"/* | "${CARGO_TARGET_TMPDIR:-/nonexistent}"/* | */target/* | */.tmp* | */.company/* | */tmp/*) ;;
+*)
+  hook_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+  ok=""
+  if [ -r "$hook_root/setup.toml" ]; then
+    ok=$(python3 -c 'import sys, tomllib
+try:
+    print(tomllib.load(open(sys.argv[1], "rb")).get("company", {}).get("author_email", "").strip())
+except Exception:
+    pass' "$hook_root/setup.toml" 2>/dev/null)
+  fi
+  [ -n "$ok" ] || ok=$(env -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT git config --get user.email 2>/dev/null)
+  [ -n "$ok" ] || ok=$(git config --get user.email 2>/dev/null)
+  [ -n "$ok" ] || {
+    echo "pre-commit: set git user.email (or company.author_email in setup.toml) before committing" >&2; exit 1
+  }
+  a=$(git var GIT_AUTHOR_IDENT | sed 's/.*<\(.*\)>.*/\1/')
+  c=$(git var GIT_COMMITTER_IDENT | sed 's/.*<\(.*\)>.*/\1/')
+  [ "$a" = "$ok" ] && [ "$c" = "$ok" ] || {
+    echo "pre-commit: author/committer must be $ok (got $a / $c)" >&2; exit 1
+  }
+  ;;
+esac
+top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+merge=
+own=
+mh=$(git rev-parse --git-path MERGE_HEAD)
+if [ -f "$mh" ]; then
+  merge=1
+  staged() { git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=d "$@"; }
+  own=$(staged)
+  while read -r p; do own=$({ echo "$own" && staged "$p"; } | sort | uniq -d); done <"$mh"
+fi
+if [ "${RMGUARD_SKIP:-}" != 1 ] && [ -x "$top/bin/main-ops/test-rm-guard.sh" ] && git diff --cached --name-only | grep -qE '^(bin/main-ops|ops)/'; then
+  "$top/bin/main-ops/test-rm-guard.sh" --staged >/tmp/rmguard.$$ 2>&1 || {
+    cat /tmp/rmguard.$$ >&2
+    rm -f /tmp/rmguard.$$
+    echo "pre-commit: rm-guard failed (cd without || exit / rm -rf after bare cd)" >&2; exit 1
+  }
+  rm -f /tmp/rmguard.$$
+fi
+[ -x "$top/scripts/format.sh" ] || exit 0
+format() {
+  "$top/scripts/format.sh" "$@" || {
+    echo "pre-commit: formatter failed" >&2; exit 1
+  }
+}
+if [ -n "$merge" ] && grep -q -- '--staged-paths)' "$top/scripts/format.sh"; then
+  [ -n "$own" ] || exit 0
+  set -f
+  IFS='
+'
+  format --staged-paths $own
+else
+  format --staged
+fi
+exit 0

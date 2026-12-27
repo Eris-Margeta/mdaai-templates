@@ -1,0 +1,8 @@
+# After how many minutes without proven progress bin/main-ops/progress-gate acts on a worker.
+# Progress = a new commit, a changed file in the worktree, a finished background job or the result file. A growing log is none.
+#   ALARM        a line in the inbox
+#   STOP         the work is committed as it is, the worker ends with WHY:STALL
+#   REPEAT_FAIL  the same background job failed this often in a row: STOP
+# The CRUNCH row counts while state/rules/MODE says CRUNCH or URGENT. A brief gets more time with `LONGRUN: <reason> <minutes>`.
+CRUNCH ALARM=30 STOP=60 REPEAT_FAIL=3
+NORMAL ALARM=60 STOP=120 REPEAT_FAIL=4

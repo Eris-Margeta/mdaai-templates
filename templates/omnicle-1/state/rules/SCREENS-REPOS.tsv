@@ -1,0 +1,5 @@
+repo	url	route_map	default_routes	golden_map	max_column	login	env_file	start	platform	harness
+# One row per repository whose user interface needs pictures before a card lands (columns as above, TAB between them):
+# repo = its folder name; url = where the running app answers; route_map = <changed files>=><pages to picture>;
+# default_routes = pages when nothing fits; login = <NAME OF USER VARIABLE>:<NAME OF PASSWORD VARIABLE>, values in env_file;
+# start = the command that starts the app from the card's folder; empty = the url is used as it is.

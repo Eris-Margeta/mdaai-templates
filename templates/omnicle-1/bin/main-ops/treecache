@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+# treecache: remembers which checks already passed or failed for an exact set of files.
+# Called by the gate tools before and after a heavy check.
+# Without it, the same slow test suite runs again on code that has not changed.
+"""treecache: ONE heavy verification per git TREE.
+
+A PASS of a step (the exact, normalized command) is reusable for ANY commit whose tree is identical: a card tip, its merge
+and the released commit usually share one tree, so the suite runs once, not three times.
+
+  treecache key  <repo> <rev> <step>          -> "<repo-name> <tree> <step-sha>"
+  treecache get  <repo> <rev> <step>          -> exit 0 + "PASS <tree> from <commit> at <time> wall=<s>" | exit 1 MISS
+  treecache put  <repo> <rev> <step> --result PASS|FAIL [--log P] [--wall S] [--commit LABEL] [--card ID]
+  treecache gatewall <card> <step> <wall> [--reused] [--diff-lines N] [--repo R]   (one row per gate step of a card)
+  treecache budget <card>                     (card DID -> LANDED: log total gate wall to .htim, ALARM when over budget)
+  treecache prune  [<repo-name>]
+
+<rev> is a commit or a tree sha (cardgate passes `git write-tree` of its gate worktree).
+<step> is normalized: whitespace collapsed, `htim wait-active ... --` / `npx holy-time-is-money wait-active ... --`
+wrappers dropped. Nothing else is aliased: `pnpm verify` and `bun run verify` are different steps.
+
+Store: state/treecache/<repo-name>/<tree>/<step-sha20>.pass.json | .fail.json (atomic write). A FAIL is never reused;
+a FAIL newer than the PASS disables reuse for that tree+step (flaky = run it again). Retention: newest TREECACHE_KEEP
+(400) tree dirs per repo; the dir holding the newest PASS of the repo is never deleted.
+Budget alarm: gate wall of a card > 3x the repo median (>= 3 earlier cards) OR > 30 min for a diff of
+<= 20 lines -> inbox ALARM `WHY:GATE-BUDGET <card> <minutes> <diffstat>`.
+Env: TREECACHE_ROOT, TREECACHE_KEEP, MDAAI_GATE_ROOT (state root), HTIM_DIR (.htim), TREECACHE_INBOX.
+"""
+
+import json
+import os
+import shlex
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+_DIR = str(Path(__file__).resolve().parent)
+if _DIR not in sys.path:
+    sys.path.insert(0, _DIR)
+import localstamp
+
+HQ = Path(os.environ.get("MDAAI_GATE_ROOT") or "/opt/mdaai/hq")
+
+
+def root():
+    return Path(os.environ.get("TREECACHE_ROOT") or (HQ / "state/treecache"))
+
+
+def keep():
+    try:
+        return max(1, int(os.environ.get("TREECACHE_KEEP", "400")))
+    except ValueError:
+        return 400
+
+
+def htim_dir():
+    return Path(os.environ.get("HTIM_DIR") or (HQ / ".htim"))
+
+
+def inbox():
+    return Path(os.environ.get("TREECACHE_INBOX") or (HQ / "state/inbox/inbox.tsv"))
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def git(repo, *a):
+    r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _strip_wrappers(toks):
+    while toks:
+        b = os.path.basename(toks[0])
+        if b == "htim" and len(toks) > 1 and toks[1] == "wait-active":
+            pass
+        elif b in ("npx", "bunx") and toks[1:3] == ["holy-time-is-money", "wait-active"]:
+            pass
+        else:
+            return toks
+        if "--" not in toks:
+            return toks
+        toks = toks[toks.index("--") + 1 :]
+    return toks
+
+
+def norm_step(cmd):
+    cmd = " ".join(str(cmd).split())
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return cmd
+    toks = _strip_wrappers(toks)
+    return shlex.join(toks) if toks else cmd
+
+
+def step_sha(step):
+    import hashlib
+
+    return hashlib.sha256(norm_step(step).encode()).hexdigest()
+
+
+def repo_name(repo):
+    c = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not c:
+        return None
+    p = Path(c)
+    return (p.parent if p.name == ".git" else p).name.removesuffix(".git") or None
+
+
+def repo_dirs(repo):
+    out = []
+    top = git(repo, "rev-parse", "--show-toplevel")
+    if top:
+        out.append(Path(top))
+    c = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if c and Path(c).name == ".git" and Path(c).parent not in out:
+        out.append(Path(c).parent)
+    return out
+
+
+def tree_of(repo, rev):
+    return git(repo, "rev-parse", "--verify", "-q", "--end-of-options", str(rev) + "^{tree}")
+
+
+def commit_of(repo, rev):
+    return git(repo, "rev-parse", "--verify", "-q", "--end-of-options", str(rev) + "^{commit}")
+
+
+def key(repo, rev, step):
+    name, tree = repo_name(repo), tree_of(repo, rev)
+    if not name or not tree:
+        return None
+    s = norm_step(step)
+    return name, tree, s, step_sha(s)
+
+
+def _paths(name, tree, ssha):
+    d = root() / name / tree
+    return d / (ssha[:20] + ".pass.json"), d / (ssha[:20] + ".fail.json")
+
+
+def _read(p):
+    try:
+        v = json.loads(Path(p).read_text())
+        return v if isinstance(v, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def get(repo, rev, step):
+    k = key(repo, rev, step)
+    if not k:
+        return None
+    name, tree, s, ssha = k
+    pp, fp = _paths(name, tree, ssha)
+    cand = []
+    v = _read(pp)
+    if v and v.get("result") == "PASS" and v.get("tree") == tree and v.get("step") == s:
+        v["mtime"] = pp.stat().st_mtime
+        cand.append(v)
+    if not cand:
+        return None
+    best = max(cand, key=lambda x: x["mtime"])
+    if fp.exists() and fp.stat().st_mtime > best["mtime"]:
+        return None
+    best.setdefault("step", s)
+    best.setdefault("repo", name)
+    return best
+
+
+def _atomic(p, v):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix="." + p.name, suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(v, f, indent=1, sort_keys=True)
+    os.replace(tmp, p)
+
+
+def put(repo, rev, step, result, log="-", wall=0, commit=None, card=None):
+    result = result.upper()
+    if result not in ("PASS", "FAIL"):
+        raise ValueError("result must be PASS or FAIL")
+    k = key(repo, rev, step)
+    if not k:
+        return None
+    name, tree, s, ssha = k
+    pp, fp = _paths(name, tree, ssha)
+    rec = {
+        "result": result,
+        "repo": name,
+        "tree": tree,
+        "step": s,
+        "step_sha": ssha,
+        "commit": commit or commit_of(repo, rev) or rev,
+        "host": socket.gethostname(),
+        "wall": round(float(wall or 0), 1),
+        "log": str(log or "-"),
+        "at": now(),
+        "card": card or "-",
+    }
+    p = pp if result == "PASS" else fp
+    _atomic(p, rec)
+    prune(name)
+    return p
+
+
+def prune(name=None):
+    names = (
+        [name]
+        if name
+        else [p.name for p in root().iterdir() if p.is_dir()]
+        if root().is_dir()
+        else []
+    )
+    removed = 0
+    for n in names:
+        rd = root() / n
+        if not rd.is_dir():
+            continue
+        dirs = []
+        newest_pass = (0, None)
+        for d in rd.iterdir():
+            if not d.is_dir():
+                continue
+            files = [f for f in d.iterdir() if f.is_file()]
+            m = max((f.stat().st_mtime for f in files), default=d.stat().st_mtime)
+            dirs.append((m, d))
+            for f in files:
+                if f.name.endswith(".pass.json") and f.stat().st_mtime >= newest_pass[0]:
+                    newest_pass = (f.stat().st_mtime, d)
+        dirs.sort(key=lambda x: x[0], reverse=True)
+        for _, d in dirs[keep() :]:
+            if d == newest_pass[1]:
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def fmt_hit(v):
+    return "PASS %s from %s at %s wall=%ss (%s)" % (
+        v["tree"],
+        str(v.get("commit") or "-")[:40],
+        v.get("at") or "-",
+        int(float(v.get("wall") or 0)),
+        v.get("source") or "treecache",
+    )
+
+
+def htim_log(label, seconds=0, mode="override", status="ok", session="-"):
+    p = htim_dir() / "steps.tsv"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lab = " ".join(str(label).replace("\t", " ").split())[:300]
+    t = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    with open(p, "a") as f:
+        f.write(
+            "%s\t%s\ttree-reuse\t%s\t%.2f\t%s\t%s\n"
+            % (t, session, lab, float(seconds), mode, status)
+        )
+
+
+def gatewall(card, step, wall, reused=False, diff_lines=-1, repo="-"):
+    p = root() / "gatewall.tsv"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    row = [
+        now(),
+        card,
+        norm_step(step)[:200].replace("\t", " "),
+        "%.1f" % float(wall),
+        "1" if reused else "0",
+        str(int(diff_lines)),
+        repo or "-",
+    ]
+    with open(p, "a") as f:
+        f.write("\t".join(row) + "\n")
+
+
+def _rows(p, n):
+    try:
+        lines = Path(p).read_text().splitlines()
+    except OSError:
+        return []
+    return [l.split("\t") for l in lines if l and not l.startswith("#") and len(l.split("\t")) >= n]
+
+
+def budget(card):
+    rows = [r for r in _rows(root() / "gatewall.tsv", 7) if r[1] == card]
+    if not rows:
+        return None
+    blog = htim_dir() / "gate-budget.tsv"
+    old = _rows(blog, 7)
+    if any(r[1] == card for r in old):
+        return None
+    total = sum(float(r[3]) for r in rows)
+    diffs = [int(r[5]) for r in rows if r[5].lstrip("-").isdigit() and int(r[5]) >= 0]
+    diff = max(diffs) if diffs else -1
+    repos = [r[6] for r in rows if r[6] != "-"]
+    repo = max(set(repos), key=repos.count) if repos else "-"
+    prior = [float(r[3]) for r in old if r[2] == repo]
+    med = statistics.median(prior) if len(prior) >= 3 else None
+    why = []
+    if med and total > 3 * med:
+        why.append("> 3x repo median %dm" % round(med / 60))
+    if total > 1800 and 0 <= diff <= 20:
+        why.append("> 30 min for %d diff lines" % diff)
+    blog.parent.mkdir(parents=True, exist_ok=True)
+    if not blog.exists():
+        blog.write_text("# time\tcard\trepo\tgate_s\tdiff_lines\tmedian_s\talarm\n")
+    with open(blog, "a") as f:
+        f.write(
+            "%s\t%s\t%s\t%.0f\t%d\t%s\t%d\n"
+            % (now(), card, repo, total, diff, "%.0f" % med if med else "-", 1 if why else 0)
+        )
+    if why:
+        msg = "WHY:GATE-BUDGET %s %d +%s lines (%s; steps: %s)" % (
+            card,
+            round(total / 60),
+            diff if diff >= 0 else "?",
+            "; ".join(why),
+            ", ".join(
+                "%s %ss%s" % (r[2][:40], r[3], " reused" if r[4] == "1" else "") for r in rows
+            )[:300],
+        )
+        ib = inbox()
+        ib.parent.mkdir(parents=True, exist_ok=True)
+        with open(ib, "a") as f:
+            f.write(
+                "%s\ttreecache\t%s\tALARM\t-\t%s\t-\n"
+                % (localstamp.stamp(), card, msg.replace("\t", " "))
+            )
+    return total, diff, med, bool(why)
+
+
+def _opt(args, name, default=None, flag=False):
+    if name not in args:
+        return default
+    i = args.index(name)
+    if flag:
+        args.pop(i)
+        return True
+    v = args[i + 1] if i + 1 < len(args) else default
+    del args[i : i + 2]
+    return v
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    cmd, args = argv[0], list(argv[1:])
+    if cmd == "key" and len(args) == 3:
+        k = key(*args)
+        if not k:
+            print("treecache: cannot resolve %s in %s" % (args[1], args[0]), file=sys.stderr)
+            return 2
+        print(k[0], k[1], k[3])
+        return 0
+    if cmd == "get" and len(args) == 3:
+        v = get(*args)
+        if v:
+            print(fmt_hit(v))
+            return 0
+        print("MISS")
+        return 1
+    if cmd == "put":
+        res = _opt(args, "--result")
+        log = _opt(args, "--log", "-")
+        wall = _opt(args, "--wall", "0")
+        commit = _opt(args, "--commit")
+        card = _opt(args, "--card")
+        if len(args) != 3 or not res:
+            print(
+                "usage: treecache put <repo> <rev> <step> --result PASS|FAIL [--log P] [--wall S]",
+                file=sys.stderr,
+            )
+            return 2
+        p = put(*args, result=res, log=log, wall=wall, commit=commit, card=card)
+        if not p:
+            print("treecache: cannot resolve %s in %s" % (args[1], args[0]), file=sys.stderr)
+            return 2
+        print("PUT %s %s" % (res.upper(), p))
+        return 0
+    if cmd == "gatewall":
+        reused = _opt(args, "--reused", False, flag=True)
+        dl = _opt(args, "--diff-lines", "-1")
+        repo = _opt(args, "--repo", "-")
+        if len(args) != 3:
+            print(
+                "usage: treecache gatewall <card> <step> <wall> [--reused] [--diff-lines N] [--repo R]",
+                file=sys.stderr,
+            )
+            return 2
+        gatewall(args[0], args[1], args[2], reused, int(dl), repo)
+        return 0
+    if cmd == "budget" and len(args) == 1:
+        r = budget(args[0])
+        if r is None:
+            print("BUDGET %s: no gate rows or already logged" % args[0])
+            return 0
+        total, diff, med, alarm = r
+        print(
+            "BUDGET %s gate=%dm diff=%s median=%s%s"
+            % (
+                args[0],
+                round(total / 60),
+                diff,
+                "%dm" % round(med / 60) if med else "-",
+                " ALARM WHY:GATE-BUDGET" if alarm else "",
+            )
+        )
+        return 0
+    if cmd == "prune":
+        print("PRUNED %d" % prune(args[0] if args else None))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

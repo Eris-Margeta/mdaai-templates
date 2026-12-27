@@ -1,0 +1,9 @@
+topic	sha256	bytes	file	pull_when
+cards-lanes	1fb4ce29b3e3ac056818f727b8cb9cfededaf5bf1678110d9dd94472aa978a37	4786	state/packs/cards-lanes.md	a card is cut, started, judged or landed; worktrees; CI for cards; the number of workers at once
+mistakes	62ed1536f766d9b32e5ee8103007edcbda37bd3544ec04814a32a884a9cea3ef	4275	state/packs/mistakes.md	before a risky step: stopping processes, deleting, cleaning, rewriting history, pushing, moving folders, switching a service, editing a gate
+web-deploy	91ea219ee02ac7fa4b09bd95872e5bd013af5f51517f7f1a3acadd39e43bc004	3025	state/packs/web-deploy.md	a website, DNS, a hosting panel, develop or production, a deploy, a preview link
+testing	bb2e2375c3c94c2980083236fe4495c938b3b49704cbd00fc60ed21b282eb616	3516	state/packs/testing.md	writing or running tests, CI, builds, simulators or devices, a red result, a release check
+models-budgets	13b1aee11f63359d0bafcaefd286e0b2bfe558195ac3bbafcba0eab007750052	2629	state/packs/models-budgets.md	choosing a model or effort, a usage limit, spending, a paid interface, sandboxes for cheaper models
+handover-context	ff5bd13281dd0e882c55b698259f9619a8d9c2e776c58eefeae0a349b153aa5a	3066	state/packs/handover-context.md	the context of MAIN grows, a handover, the start prompt, live documents, an earlier order of the owner, promises
+public-release	16cc6ef4acc6a53e75fd2df41ccfe671d1bbe1212233305849d85d3f5aa25159	2482	state/packs/public-release.md	a public repository, publishing a tool or a document, messages to people outside, security findings, commit identity
+machines-cleanup	2cf26cd6defd63c1fac6542c936fab32c4abc36fa84cd2a234fe70a2e0808fd7	2611	state/packs/machines-cleanup.md	more than one machine, disk or memory pressure, cleaning, backups, idle seats, moving folders or services

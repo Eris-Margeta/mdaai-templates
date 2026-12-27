@@ -1,0 +1,5 @@
+[Unit]
+Description=mdaai open issues into the work queue
+[Service]
+Type=oneshot
+ExecStart=/opt/mdaai/hq/bin/main-ops/mdaai-issue-feeder

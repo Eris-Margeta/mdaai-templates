@@ -1,0 +1,6 @@
+{
+  "backgroundWrappers": [
+    "bin/main-ops/bg",
+    "bin/main-ops/claude-worker.sh"
+  ]
+}

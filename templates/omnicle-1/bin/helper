@@ -1,0 +1,13 @@
+#!/bin/bash
+# helper: opens a second AI session for side questions, or returns to the one already open.
+# Run by hand from a terminal.
+# Without it, side questions fill up the main session and distract it from its work.
+export TMUX_TMPDIR=${MDAAI_TMUX_TMPDIR:-$HOME/.mdaai-tmux} PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+unset TMUX
+if [ "$*" = doctor ]; then exec tmux attach-session -t =handover-doctor; fi
+[ -n "${TERM:-}" ] && [ "$TERM" != dumb ] || export TERM=xterm-256color
+if [ $# -gt 0 ] && tmux has-session -t =helper 2>/dev/null; then
+  echo "a helper is already running; opening it (your text was not sent)"
+  sleep 2
+fi
+exec tmux new-session -A -s helper -c /opt/mdaai/hq "${HELPER_CMD:-claude}" --model opus "$@"

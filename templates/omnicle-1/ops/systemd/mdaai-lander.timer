@@ -1,0 +1,7 @@
+[Unit]
+Description=mdaai lander every 10 min (state/main/LANDER-HOLD pauses it)
+[Timer]
+OnCalendar=*:0/10
+Persistent=false
+[Install]
+WantedBy=timers.target

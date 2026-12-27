@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+# gc: cleans up old work trees, build output, logs and other leftovers.
+# Runs from a daily timer or by hand. It only reports unless you pass --apply.
+# Without it, the disk slowly fills up until builds and workers fail.
+import base64
+import zlib
+import fcntl
+import importlib
+import importlib.util
+import io
+import json
+import os
+import pkgutil
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+if os.path.isdir(os.path.join(HERE, "gc_plugins")):
+    sys.path.insert(0, HERE)
+
+SETUP = None
+_LIB = os.path.join(os.path.dirname(HERE), "lib")
+if os.path.isdir(os.path.join(HERE, "gc_plugins")) and os.path.isfile(
+    os.path.join(_LIB, "setup_paths.py")
+):
+    sys.path.insert(1, _LIB)
+    import setup_paths
+
+    try:
+        SETUP = setup_paths.load()
+    except setup_paths.SetupError as e:
+        sys.stderr.write("gc: %s\n" % e)
+        sys.exit(2)
+    if SETUP["file"]:
+        os.environ.setdefault("MDAAI_ROOT", SETUP["hq"])
+        os.environ["TZ"] = SETUP["tz"]
+        time.tzset()
+
+from gc_plugins import keep as K
+
+LOCAL = "host-main"
+MACHINES = ("host-main", "host-b", "host-c", "mac", "hosts")
+MODES = ("off", "dry", "apply")
+SSH_ALIAS = {"host-b": "host-b", "host-c": "host-c", "mac": "mac", "hosts": "web-host"}
+ZONE = os.environ.get("TZ") or "UTC"
+WORK = "/opt/mdaai/work"
+KEY = {m: m for m in MACHINES}
+if SETUP:
+    ZONE, WORK = SETUP["tz"], SETUP["work"]
+    KEY = {b: b if b in ("host-b", "host-c") else "host-b" for b in SETUP["builders"]}
+    KEY[SETUP["main"]] = LOCAL
+    LOCAL = SETUP["main"]
+    SSH_ALIAS = {b: b for b in SETUP["builders"]}
+    if SETUP["mac"]:
+        KEY["mac"] = "mac"
+        SSH_ALIAS["mac"] = SETUP["mac"]
+    MACHINES = (LOCAL,) + tuple(m for m in KEY if m != LOCAL)
+ROUTINE = (
+    "YOUNG",
+    "CARD",
+    "ACTIVE",
+    "CACHE",
+    "SYMLINK",
+    "PIN",
+)
+ROOT = os.environ.get("MDAAI_ROOT") or os.path.dirname(os.path.dirname(HERE))
+
+
+def here(p):
+    if K._under(p, SETUP["hq"]) or K._under(p, WORK):
+        return p
+    for old, new in ((setup_paths.DEFAULT_HQ, SETUP["hq"]), (setup_paths.DEFAULT_WORK, WORK)):
+        if p == old or p.startswith(old + os.sep):
+            return new + p[len(old) :]
+    return p
+
+
+def protect():
+    usual = K.never_dirs
+    K.never_dirs = lambda: usual() + [SETUP["hq"], SETUP["secrets"]]
+
+
+def now_s():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def parse_config(text):
+    rows = []
+    for ln in text.splitlines():
+        if not ln.strip() or ln.startswith("#") or ln.startswith("machine\t"):
+            continue
+        f = ln.split("\t")
+        f += [""] * (7 - len(f))
+        rows.append(
+            {
+                "machine": f[0],
+                "category": f[1],
+                "enabled": f[2],
+                "min_age_h": f[3],
+                "cap_g": f[4],
+                "root": f[5],
+                "extra": f[6],
+            }
+        )
+    return rows
+
+
+def _num(s, what, minimum, strict=False):
+    if s is None or s == "" or s.strip() == "":
+        raise ValueError("%s empty" % what)
+    v = float(s)
+    if (v <= minimum) if strict else (v < minimum):
+        raise ValueError("%s=%s below %s%s" % (what, s, ">" if strict else ">=", minimum))
+    return v
+
+
+def resolve_cfg(mod, machine, rows):
+    d = mod.DEFAULTS
+    cfg = {k: v for k, v in d.items() if k not in ("roots", "machine")}
+    cfg.update(d.get("machine", {}).get(machine, {}))
+    cfg["roots"] = list(d.get("roots", {}).get(machine, []))
+    try:
+        for r in [r for r in rows if r["machine"] == "*" and r["category"] == mod.NAME] + [
+            r for r in rows if r["machine"] == machine and r["category"] == mod.NAME
+        ]:
+            if r["enabled"] not in ("-",):
+                if r["enabled"] not in MODES:
+                    raise ValueError("enabled=%r not off|dry|apply" % r["enabled"])
+                cfg["mode"] = r["enabled"]
+            if r["min_age_h"] != "-":
+                cfg["min_age_h"] = _num(r["min_age_h"], "min_age_h", 2)
+            if r["cap_g"] != "-":
+                cfg["cap_g"] = _num(r["cap_g"], "cap_g", 0, strict=True)
+            if r["root"] not in ("-",):
+                if not r["root"].strip():
+                    raise ValueError("root empty")
+                cfg["roots"] = [x for x in r["root"].split(":") if x]
+            for kv in [x for x in r["extra"].split(";") if "=" in x]:
+                k, v = kv.split("=", 1)
+                if k == "max_g":
+                    cfg["max_g"] = _num(v, "max_g", 0, strict=True)
+                elif k == "norow_h":
+                    cfg["norow_h"] = _num(v, "norow_h", 2)
+                else:
+                    cfg[k.strip()] = v.strip()
+        cfg["min_age_h"] = _num(str(cfg.get("min_age_h", "")), "min_age_h", 2)
+        if cfg.get("cap_g") is not None:
+            cfg["cap_g"] = _num(str(cfg["cap_g"]), "cap_g", 0, strict=True)
+        cfg["max_g"] = _num(str(cfg.get("max_g", 200)), "max_g", 0, strict=True)
+        cfg.setdefault("norow_h", 72)
+        if cfg.get("mode") not in MODES:
+            raise ValueError("mode=%r" % cfg.get("mode"))
+    except ValueError as e:
+        return None, "config: %s" % e
+    return cfg, None
+
+
+def rmtree_x(path):
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+        return
+    _rm_dir(path, st.st_dev)
+
+
+def _make_owner_rwx(p):
+    m = os.lstat(p).st_mode
+    if stat.S_ISDIR(m):
+        os.chmod(p, stat.S_IMODE(m) | 0o700)
+
+
+def _rm_dir(p, dev):
+    try:
+        if not os.lstat(p).st_mode & 0o200:
+            _make_owner_rwx(p)
+        entries = list(os.scandir(p))
+    except PermissionError:
+        _make_owner_rwx(p)
+        entries = list(os.scandir(p))
+    for e in entries:
+        try:
+            s = e.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(s.st_mode):
+            if s.st_dev != dev:
+                raise OSError("mount point inside: %s" % e.path)
+            _rm_dir(e.path, dev)
+        else:
+            try:
+                os.unlink(e.path)
+            except PermissionError:
+                _make_owner_rwx(p)
+                os.unlink(e.path)
+    os.rmdir(p)
+
+
+def load_plugins(only=None):
+    import gc_plugins
+
+    mods, errs = [], []
+    for m in sorted(pkgutil.iter_modules(gc_plugins.__path__), key=lambda x: x.name):
+        if m.name.startswith("_") or m.name == "keep" or m.name.startswith("test_"):
+            continue
+        try:
+            mods.append(_valid(importlib.import_module("gc_plugins." + m.name), m.name))
+        except Exception as e:
+            errs.append((m.name, repr(e)))
+    for d in [x for x in os.environ.get("GC_PLUGIN_DIRS", "").split(":") if x]:
+        for fn in sorted(os.listdir(d)):
+            if not fn.endswith(".py") or fn.startswith("_") or fn.startswith("test_"):
+                continue
+            n = fn[:-3]
+            try:
+                spec = importlib.util.spec_from_file_location("gc_extra_" + n, os.path.join(d, fn))
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                mods.append(_valid(mod, n))
+            except Exception as e:
+                errs.append((n, repr(e)))
+    if only:
+        mods = [m for m in mods if m.NAME == only]
+        errs = [e for e in errs if e[0] == only]
+    return mods, errs
+
+
+def _valid(mod, n):
+    for a in ("NAME", "DEFAULTS", "plan"):
+        if not hasattr(mod, a):
+            raise ImportError("plugin %s lacks %s" % (n, a))
+    return mod
+
+
+class Ctx(object):
+    def __init__(self, machine, cfg, roots, keeper, emit, cat):
+        self.machine, self.cfg, self.roots, self.keeper, self._emit, self.cat = (
+            machine,
+            cfg,
+            roots,
+            keeper,
+            emit,
+            cat,
+        )
+        self.now = keeper.now
+
+    def keep(self, why, path, detail=""):
+        self._emit("KEEP", self.cat, path, why=why, detail=detail)
+
+
+def check_roots(roots):
+    ov = os.environ.get("GC_ROOT_OVERRIDE")
+    for r in roots:
+        rp = os.path.realpath(r)
+        if rp == "/":
+            return "root / refused"
+        if ov:
+            ok = [os.path.realpath(x) for x in (os.environ.get("TMPDIR"), WORK + "/tmp") if x]
+            if not any(rp == o or rp.startswith(o + os.sep) for o in ok):
+                return "root %s refused (override must be under $TMPDIR or %s/tmp)" % (r, WORK)
+    return None
+
+
+def run_local(machine, only, apply_, req):
+    events, cats = [], {}
+    res = {
+        "machine": machine,
+        "events": events,
+        "cats": cats,
+        "free": {},
+        "unpushed": [],
+        "rc": 0,
+        "didnt": None,
+    }
+    if SETUP:
+        protect()
+        for r in req.get("config") or []:
+            r["root"] = ":".join(here(x) for x in r["root"].split(":"))
+    rows = req.get("config") or []
+    mounts = [
+        (r["root"], float(r["cap_g"]))
+        for r in rows
+        if r["category"] == "_threshold"
+        and r["machine"] == machine
+        and r["root"] not in ("", "-")
+        and os.path.isdir(r["root"])
+    ]
+    for m, _ in mounts:
+        res["free"][m] = [shutil.disk_usage(m).free / 1e9, None]
+    keeper = K.Keeper(req)
+    mods, errs = load_plugins(only)
+    for n, e in errs:
+        events.append({"kind": "ERROR", "cat": n, "path": "", "detail": "plugin import: " + e})
+        res["rc"] = max(res["rc"], 1)
+    for mod in mods:
+        try:
+            _plugin(mod, machine, apply_, req, keeper, res)
+        except Exception as e:
+            events.append(
+                {
+                    "kind": "ERROR",
+                    "cat": mod.NAME,
+                    "path": "",
+                    "detail": "plugin crashed: %r" % (e,),
+                }
+            )
+            res["rc"] = max(res["rc"], 1)
+    for m, thr in mounts:
+        a = shutil.disk_usage(m).free / 1e9
+        res["free"][m][1] = a
+        if a < thr:
+            events.append(
+                {"kind": "ALARM", "cat": "-", "path": m, "detail": "free=%.0fG < %.0fG" % (a, thr)}
+            )
+    return res
+
+
+def _plugin(mod, machine, apply_, req, keeper, res):
+    cat = mod.NAME
+    events = res["events"]
+    st = res["cats"][cat] = {
+        "deleted": 0,
+        "freed_mb": 0,
+        "kept": 0,
+        "errors": 0,
+        "would": 0,
+        "would_mb": 0,
+        "mode": "?",
+    }
+
+    def emit(kind, cat_, path, **kw):
+        d = {"kind": kind, "cat": cat_, "path": path}
+        d.update(kw)
+        events.append(d)
+        if kind == "KEEP":
+            st["kept"] += 1
+        if kind == "ERROR":
+            st["errors"] += 1
+            if not str(kw.get("detail", "")).startswith("delete failed"):
+                res["rc"] = max(res["rc"], 1)
+
+    cfg, err = resolve_cfg(mod, machine, req.get("config") or [])
+    if err:
+        emit("ERROR", cat, "", detail=err + " (plugin skipped)")
+        res["rc"] = max(res["rc"], 2)
+        return
+    st["mode"] = cfg["mode"]
+    if cfg["mode"] == "off":
+        return
+    ov = os.environ.get("GC_ROOT_OVERRIDE")
+    roots = [x for x in ov.split(":") if x] if ov else cfg["roots"]
+    if SETUP and not ov:
+        roots = [here(r) for r in roots]
+    if not roots:
+        st["mode"] = "n/a"
+        return
+    rerr = check_roots(roots)
+    if not rerr:
+        bad = [r for r in roots if not os.path.isdir(r)]
+        rerr = ("root %s is not a dir" % bad[0]) if bad else None
+    if rerr:
+        emit("ERROR", cat, "", detail=rerr)
+        res["rc"] = max(res["rc"], 2)
+        return
+    ctx = Ctx(machine, cfg, roots, keeper, emit, cat)
+    try:
+        cands = mod.plan(ctx)
+    except Exception as e:
+        emit(
+            "ERROR",
+            cat,
+            "",
+            detail="plan failed: %r%s"
+            % (e, (" at %s" % e.filename) if getattr(e, "filename", None) else ""),
+        )
+        return
+    allow = getattr(mod, "NEVER_EXCEPT", ())
+    if SETUP:
+        allow = tuple(here(a) for a in allow)
+    checks = keeper.checks(allow) + [
+        ("x%d" % i, (lambda f: lambda c, g: f(keeper, c, g))(f))
+        for i, f in enumerate(getattr(mod, "EXTRA_CHECKS", []))
+    ]
+    live = []
+    cap = cfg.get("cap_g")
+    for c in cands:
+        why = None
+        virt = getattr(c, "virtual", False)
+        for nm, chk in checks:
+            if virt and not nm.startswith("x"):
+                continue
+            try:
+                r = chk(c, cfg)
+            except PermissionError:
+                why = ("PERM", "permission")
+                break
+            except FileNotFoundError:
+                why = ("GONE", "vanished")
+                break
+            except Exception as e:
+                emit("ERROR", cat, c.path, detail="keep check %s: %r" % (nm, e))
+                why = ("CHECK", nm)
+                break
+            if r:
+                why = r
+                break
+        if why:
+            mb = None
+            if why[0] == "GIT" and not virt:
+                try:
+                    mb = (int(K.tree_size(c.path)[0]) + 1048575) // 1048576
+                except Exception:
+                    mb = 0
+                for repo, gs in c.git:
+                    res["unpushed"].append([repo, gs, mb, cat])
+            emit("KEEP", cat, c.path, why=why[0], detail=why[1], mb=mb)
+            continue
+        if virt:
+            try:
+                c.bytes = int(c.bytes)
+            except Exception:
+                emit("ERROR", cat, c.path, detail="virtual candidate without size bytes")
+                emit("KEEP", cat, c.path, why="CHECK", detail="size")
+                continue
+            if cap and c.bytes > cap * 1e9:
+                emit(
+                    "KEEP", cat, c.path, why="BIG", detail="%.1fG > cap_g %g" % (c.bytes / 1e9, cap)
+                )
+                continue
+            live.append(c)
+            continue
+        try:
+            c.bytes, c.mount = K.tree_size(c.path)
+        except PermissionError:
+            emit("KEEP", cat, c.path, why="PERM", detail="permission")
+            continue
+        except FileNotFoundError:
+            emit("KEEP", cat, c.path, why="GONE", detail="vanished")
+            continue
+        except Exception as e:
+            emit("ERROR", cat, c.path, detail="size: %r" % (e,))
+            emit("KEEP", cat, c.path, why="CHECK", detail="size")
+            continue
+        if c.mount:
+            emit("KEEP", cat, c.path, why="MOUNT", detail="mount point inside")
+            continue
+        if cap and c.bytes > cap * 1e9:
+            emit("KEEP", cat, c.path, why="BIG", detail="%.1fG > cap_g %g" % (c.bytes / 1e9, cap))
+            continue
+        live.append(c)
+    total = sum(c.bytes for c in live)
+    if total > cfg["max_g"] * 1e9:
+        emit(
+            "DIDNT",
+            cat,
+            "",
+            why="BUDGET",
+            detail="%.1fG candidates > max_g %g" % (total / 1e9, cfg["max_g"]),
+        )
+        res["rc"] = max(res["rc"], 4)
+        res["didnt"] = "BUDGET"
+        return
+    eff = apply_ and cfg["mode"] == "apply"
+    act = getattr(mod, "act", None)
+    for c in live:
+        mb = (int(c.bytes) + 1048575) // 1048576
+        if not eff:
+            st["would"] += 1
+            st["would_mb"] += mb
+            emit("WOULD", cat, c.path, mb=mb, detail=c.reason)
+            continue
+        if getattr(c, "virtual", False):
+            ver = getattr(mod, "verify", None)
+            try:
+                if not act or not ver:
+                    raise RuntimeError("virtual candidate needs plugin act() and verify()")
+                freed = act(ctx, c)
+                if isinstance(freed, (int, float)) and not isinstance(freed, bool):
+                    c.bytes = int(freed)
+                    mb = (c.bytes + 1048575) // 1048576
+            except Exception as e:
+                emit("ERROR", cat, c.path, detail="delete failed: %r" % (e,))
+                continue
+            try:
+                okv = bool(ver(ctx, c))
+            except Exception as e:
+                emit("ERROR", cat, c.path, detail="delete verify failed: verify raised %r" % (e,))
+                continue
+            if not okv:
+                emit(
+                    "ERROR",
+                    cat,
+                    c.path,
+                    detail="delete verify failed: plugin verify says still present",
+                )
+                continue
+            st["deleted"] += 1
+            st["freed_mb"] += mb
+            emit("DELETED", cat, c.path, mb=mb, detail=c.reason)
+            continue
+        try:
+            if act:
+                act(ctx, c)
+            else:
+                rmtree_x(c.path)
+        except Exception as e:
+            emit("ERROR", cat, c.path, detail="delete failed: %r" % (e,))
+            continue
+        if os.path.lexists(c.path):
+            emit("ERROR", cat, c.path, detail="delete verify failed: path still exists")
+            continue
+        st["deleted"] += 1
+        st["freed_mb"] += mb
+        emit("DELETED", cat, c.path, mb=mb, detail=c.reason)
+
+
+def build_request(machine, apply_, only):
+    cfgp = os.environ.get("GC_CONFIG") or os.path.join(ROOT, "state/rules/GC.tsv")
+    try:
+        text = open(cfgp).read()
+    except OSError:
+        text = ""
+    blob, berr = K.collect_blob()
+    pins = []
+    pinfiles = [os.environ.get("GC_PINS") or os.path.join(ROOT, "state/fleet/gc-keep.txt")]
+    if machine == "mac":
+        pinfiles.append(os.path.join(ROOT, "state/fleet/mac-keep.txt"))
+    for p in pinfiles:
+        try:
+            pins += [
+                x.strip()
+                for x in open(p).read().splitlines()
+                if x.strip() and not x.startswith("#")
+            ]
+        except OSError:
+            pass
+    rows = parse_config(text)
+    for r in rows:
+        if r["machine"] == machine:
+            r["machine"] = KEY[machine]
+    return {
+        "machine": KEY[machine],
+        "apply": apply_,
+        "only": only,
+        "config": rows,
+        "ledger": K.collect_ledger(),
+        "blob": blob,
+        "blob_error": berr,
+        "pins": pins,
+    }
+
+
+def build_bootstrap(req):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(os.path.realpath(__file__), "gc_main.py")
+        pd = os.path.join(HERE, "gc_plugins")
+        for fn in sorted(os.listdir(pd)):
+            if fn.endswith(".py"):
+                z.write(os.path.join(pd, fn), "gc_plugins/" + fn)
+    zb = base64.b64encode(buf.getvalue()).decode()
+    rb = base64.b64encode(json.dumps(req).encode()).decode()
+    return (
+        "import sys,os,base64,json,tempfile\n"
+        "fd,p=tempfile.mkstemp(suffix='.pyz');os.write(fd,base64.b64decode(%r));os.close(fd)\n"
+        "sys.path.insert(0,p)\n"
+        "try:\n"
+        "    import gc_main\n"
+        "    r=gc_main.remote_main(json.loads(base64.b64decode(%r)))\n"
+        "finally:\n"
+        "    os.unlink(p)\n"
+        "sys.exit(r)\n"
+    ) % (zb, rb)
+
+
+def remote_main(req):
+    res = run_local(req["machine"], req.get("only"), req.get("apply"), req)
+    z = base64.b64encode(zlib.compress(json.dumps(res).encode())).decode()
+    sys.stdout.write("GCZ:" + z + "\n")
+    return 0
+
+
+def _parse_remote(out):
+    for ln in reversed(out.splitlines()):
+        if ln.startswith("GCZ:"):
+            return json.loads(zlib.decompress(base64.b64decode(ln[4:])).decode())
+        if ln.startswith("{"):
+            return json.loads(ln)
+    return None
+
+
+def run_remote(machine, req):
+    if machine == "mac" and not SETUP:
+        mr = os.environ.get("GC_MAC_RUN") or os.path.join(ROOT, "bin/main-ops/mac-run.sh")
+        cmd = [mr, "gc-" + (req.get("only") or "all"), "--wall", "1800", "--", "python3 -I -"]
+        what = "mac-run"
+        env = dict(os.environ, MAC_HOST="main", MAC_JOB_PIN="main")
+    else:
+        alias = os.environ.get("GC_SSH_ALIAS_" + machine.upper()) or SSH_ALIAS.get(machine, machine)
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, "python3", "-I", "-"]
+        what = "ssh " + alias
+        env = None
+    try:
+        r = subprocess.run(
+            cmd,
+            input=build_bootstrap(req),
+            capture_output=True,
+            text=True,
+            timeout=None
+            if machine == "mac" and not SETUP
+            else 1800,
+            env=env,
+        )
+    except Exception as e:
+        return None, "%s failed: %r" % (what, e)
+    try:
+        res = _parse_remote(r.stdout)
+    except Exception as e:
+        return None, "bad remote json: %r" % (e,)
+    if r.returncode != 0 or res is None:
+        tail = (r.stderr.strip().splitlines() or r.stdout.strip().splitlines() or [""])[-1][:150]
+        return None, "%s rc=%d %s" % (what, r.returncode, tail)
+    return res, None
+
+
+def _free_str(res, fa, fb):
+    if res.get("free"):
+        return "%.0fG" % (fa if fa else fb)
+    got = None
+    for e in res.get("events", []):
+        if e.get("kind") == "KEEP" and e.get("path") == "mac:df":
+            m = re.search(r"free=([0-9.]+)G", str(e.get("detail", "")))
+            if m:
+                got = float(m.group(1))
+    return "%.0fG" % got if got is not None else "unknown"
+
+
+def render(e):
+    k = e["kind"]
+    if k == "WOULD":
+        return "WOULD %dM %s %s" % (e["mb"], e["path"], e.get("detail", ""))
+    if k == "DELETED":
+        return "DELETED %dM %s %s %s" % (e["mb"], e["cat"], e["path"], e.get("detail", ""))
+    if k == "KEEP":
+        extra = " %dM" % e["mb"] if e.get("mb") is not None else ""
+        d = (" " + e["detail"]) if e.get("detail") else ""
+        return "KEEP-%s%s %s %s%s" % (e["why"], extra, e["cat"], e["path"], d)
+    if k == "DIDNT":
+        return "DIDNT WHY:%s %s %s" % (e["why"], e["cat"], e.get("detail", ""))
+    if k == "ALARM":
+        return "ALARM %s" % e["detail"]
+    if k == "WARN":
+        return "WARN %s %s" % (e["cat"], e.get("detail", ""))
+    if str(e.get("detail", "")).startswith("delete failed"):
+        return "HELD %s %s %s" % (e["cat"], e["path"], e.get("detail", ""))
+    return "ERROR %s %s %s" % (e["cat"], e["path"], e.get("detail", ""))
+
+
+def record(machine, res, apply_):
+    ld = os.environ.get("GC_LOG_DIR") or os.path.join(ROOT, "state/out/gc")
+    os.makedirs(ld, exist_ok=True)
+    ts = now_s()
+    with open(os.path.join(ld, machine + ".log"), "a") as f:
+        for e in res["events"]:
+            if e["kind"] == "KEEP" and e["why"] in ROUTINE:
+                continue
+            f.write("%s %s%s\n" % (ts, render(e), "" if apply_ else " [dry]"))
+    fb = fa = 0.0
+    if res["free"]:
+        fb, fa = list(res["free"].values())[0]
+    with open(os.path.join(ld, machine + ".tsv"), "a") as f:
+        for cat, c in sorted(res["cats"].items()):
+            f.write(
+                "\t".join(
+                    str(x)
+                    for x in (
+                        ts,
+                        machine,
+                        cat,
+                        c["deleted"],
+                        c["freed_mb"],
+                        c["kept"],
+                        c["errors"],
+                        "%.1f" % fb,
+                        "%.1f" % (fa if fa is not None else fb),
+                    )
+                )
+                + "\n"
+            )
+    up = res.get("unpushed") or []
+    upf = os.path.join(ld, machine + ".unpushed.tsv")
+    if up or os.path.exists(upf):
+        keep_rows = []
+        try:
+            for ln in open(upf).read().splitlines()[1:]:
+                f = ln.split("\t")
+                if len(f) >= 5 and f[4] not in res["cats"]:
+                    keep_rows.append(ln)
+        except OSError:
+            pass
+        with open(upf, "w") as f:
+            f.write("repo\tstate\tMB\tts\tcat\n")
+            for ln in keep_rows:
+                f.write(ln + "\n")
+            for r, s_, mb, cat_ in up:
+                f.write("%s\t%s\t%s\t%s\t%s\n" % (r, s_, mb, ts, cat_))
+    freed = sum(c["freed_mb"] for c in res["cats"].values()) / 1024.0
+    free = _free_str(res, fa, fb)
+    held = sorted(
+        {
+            (e["cat"], e["path"])
+            for e in res["events"]
+            if e["kind"] == "ERROR" and str(e.get("detail", "")).startswith("delete failed")
+        }
+    )
+    out = []
+    lastf = os.path.join(ld, machine + ".last")
+    heldf = os.path.join(ld, machine + ".held")
+    try:
+        prev_n = int(open(lastf).read().split()[0])
+    except (OSError, ValueError, IndexError):
+        prev_n = 0
+    if res.get("didnt") or res["rc"]:
+        n = prev_n + 1
+        if res.get("didnt"):
+            line = "DIDNT gc %s WHY:%s" % (machine, res["didnt"])
+        else:
+            line = "DIDNT gc %s WHY:ERROR rc=%d" % (machine, res["rc"])
+        why = "WHY:GC-REPEAT n=%d" % n if n >= 2 else "WHY:GC"
+        out.append(("ALARM", why + " " + line))
+    else:
+        n = 0
+        line = "DID gc %s freed=%.1fG free=%s" % (machine, freed, free)
+        if held:
+            line += " held=%d" % len(held)
+        out.append(("DID", line))
+    lines = [line]
+    try:
+        open(lastf, "w").write("%d\n" % n)
+    except OSError:
+        pass
+    try:
+        prev_held = set(open(heldf).read().splitlines())
+    except OSError:
+        prev_held = set()
+    cur = {"%s\t%s" % h for h in held}
+    if cur & prev_held:
+        out.append(("ALARM", "WHY:GC-HELD %s %d items" % (machine, len(cur & prev_held))))
+    try:
+        open(heldf, "w").write("".join(x + "\n" for x in sorted(cur)))
+    except OSError:
+        pass
+    for e in res["events"]:
+        if e["kind"] == "ALARM":
+            ln = "ALARM gc %s %s" % (machine, e["detail"])
+            lines.append(ln)
+            out.append(("ALARM", ln))
+    inbox(out, machine)
+    return lines
+
+
+def inbox(items, machine="gc"):
+    p = os.environ.get("GC_INBOX") or os.path.join(ROOT, "state/inbox/inbox.tsv")
+    try:
+        import datetime
+        import zoneinfo
+
+        ts = datetime.datetime.now(zoneinfo.ZoneInfo(ZONE)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        os.environ["TZ"] = ZONE
+        time.tzset()
+        ts = "%04d-%02d-%02d %02d:%02d:%02d" % time.localtime()[:6]
+    logp = "state/out/gc/%s.log" % machine
+    rows = "".join(
+        "%s\thelper\tGC-%s\t%s\t-\t%s\t%s\n" % (ts, machine, st, tx, logp) for st, tx in items
+    )
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(os.path.join(os.path.dirname(p), ".bg.lock"), "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            with open(p, "a") as f:
+                f.write(rows)
+    except OSError:
+        fb = os.path.join(ROOT, "state/inbox/gc.tsv")
+        os.makedirs(os.path.dirname(fb), exist_ok=True)
+        with open(fb, "a") as f:
+            for st, tx in items:
+                f.write("%s\t%s\n" % (now_s(), tx))
+
+
+def leftovers(m, apply_, record_, out):
+    rules = os.environ.get("PLACE_RULES") or os.path.join(
+        os.path.dirname(os.path.dirname(HERE)), "state/rules/MACHINES.md"
+    )
+    try:
+        with open(rules, encoding="utf-8") as f:
+            hosts = [p[1] for p in map(str.split, f) if len(p) >= 3 and p[0] == "HOST"]
+    except OSError:
+        hosts = []
+    if m not in hosts:
+        return
+    cmd = [os.path.join(HERE, "remote-leftovers"), "--host", m, "--clean" if apply_ else "--list"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        lines = r.stdout.splitlines()
+        if not any(ln.startswith("remote-leftovers:") for ln in lines):
+            lines.append("WARN %s remote-leftovers rc=%d" % (m, r.returncode))
+    except (subprocess.SubprocessError, OSError) as e:
+        lines = ["WARN %s remote-leftovers failed: %r" % (m, e)]
+    for ln in lines:
+        print(ln, file=out)
+    if record_:
+        ld = os.environ.get("GC_LOG_DIR") or os.path.join(ROOT, "state/out/gc")
+        with open(os.path.join(ld, m + ".log"), "a") as f:
+            for ln in lines:
+                if ln.startswith(("CLEANED", "WARN") if apply_ else ("LEFTOVER", "LANDED", "WARN")):
+                    f.write("%s %s%s\n" % (now_s(), ln, "" if apply_ else " [dry]"))
+
+
+def main(argv):
+    a = {
+        "machine": LOCAL,
+        "only": None,
+        "apply": False,
+        "json": False,
+        "local": False,
+        "record": False,
+    }
+    it = iter(argv)
+    for x in it:
+        if x in ("--machine", "--only"):
+            try:
+                a[x[2:]] = next(it)
+            except StopIteration:
+                sys.stderr.write("gc: %s needs a value\n" % x)
+                return 2
+        elif x in ("--apply", "--json", "--local", "--record"):
+            a[x[2:]] = True
+        else:
+            sys.stderr.write("gc: unknown arg %s\n" % x)
+            return 2
+    m = a["machine"]
+    if SETUP and m == "host-main" and m not in MACHINES:
+        m = LOCAL
+    if m not in MACHINES or (a["only"] and not re.match(r"^[a-z0-9_-]+$", a["only"])):
+        sys.stderr.write("gc: bad --machine/--only\n")
+        if SETUP:
+            sys.stderr.write("gc: machines in setup.toml: %s\n" % " ".join(MACHINES))
+        return 2
+    ld = os.environ.get("GC_LOG_DIR") or os.path.join(ROOT, "state/out/gc")
+    os.makedirs(ld, exist_ok=True)
+    lf = open(os.path.join(ld, m + ".lock"), "w")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("SKIP locked")
+        return 0
+    if m != LOCAL and not a["local"] and not a["only"]:
+        out = sys.stderr if a["json"] else sys.stdout
+        leftovers(m, a["apply"], a["apply"] or a["record"], out)
+    req = build_request(m, a["apply"], a["only"])
+    if m == LOCAL or a["local"]:
+        res = run_local(KEY[m], a["only"], a["apply"], req)
+    else:
+        res, err = run_remote(m, req)
+        if err:
+            line = "DIDNT gc %s WHY:UNREACHABLE %s" % (m, err)
+            print(line)
+            if a["apply"] or a["record"]:
+                inbox([("ALARM", "WHY:GC " + line)], m)
+            return 5
+    res["unpushed"] = [tuple(x) + ("-",) * (4 - len(x)) for x in res.get("unpushed", [])]
+    lines = []
+    if a["apply"] or a["record"]:
+        lines = record(m, res, a["apply"])
+    if a["json"]:
+        print(json.dumps({k: v for k, v in res.items()}))
+    else:
+        for e in res["events"]:
+            print(render(e))
+        c = res["cats"].values()
+        print(
+            "RUN %s %s would=%d/%dM deleted=%d/%dM kept=%d errors=%d"
+            % (
+                m,
+                "apply" if a["apply"] else "dry",
+                sum(x["would"] for x in c),
+                sum(x["would_mb"] for x in c),
+                sum(x["deleted"] for x in c),
+                sum(x["freed_mb"] for x in c),
+                sum(x["kept"] for x in c),
+                sum(x["errors"] for x in c),
+            )
+        )
+        for ln in lines:
+            print(ln)
+    return res["rc"]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

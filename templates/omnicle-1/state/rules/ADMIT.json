@@ -1,0 +1,24 @@
+{
+  "_doc": "Read by bin/gate/admit. models_allowlist: models a queued card may name. protected: files a card may touch only with allow_protected. docs_ok: exceptions.",
+  "models_allowlist": [
+    "opus",
+    "sonnet",
+    "haiku"
+  ],
+  "protected": [
+    ".github/*",
+    "Makefile",
+    "justfile",
+    "build.rs",
+    "*/build.rs",
+    "rust-toolchain*",
+    ".cargo/*",
+    "scripts/*gate*",
+    ".gitignore",
+    "*/.gitignore",
+    ".gitmodules"
+  ],
+  "docs_ok": [
+    "CI*.md"
+  ]
+}

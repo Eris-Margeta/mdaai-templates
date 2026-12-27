@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+# lander: lands one card: checks its review and CI result, merges it, and cleans up its branches.
+# Called by autoland for each card that is ready, or run by hand. It does not push.
+# Without it, unreviewed or failing work can be merged into the main branch.
+import fcntl, json, os, re, subprocess, sys, tempfile, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import localstamp
+import holdlines
+
+ROOT = Path(os.environ.get("LANDER_ROOT", HERE.parent.parent))
+REPOS = Path(os.environ.get("LANDER_REPOS", ROOT / "state/main/live-repos.tsv"))
+LAND = os.environ.get("LANDER_LAND", str(HERE / "land-card.sh"))
+CG = os.environ.get("LANDER_CARDGATE", str(HERE / "cardgate.py"))
+INBOX = Path(os.environ.get("LANDER_INBOX", ROOT / "state/inbox/inbox.tsv"))
+LEDGER = os.environ.get("LANDER_LEDGER", str(HERE / "card-ledger"))
+HOLD = ROOT / "state/main/LANDER-HOLD"
+PENDING = ROOT / "state/jobs/PENDING-PUSH.tsv"
+DRY = "--dry-run" in sys.argv
+NO_INBOX = os.environ.get("LANDER_NO_INBOX") == "1"
+SWEEP_MIN_S = int(os.environ.get("LANDER_SWEEP_MIN_S", "600"))
+LOCK_ALARM_S = int(os.environ.get("LANDER_LOCK_ALARM_S", "600"))
+
+
+def gitdirs():
+    out = {}
+    if REPOS.exists():
+        for l in REPOS.read_text().splitlines():
+            c = l.split("\t")
+            if l.strip() and not l.startswith("#") and len(c) > 2 and c[2].strip():
+                out[c[0]] = c[2].strip()
+    return out
+
+
+def git(repo, *a):
+    return subprocess.run(
+        ["git", "-C", gitdirs().get(str(repo), str(repo)), *a], capture_output=True, text=True
+    )
+
+
+def say(card, status, text):
+    print("%s %s %s" % (status, card, text))
+    if DRY or (NO_INBOX and status != "ALARM"):
+        return
+    INBOX.parent.mkdir(parents=True, exist_ok=True)
+    line = "%s\tlander\t%s\t%s\t-\t%s\t-\n" % (
+        localstamp.stamp(),
+        card,
+        status,
+        text.replace("\n", " ")[:300],
+    )
+    with open(INBOX, "a") as f:
+        f.write(line)
+
+
+def repos():
+    out = [str(ROOT)] if (ROOT / ".git").exists() else []
+    if REPOS.exists():
+        for l in REPOS.read_text().splitlines():
+            if l.strip() and not l.startswith("#"):
+                out.append(l.split("\t")[0])
+    return [r for r in dict.fromkeys(out) if os.path.isdir(r)]
+
+
+def repo_of(card, hint=None):
+    for r in ([hint] if hint else []) + repos():
+        if r and git(r, "rev-parse", "-q", "--verify", "refs/heads/card/" + card).returncode == 0:
+            return r
+    return None
+
+
+def review_good(card, repo=None):
+    p = ROOT / "state/jobs" / (card + ".review.md")
+    try:
+        first = (p.read_text().lstrip().splitlines() or [""])[0].replace("`", "").strip()
+    except OSError:
+        return False, "review not GOOD"
+    if not (first.startswith("GOOD") or first.startswith(card + " GOOD")):
+        return False, "review not GOOD"
+    try:
+        judged = (ROOT / "state/jobs" / (card + ".review.head")).read_text().strip()
+    except OSError:
+        judged = ""
+    if not judged:
+        return False, "review has no judged tip (.review.head missing)"
+    repo = repo or repo_of(card)
+    if not repo:
+        return False, "no card/%s branch in any repo" % card
+    r = git(repo, "rev-parse", "refs/heads/card/" + card)
+    tip = r.stdout.strip() if r.returncode == 0 else ""
+    if not tip:
+        return False, "no card/%s branch in any repo" % card
+    if judged == tip:
+        return True, ""
+    if git(repo, "merge-base", "--is-ancestor", judged, tip).returncode == 0:
+        nm = git(repo, "rev-list", "--no-merges", judged + ".." + tip, "^HEAD")
+        if nm.returncode == 0 and not nm.stdout.strip():
+            return True, ""
+    return False, "review judged tip %s but card tip is %s" % (judged[:9], tip[:9])
+
+
+TERMINAL = {"LANDED", "ABANDONED", "DONE", "SUPERSEDED", "HOLD"}
+
+
+def terminal_ids(ledger_out):
+    rows = ledger_out.splitlines()[1:]
+    f = ROOT / "state/cards/LEDGER.tsv"
+    if f.exists():
+        try:
+            rows += f.read_text().splitlines()[1:]
+        except OSError:
+            return None
+    gone = set()
+    for l in rows:
+        c = l.split("\t")
+        if len(c) > 1 and c[1] in TERMINAL:
+            gone.add(c[0])
+    ab = ROOT / "state/main/abandoned.txt"
+    if ab.exists():
+        try:
+            for l in ab.read_text().splitlines():
+                if l.strip() and not l.startswith("#"):
+                    gone.add(l.split(None, 1)[0])
+        except OSError:
+            return None
+    return gone
+
+
+CLEANUP_STATES = {
+    "LANDED",
+    "ABANDONED",
+    "DONE",
+    "SUPERSEDED",
+}
+
+
+def cleanup_ids():
+    f = ROOT / "state/cards/LEDGER.tsv"
+    try:
+        rows = f.read_text().splitlines()[1:]
+    except OSError:
+        return None
+    gone = {
+        l.split("\t")[0]
+        for l in rows
+        if len(l.split("\t")) > 1 and l.split("\t")[1] in CLEANUP_STATES
+    }
+    ab = ROOT / "state/main/abandoned.txt"
+    if ab.exists():
+        try:
+            for l in ab.read_text().splitlines():
+                if l.strip() and not l.startswith("#"):
+                    gone.add(l.split(None, 1)[0])
+        except OSError:
+            return None
+    return gone
+
+
+def candidates():
+    seen, out = set(), []
+    r = subprocess.run([LEDGER], capture_output=True, text=True)
+    gone = terminal_ids(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    if gone is None:
+        say("-", "SKIP", "ledger unreadable (rc=%d): lander refuses to pick cards" % r.returncode)
+        return []
+    land = ROOT / "state/nightlane/landable.tsv"
+    if land.exists():
+        for l in land.read_text().splitlines()[1:]:
+            f = l.split("\t")
+            if len(f) >= 6 and f[0] not in seen and f[0] not in gone:
+                seen.add(f[0])
+                br = f[2].split("@", 1)
+                out.append(
+                    (
+                        f[0],
+                        br[1] if len(br) > 1 else None,
+                        f[5].split(None, 2)[1:2] == ["GOOD:"] or " GOOD" in f[5][:40],
+                    )
+                )
+    for l in r.stdout.splitlines()[1:]:
+        f = l.split("\t")
+        if len(f) > 1 and f[1] == "DID-UNLANDED" and f[0] not in seen and f[0] not in gone:
+            seen.add(f[0])
+            out.append((f[0], None, review_good(f[0])[0]))
+    return out
+
+
+def flush_pending():
+    if DRY:
+        return
+    for r in repos():
+        try:
+            sweep_branches(r)
+        except Exception as e:
+            print("  branchclean: WARN sweep %s: %s" % (r, e), flush=True)
+    if not PENDING.exists():
+        return
+    keep = []
+    for l in PENDING.read_text().splitlines():
+        f = l.split("\t")
+        if len(f) < 3:
+            continue
+        repo, br, cid = f
+        if git(repo, "rev-parse", "-q", "--verify", "refs/heads/" + br).returncode:
+            continue
+        up = git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+        if (
+            up.returncode == 0
+            and git(repo, "merge-base", "--is-ancestor", br, up.stdout.strip()).returncode == 0
+        ):
+            if git(repo, "branch", "-D", br).returncode == 0:
+                subprocess.run(
+                    [str(Path(__file__).resolve().parent / "prune-card-remote"), repo, br],
+                    capture_output=True,
+                )
+                continue
+        keep.append(l)
+    PENDING.write_text("".join(x + "\n" for x in keep))
+
+
+def ci_ok(repo, card):
+    if os.path.basename(repo) != "shopapp":
+        return True
+    gd = gitdirs().get(repo, repo)
+    br = "refs/heads/card/" + card
+    tip = git(repo, "rev-parse", "-q", "--verify", br).stdout.strip()
+    base = git(repo, "merge-base", "HEAD", br).stdout.strip()
+    if not tip or not base:
+        return False
+    g = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(HERE / "ci_local_core.py"),
+            "gate",
+            "--state",
+            str(ROOT / "state"),
+            "--repo",
+            gd,
+            "--id",
+            card,
+            "--tip",
+            tip,
+            "--base",
+            base,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return g.returncode == 0
+
+
+def ci_full_green(card, tree):
+    d = {}
+    try:
+        for l in (ROOT / "state/ci-local" / (card + ".ok")).read_text().splitlines():
+            if "=" in l:
+                k, v = l.split("=", 1)
+                d[k] = v
+    except OSError:
+        return False
+    return (
+        bool(tree)
+        and d.get("result") == "green"
+        and d.get("mode") in ("full", "final")
+        and d.get("tree") == tree
+    )
+
+
+LOCK_RE = re.compile(r"index\.lock|cannot lock ref|Unable to create .*lock|another git process")
+
+
+def gate_diag(rc, out, err, moved):
+    ol = [l for l in out.strip().splitlines() if l.strip()]
+    if rc == 6:
+        step = "owncheck"
+    elif rc == 7:
+        step = "stalebase"
+    else:
+        oks = [l for l in ol if re.match(r"\s*([A-Z]+) OK\b", l)]
+        step = "?"
+        if oks:
+            prev = re.match(r"\s*([A-Z]+) OK", oks[-1]).group(1).lower()
+            step = {"owncheck": "stalebase"}.get(prev, "after-" + prev)
+    el = [l for l in err.strip().splitlines() if l.strip()]
+    reason = (el or ol or ["?"])[-1][:200]
+    tb = "Traceback (most recent call last)" in err
+    transient = rc not in (6, 7) and bool(LOCK_RE.search(out + err) or moved or (rc == 1 and tb))
+    return step, reason, transient
+
+
+def group_load(path):
+    try:
+        g = json.loads(Path(path).read_text())
+        return g if g["tree"] and g["job"] and g["cards"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def card_wt(repo, card):
+    w = None
+    for l in git(repo, "worktree", "list", "--porcelain").stdout.splitlines():
+        if l.startswith("worktree "):
+            w = l[9:]
+        elif l == "branch refs/heads/card/" + card:
+            return w
+    return None
+
+
+def merged(repo, sha):
+    return bool(sha) and git(repo, "merge-base", "--is-ancestor", sha, "HEAD").returncode == 0
+
+
+def group_proof(card, repo, group):
+    rec = {}
+    try:
+        for l in (ROOT / "state/ci-local" / (group["job"] + ".ok")).read_text().splitlines():
+            k, _, v = l.partition("=")
+            rec[k] = v
+    except OSError:
+        return None, "no stored green result of run %s" % group["job"]
+    if rec.get("result") != "green" or rec.get("tree") != group["tree"]:
+        return None, "stored result of run %s is not green for tree %s" % (
+            group["job"],
+            group["tree"][:12],
+        )
+    todo = [c["id"] for c in group["cards"] if not merged(repo, c["tip"])]
+    if card not in todo or todo[0] != card:
+        return None, "%s is not the next card of the group" % card
+    tips = ["%s=refs/heads/card/%s" % (c, c) for c in todo]
+    p = subprocess.run(
+        [sys.executable, "-I", CG, "grouptree", "--repo", gitdirs().get(repo, repo)]
+        + ["--head", "HEAD", "--tested", group["tree"], *tips],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode:
+        return None, (p.stderr.strip().splitlines() or ["grouptree rc=%d" % p.returncode])[-1]
+    return p.stdout.split()[1], None
+
+
+def group_basemerge(card, repo, want):
+    w, head = card_wt(repo, card), git(repo, "rev-parse", "HEAD").stdout.strip()
+    if not w:
+        return "card/%s has no worktree" % card
+    who = ()
+    msg = "Merge the base into card/%s (lander)" % card
+    p = subprocess.run(
+        ["git", "-C", w, *who, "merge", "-q", "--no-edit", "-m", msg, head],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode:
+        subprocess.run(["git", "-C", w, "merge", "--abort"], capture_output=True)
+        return "base merge in %s failed" % w
+    got = git(repo, "rev-parse", "refs/heads/card/%s^{tree}" % card).stdout.strip()
+    return (
+        None if got == want else "card with the base has tree %s, tested %s" % (got[:12], want[:12])
+    )
+
+
+def land_one(card, repo, group=None):
+    br = "refs/heads/card/" + card
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    if git(repo, "merge-base", "--is-ancestor", br, "HEAD").returncode == 0:
+        try:
+            clean_branches(card, repo)
+        except Exception as e:
+            print("  branchclean: WARN %s" % e, flush=True)
+        return None
+    gate_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("LANDER_") and k not in ("CI_LOCAL_SKIP", "LAND_GROUP", "MDAAI_LANDER")
+    }
+    if os.environ.get("LANDER_ROOT"):
+        gate_env.setdefault("CARDGATE_ROOT", str(ROOT / "state/cards"))
+    if group:
+        want, why = group_proof(card, repo, group)
+        w = card_wt(repo, card)
+        if want and w:
+            p = subprocess.run(
+                ["git", "-C", w, "status", "--porcelain"], capture_output=True, text=True
+            )
+            if p.stdout.strip():
+                why = "uncommitted files in %s" % w
+        if not why and not ci_ok(repo, card):
+            why = group_basemerge(card, repo, want)
+            if not why and not ci_ok(repo, card):
+                why = "ci-local stamp of %s does not count for tree %s" % (card, want[:12])
+        if why:
+            print("GROUP-STALE %s: %s" % (card, why), flush=True)
+            return "stale"
+        print(
+            "GROUP-PROOF %s run=%s tree=%s: tests not repeated"
+            % (card, group["job"], group["tree"]),
+            flush=True,
+        )
+        return land_merge(card, repo, gate_env, want)
+    base = git(repo, "merge-base", "HEAD", br).stdout.strip()
+    tmp = tempfile.mkdtemp(prefix="lander-")
+    diff = os.path.join(tmp, card + ".diff")
+    with open(diff, "w") as f:
+        subprocess.run(
+            ["git", "-C", gitdirs().get(repo, repo), "diff", "--binary", base, br], stdout=f
+        )
+    tree = git(repo, "rev-parse", "-q", "--verify", br + "^{tree}").stdout.strip()
+    skip_own = ci_full_green(card, tree)
+    if (
+        skip_own
+    ):
+        print("OWNCHECK SKIP ci-green full tree=%s" % tree, flush=True)
+    brief = ROOT / "state/workers" / (card + ".brief.md")
+    head_before = git(repo, "rev-parse", "HEAD").stdout.strip()
+    glog = ROOT / "state/workers" / (card + ".cardgate.log")
+    glog.parent.mkdir(parents=True, exist_ok=True)
+    g = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            CG,
+            "gate",
+            "--lane",
+            "lander",
+            "--repo",
+            gitdirs().get(repo, repo),
+            "--base",
+            base,
+            "--diff",
+            diff,
+            "--tip",
+            head,
+            "--log",
+            str(glog),
+            *(["--cmd", "true"] if skip_own else []),
+            *(["--brief", str(brief)] if brief.exists() and not skip_own else []),
+            card,
+        ],
+        capture_output=True,
+        text=True,
+        env=gate_env,
+    )
+    os.unlink(diff)
+    os.rmdir(tmp)
+    if g.returncode:
+        moved = git(repo, "rev-parse", "HEAD").stdout.strip() != head_before
+        step, reason, transient = gate_diag(g.returncode, g.stdout, g.stderr, moved)
+        for l in (g.stdout + g.stderr).strip().splitlines()[-15:]:
+            print("  gate: %s" % l, flush=True)
+        say(
+            card,
+            "REFUSED",
+            "gate rc=%d%s step=%s %s log=%s"
+            % (g.returncode, " TRANSIENT" if transient else "", step, reason, glog),
+        )
+        return False
+    return land_merge(card, repo, gate_env)
+
+
+def land_merge(card, repo, gate_env, want=None):
+    r = subprocess.run(
+        ["bash", LAND, repo, card, card + ": landed by lander"], capture_output=True, text=True
+    )
+    last = (r.stdout.strip().splitlines() or ["?"])[-1]
+    own_fail = any(re.match(r"\s*(land-card: )?FAIL\b", l) for l in r.stdout.splitlines())
+    if r.returncode or own_fail:
+        for l in (r.stdout + r.stderr).strip().splitlines()[-15:]:
+            print("  land-card: %s" % l, flush=True)
+        err = (r.stderr.strip().splitlines() or [""])[-1]
+        if err and (last == "?" or r.returncode):
+            last = "%s | stderr: %s" % (last, err[:200])
+        tr = " TRANSIENT" if LOCK_RE.search(r.stdout + r.stderr) else ""
+        say(card, "REFUSED", "land-card rc=%d%s %s" % (r.returncode, tr, last))
+        return False
+    if want:
+        got = git(repo, "rev-parse", "HEAD^{tree}").stdout.strip()
+        if got != want:
+            say(
+                card,
+                "REFUSED",
+                "WHY:GROUPTREE base tree %s is not the tested tree %s" % (got, want),
+            )
+            return False
+    subprocess.run(
+        [sys.executable, "-I", CG, "release", card, "LANDED"], capture_output=True, env=gate_env
+    )
+    say(card, "LANDED", "%s (%s, not pushed)" % (last, os.path.basename(repo)))
+    try:
+        clean_branches(card, repo)
+    except Exception as e:
+        print("  branchclean: WARN %s" % e, flush=True)
+    return True
+
+
+def card_running(cid):
+    if os.environ.get("LANDER_RUNNING") is not None:
+        return cid in os.environ["LANDER_RUNNING"].split()
+    for args in (
+        ["is-active", "--quiet", "mdaai-w-%s.service" % cid],
+        ["list-units", "--state=active", "--no-legend", "--plain", "mdaai-bg-%s-*" % cid],
+    ):
+        r = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+        if args[0] == "is-active" and r.returncode == 0:
+            return True
+        if args[0] == "list-units" and r.stdout.strip():
+            return True
+    return False
+
+
+def sweep_branches(repo):
+    cur = git(repo, "branch", "--show-current").stdout.strip()
+    wt = {}
+    cur_wt = None
+    for l in git(repo, "worktree", "list", "--porcelain").stdout.splitlines():
+        if l.startswith("worktree "):
+            cur_wt = l[9:]
+        elif l.startswith("branch refs/heads/") and cur_wt:
+            wt[l[18:]] = cur_wt
+    now = int(time.time())
+    prune = HERE / "prune-card-remote"
+    wtc = os.environ.get("LANDER_WTCLEAN", str(HERE / "wt-clean.sh"))
+    term = None
+    if wt:
+        term = cleanup_ids()
+    for br in git(
+        repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/card/"
+    ).stdout.split():
+        if br == cur or card_running(br[5:]):
+            continue
+        w = wt.get(br)
+        if w and (term is None or br[5:] not in term):
+            continue
+        if git(repo, "merge-base", "--is-ancestor", "refs/heads/" + br, "HEAD").returncode != 0:
+            continue
+        ts = [
+            int(m.group(1))
+            for x in git(
+                repo, "reflog", "show", "--format=%gd", "--date=unix", "refs/heads/" + br
+            ).stdout.splitlines()
+            for m in [re.search(r"\{(\d+)\}", x)]
+            if m
+        ]
+        if not ts or now - min(ts) <= SWEEP_MIN_S:
+            continue
+        if w:
+            if os.path.realpath(w) == os.path.realpath(repo):
+                continue
+            if git(w, "status", "--porcelain").stdout.strip():
+                continue
+            r = subprocess.run(["bash", wtc, w], capture_output=True, text=True)
+            if r.returncode:
+                print(
+                    "  branchclean: WARN sweep wt-clean %s rc=%d %s"
+                    % (w, r.returncode, r.stdout.strip()[-150:]),
+                    flush=True,
+                )
+                continue
+            if git(repo, "rev-parse", "-q", "--verify", "refs/heads/" + br).returncode == 0:
+                git(repo, "branch", "-D", br)
+            subprocess.run([str(prune), repo, br], capture_output=True)
+            print("  branchclean: sweep cleaned worktree %s (%s)" % (w, br), flush=True)
+            continue
+        d = git(repo, "branch", "-D", br)
+        if d.returncode:
+            print(
+                "  branchclean: WARN sweep delete %s: %s" % (br, d.stderr.strip()[:150]), flush=True
+            )
+            continue
+        subprocess.run([str(prune), repo, br], capture_output=True)
+        print("  branchclean: sweep deleted %s (%s)" % (br, os.path.basename(repo)), flush=True)
+
+
+def clean_branches(card, repo):
+    wtc = os.environ.get("LANDER_WTCLEAN", str(HERE / "wt-clean.sh"))
+    cur = git(repo, "branch", "--show-current").stdout.strip()
+    root = re.sub(r"(-R\d+)+$", "", card) or card
+    pat = ["refs/heads/card/" + root, "refs/heads/card/" + root + "-*"]
+    names = git(repo, "for-each-ref", "--format=%(refname:short)", *pat).stdout.split()
+    wts = {}
+    cur_wt = None
+    for l in git(repo, "worktree", "list", "--porcelain").stdout.splitlines():
+        if l.startswith("worktree "):
+            cur_wt = l[9:]
+        elif l.startswith("branch refs/heads/") and cur_wt:
+            wts[l[18:]] = cur_wt
+    remotes = git(repo, "remote").stdout.split()
+    for br in names:
+        if br in (cur, "main", "master", "develop"):
+            continue
+        if git(repo, "merge-base", "--is-ancestor", "refs/heads/" + br, "HEAD").returncode != 0:
+            print("  branchclean: KEEP %s (not merged)" % br, flush=True)
+            continue
+        if br != "card/" + card and card_running(br[5:]):
+            print("  branchclean: KEEP %s (card running)" % br, flush=True)
+            continue
+        w = wts.get(br)
+        if w and os.path.realpath(w) != os.path.realpath(repo):
+            if git(w, "status", "--porcelain").stdout.strip():
+                print(
+                    "  branchclean: KEEP %s (worktree %s has uncommitted changes)" % (br, w),
+                    flush=True,
+                )
+                continue
+            r = subprocess.run(["bash", wtc, w], capture_output=True, text=True)
+            if r.returncode:
+                print(
+                    "  branchclean: WARN wt-clean %s rc=%d %s"
+                    % (w, r.returncode, r.stdout.strip()[-150:]),
+                    flush=True,
+                )
+                continue
+        elif w:
+            continue
+        d = (
+            git(repo, "branch", "-D", br)
+            if git(repo, "rev-parse", "-q", "--verify", "refs/heads/" + br).returncode == 0
+            else None
+        )
+        if d is not None and d.returncode:
+            print("  branchclean: WARN delete %s: %s" % (br, d.stderr.strip()[:150]), flush=True)
+            continue
+        msg = "deleted local %s" % br
+        for rm in remotes:
+            if git(repo, "ls-remote", "--exit-code", "--heads", rm, br).returncode == 0:
+                p = git(repo, "push", rm, ":" + br)
+                msg += (
+                    " + %s/%s" % (rm, br)
+                    if p.returncode == 0
+                    else " (WARN remote delete %s failed)" % rm
+                )
+        print("  branchclean: %s" % msg, flush=True)
+
+
+def lock_path(repo):
+    return ROOT / "state/jobs" / (".lander-%s.lock" % os.path.basename(repo))
+
+
+def lock_alarm(lp):
+    try:
+        f = lp.read_text().split()
+        pid, card, since = int(f[0]), f[1], int(f[2])
+    except (OSError, ValueError, IndexError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    age = int(time.time()) - since
+    if age < LOCK_ALARM_S:
+        return None
+    mark = lp.with_suffix(".alarm")
+    key = "%d %s %d" % (pid, card, since)
+    try:
+        if mark.read_text().strip() == key:
+            return age
+    except OSError:
+        pass
+    if not DRY:
+        mark.write_text(key + "\n")
+    say(
+        card,
+        "ALARM",
+        "lander lock %s held %d min by pid %d (card %s): stuck land? check that pid"
+        % (lp.name, age // 60, pid, card),
+    )
+    return age
+
+
+def take_lock(repo, card):
+    if not (ROOT / "state/jobs").is_dir():
+        return True
+    lp = lock_path(repo)
+    fd = os.environ.get("LANDER_LOCK_FD", "")
+    if (
+        fd.isdigit()
+    ):
+        try:
+            if os.path.samestat(os.fstat(int(fd)), os.stat(lp)):
+                fcntl.flock(int(fd), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+        except OSError:
+            pass
+    lk = open(lp, "a+")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lk.close()
+        lock_alarm(lp)
+        return None
+    lk.seek(0)
+    lk.truncate()
+    lk.write("%d %s %d\n" % (os.getpid(), card, int(time.time())))
+    lk.flush()
+    return lk
+
+
+def lock_check():
+    d = ROOT / "state/jobs"
+    for lp in sorted(d.glob(".lander-*.lock")) if d.is_dir() else []:
+        lk = open(lp, "a+")
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lk, fcntl.LOCK_UN)
+        except OSError:
+            lock_alarm(lp)
+        lk.close()
+    return 0
+
+
+def satisfied_hold(card):
+    holdlines.set_root(ROOT)
+    try:
+        return holdlines.only_satisfied_holds(
+            (ROOT / "state/workers" / (card + ".brief.md")).read_text()
+        )
+    except OSError:
+        return False
+
+
+def is_terminal(card):
+    ab = ROOT / "state/main/abandoned.txt"
+    try:
+        for l in ab.read_text().splitlines() if ab.exists() else []:
+            if l.split(None, 1)[:1] == [card]:
+                return "ABANDONED"
+    except OSError:
+        pass
+    f = ROOT / "state/cards/LEDGER.tsv"
+    try:
+        for l in f.read_text().splitlines() if f.exists() else []:
+            c = l.split("\t")
+            if c[0] == card and len(c) > 1 and c[1] in TERMINAL - {"DONE", "SUPERSEDED"}:
+                return c[1]
+    except OSError:
+        pass
+    return None
+
+
+def land_card(card, group=None):
+    if HOLD.exists():
+        print("HOLD: %s present" % HOLD)
+        return 4
+    t = is_terminal(card)
+    if t == "HOLD" and satisfied_hold(card):
+        t = None
+    if t:
+        print("NOT-ELIGIBLE %s: %s" % (card, t))
+        return 4
+    repo = repo_of(card)
+    if not repo:
+        print("NOT-ELIGIBLE %s: no card/%s branch in any repo" % (card, card))
+        return 4
+    if git(repo, "merge-base", "--is-ancestor", "refs/heads/card/" + card, "HEAD").returncode == 0:
+        print("NOT-ELIGIBLE %s: already merged into %s" % (card, os.path.basename(repo)))
+        return 4
+    good, why = review_good(card, repo)
+    if not good:
+        print("NOT-ELIGIBLE %s: %s" % (card, why))
+        return 4
+    if not group and not ci_ok(repo, card):
+        print("NOT-ELIGIBLE %s: no ci-local ok" % card)
+        return 4
+    if DRY:
+        print("WOULD-LAND %s %s" % (card, repo))
+        return 0
+    lk = take_lock(repo, card)
+    if lk is None:
+        print("BUSY %s: lander lock %s held" % (card, lock_path(repo).name))
+        return 3
+    r = land_one(card, repo, group)
+    if r == "stale":
+        return 6
+    return 0 if r else (4 if r is None else 1)
+
+
+def main():
+    if "--flush-pending" in sys.argv:
+        flush_pending()
+        return 0
+    if "--lock-check" in sys.argv:
+        return lock_check()
+    if "--card" in sys.argv:
+        i = sys.argv.index("--card")
+        if i + 1 >= len(sys.argv):
+            print("usage: lander --card <ID> [--group <file>]")
+            return 2
+        group = None
+        if "--group" in sys.argv:
+            group = group_load((sys.argv + [""])[sys.argv.index("--group") + 1])
+            if not group:
+                print("GROUP-STALE %s: group file unreadable" % sys.argv[i + 1])
+                return 6
+        return land_card(sys.argv[i + 1], group)
+    if HOLD.exists():
+        print("HOLD: %s present" % HOLD)
+        return 0
+    flush_pending()
+    busy = set()
+    for card, hint, good in candidates():
+        repo = repo_of(card, hint)
+        if not repo or repo in busy:
+            continue
+        if not good:
+            continue
+        if not ci_ok(repo, card):
+            print("SKIP %s: no ci-local ok" % card)
+            continue
+        if (
+            git(repo, "merge-base", "--is-ancestor", "refs/heads/card/" + card, "HEAD").returncode
+            == 0
+        ):
+            continue
+        busy.add(repo)
+        if DRY:
+            print("WOULD-LAND %s %s" % (card, repo))
+            continue
+        lk = take_lock(repo, card)
+        if lk is None:
+            continue
+        land_one(card, repo)
+    return 0
+
+
+sys.exit(main())

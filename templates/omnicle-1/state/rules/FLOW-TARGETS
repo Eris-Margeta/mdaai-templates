@@ -1,0 +1,5 @@
+# Goal for the minutes from the cut of a card to its merge. Read by bin/main-ops/flow-number.
+# project (folder name of the repository)<TAB>goal of the median<TAB>goal of the slowest tenth
+# Set yours after a week of measured numbers.
+hq	60	180
+# my-app	60	180

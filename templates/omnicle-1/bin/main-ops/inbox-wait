@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# inbox-wait: waits for new inbox lines and prints a short digest of them.
+# The main session runs it in the background as its wake-up bell.
+# Without it, finished work goes unseen, or the session keeps polling and wasting context.
+"""Deliver complete inbox lines after a durable byte cursor, capped at 8 + count.
+
+Producers append UTF-8 lines to state/inbox/inbox.tsv using this format:
+<time local time> <card|helper|release> <id> <DID|DIDNT|LANDED|HELD> <code>
+<evidence, max 120> <detail path> (all on one line).
+The cursor acknowledges the entire printed batch, including the +N more count.
+--drain never waits. Normal waits poll locally and return IDLE after 50 minutes.
+--every S [--max-lines N] (the bell): sleeps to the next S-second wall-clock boundary and exits only
+when lines exist past the cursor (otherwise keeps sleeping, so MAIN wakes at most once per S and never for nothing).
+Digest output: one line per item "DID|DIDNT <id> <=80 chars", at most N lines and 1500 B, then "+K more".
+Only complete lines are acknowledged; competing readers serialize on the directory.
+at every bell wake one more line 'ENTRY: <what changed since the last bell>' (bin/main-ops/entry-doc
+--delta: cards cut/landed, units started/ended, owner messages, alarms, queue size), so MAIN sees state changes without
+re-reading private/main/ENTRY.md. Test hook: INBOX_ENTRY_DELTA=0 disables it.
+"""
+
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+
+def digest(raw):
+    f = raw.rstrip("\n").split("\t")
+    if len(f) >= 4:
+        text = " ".join(x for x in f[4:6] if x and x != "-")
+        return f"{f[3]} {f[2]} {text[:80]}".rstrip()
+    return raw.strip()[:100]
+
+
+def is_digest(raw):
+    f = raw.rstrip("\n").split("\t")
+    if len(f) < 4:
+        return False
+    return (f[1] == "bg" and f[3] == "DID") or f[1] == "capidle"
+
+
+def noise(raw):
+    if is_digest(raw):
+        return True
+    f = raw.split("\t")
+    if len(f) >= 4 and f[3] == "MACCPU" and mac_full_at(f[0]):
+        return True
+    return len(f) >= 4 and f[2].startswith("HOLD-") and f[3] == "HELD"
+
+
+def mac_full_at(stamp):
+    import datetime
+
+    try:
+        t = datetime.datetime.strptime(stamp.strip(), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    return t.isoweekday() >= 6 or t.hour < 8 or t.hour >= 20
+
+
+def drain(root, output, max_lines=8, max_bytes=None, render=None, skip=None):
+    directory = root / "state/inbox"
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cursor = directory / "cursor"
+        offset = int(cursor.read_text().strip()) if cursor.exists() else 0
+        inbox = directory / "inbox.tsv"
+        size = inbox.stat().st_size if inbox.exists() else 0
+        if offset < 0 or offset > size:
+            raise ValueError("inbox truncated or cursor invalid")
+        if size == offset:
+            return False
+        lines, count, end = [], 0, offset
+        with inbox.open("rb") as stream:
+            stream.seek(offset)
+            while stream.tell() < size:
+                line = stream.readline(size - stream.tell())
+                if not line.endswith(b"\n"):
+                    break
+                decoded = line.decode(
+                    "utf-8", errors="replace"
+                )
+                if skip and skip(decoded):
+                    end = stream.tell()
+                    continue
+                if render:
+                    decoded = render(decoded) + "\n"
+                if (
+                    len(lines) == count
+                    and count < max_lines
+                    and (max_bytes is None or sum(map(len, lines)) + len(decoded) <= max_bytes)
+                ):
+                    lines.append(decoded)
+                count += 1
+                end = stream.tell()
+        if end == offset:
+            return False
+        shown = len(lines)
+        if count:
+            output.write("".join(lines) + (f"+{count - shown} more\n" if count > shown else ""))
+            output.flush()
+        fd, temporary = tempfile.mkstemp(prefix=".cursor.", dir=directory)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                os.fchmod(stream.fileno(), 0o644)
+                stream.write(str(end) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, cursor)
+            os.fsync(lock)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        return bool(count)
+    finally:
+        os.close(lock)
+
+
+def wait(root, output, drain_only=False, clock=time.monotonic, pause=time.sleep, skip=noise):
+    deadline = clock() + 50 * 60
+    while True:
+        if drain(root, output, skip=skip) or drain_only:
+            board_delta(root, output)
+            return
+        remaining = deadline - clock()
+        if remaining <= 0:
+            output.write("IDLE\n")
+            output.flush()
+            return
+        pause(min(1, remaining))
+
+
+def entry_delta(root, output):
+    if (
+        os.environ.get("INBOX_ENTRY_DELTA") == "0"
+        or not (root / "private/main/entry-summary.json").exists()
+    ):
+        return
+    import subprocess
+
+    try:
+        res = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "entry-doc"), "--delta"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    line = res.stdout.strip().splitlines()[-1:] if res.returncode == 0 else []
+    if line and line[0].startswith("ENTRY:"):
+        output.write(line[0][:400] + "\n")
+        output.flush()
+
+
+def board_delta(root, output):
+    if os.environ.get("INBOX_BOARD") == "0" or not (root / "state/rules/WORKER-LIMITS").is_file():
+        return
+    import subprocess
+
+    try:
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "board"),
+                "--exceptions",
+                "--totals",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            env=dict(os.environ, MDAAI_ROOT=str(root)),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    if res.returncode == 0 and res.stdout.strip():
+        output.write(res.stdout.strip()[:1500] + "\n")
+        output.flush()
+
+
+def bell(root, output, every, max_lines, now=time.time, pause=time.sleep):
+    while True:
+        t = now()
+        pause(every - (t % every) if t % every else every)
+        if drain(root, output, max_lines, 1500, digest, noise):
+            entry_delta(root, output)
+            board_delta(root, output)
+            return
+
+
+def main():
+    os.umask(0o022)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--drain", action="store_true")
+    parser.add_argument("--every", type=int)
+    parser.add_argument("--max-lines", type=int, default=20)
+    args = parser.parse_args()
+    root = Path(os.environ.get("MDAAI_ROOT", Path(__file__).resolve().parents[2])).resolve()
+    try:
+        if args.every and not args.drain:
+            bell(root, sys.stdout, args.every, args.max_lines)
+        else:
+            wait(root, sys.stdout, args.drain)
+        return 0
+    except (OSError, ValueError) as error:
+        print("FAIL inbox " + type(error).__name__, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

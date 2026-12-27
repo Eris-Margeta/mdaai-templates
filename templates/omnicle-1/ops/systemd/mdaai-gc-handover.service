@@ -1,0 +1,7 @@
+[Unit]
+Description=the cleaner trims the handover notes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I @ROOT@/bin/main-ops/gc_plugins/handover.py --apply
+Nice=19

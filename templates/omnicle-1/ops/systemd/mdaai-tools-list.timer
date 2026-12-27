@@ -1,0 +1,11 @@
+[Unit]
+Description=MDAAI-HQ tools-list: daily at 06:30, a RED goes to MAIN's inbox
+
+[Timer]
+OnCalendar=*-*-* 06:30:00
+Persistent=true
+AccuracySec=1min
+Unit=mdaai-tools-list.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,1693 @@
+#!/usr/bin/env python3
+# ladder: picks the model and effort level for a kind of task, and steps up after a failure.
+# Run by hand to choose or record an outcome; card-lint also loads it.
+# Without it, hard work goes to a weak model again and again, or easy work to a costly one.
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+from zoneinfo import ZoneInfo
+
+ROOT = Path(os.environ.get("MDAAI_ROOT", "/opt/mdaai/hq"))
+DEFAULT_HISTORY = Path(
+    os.environ.get("LADDER_HISTORY", str(ROOT / "state/rules/ladder-history.tsv"))
+)
+DEFAULT_EXTLANE_USAGE = Path(os.environ.get("LADDER_EXTLANE_USAGE", str(ROOT / "state/extlane/usage.tsv")))
+DEFAULT_WORKERS_DIR = Path(os.environ.get("LADDER_WORKERS_DIR", str(ROOT / "state/workers")))
+DEFAULT_JOBS_DIR = Path(os.environ.get("LADDER_JOBS_DIR", str(ROOT / "state/jobs")))
+LOCAL_TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+
+LEVEL_ORDER = ("haiku", "sonnet", "opus", "fable")
+LEVEL_RANK = {lvl: i for i, lvl in enumerate(LEVEL_ORDER)}
+EFFORT_ORDER = ("low", "medium", "high", "xhigh")
+EFFORT_RANK = {e: i for i, e in enumerate(EFFORT_ORDER)}
+
+LANE_FAILOVER = {
+    "extlane": ("claude", "jobs"),
+    "claude": ("extlane", "jobs"),
+    "jobs": ("extlane", "claude"),
+    "free": (),
+}
+
+EXCLUDED_TOKENS = (
+    "nightlane",
+    "gemini-b",
+    "gemini-b-pro",
+    "gemini-3.8-flash",
+    "gpt-oss-120b",
+    "claude-4-6",
+)
+
+QUALITY_REASONS = frozenset({"OWN", "SPEC", "SIZE", "BAD"})
+INFRA_REASONS = frozenset({"INFRA", "QUOTA", "429", "DEAD", "TIMEOUT", "CAPACITY"})
+HOLD_REASONS = frozenset({"DEP", "GRANT"})
+TOOL_REASONS = frozenset({"TOOL", "UNKNOWN"})
+
+BASE_TOKENS = 10_000.0
+PRIOR_P_ALPHA = 3.0
+PRIOR_T_BETA = 2.0
+PROMOTE_AFTER_FAILS = 2
+PROBE_DOWN_AFTER_WINS = 5
+
+
+@dataclass(frozen=True)
+class Rung:
+    id: str
+    level: str
+    lane: str
+    family: str
+    model: str
+    effort: str
+    cost: float
+    cap: float
+    price_factor: float
+    owner_auth: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "rung": self.id,
+            "level": self.level,
+            "lane": self.lane,
+            "family": self.family,
+            "model": self.model,
+            "effort": self.effort,
+            "cost": self.cost,
+            "cap": self.cap,
+            "owner_auth": self.owner_auth,
+        }
+
+
+RUNGS: tuple[Rung, ...] = (
+    Rung(
+        "extlane:gemini-a-low",
+        "haiku",
+        "extlane",
+        "gemini-a",
+        "gemini-a-low",
+        "low",
+        1.0,
+        1.0,
+        1.0,
+    ),
+    Rung(
+        "extlane:gemini-a-medium",
+        "haiku",
+        "extlane",
+        "gemini-a",
+        "gemini-a-medium",
+        "medium",
+        1.3,
+        1.3,
+        1.0,
+    ),
+    Rung(
+        "claude:claude-haiku-5-5:low",
+        "haiku",
+        "claude",
+        "claude-haiku-5-5",
+        "claude-haiku-5-5",
+        "low",
+        1.6,
+        1.1,
+        1.3,
+    ),
+    Rung(
+        "claude:claude-haiku-5-5:medium",
+        "haiku",
+        "claude",
+        "claude-haiku-5-5",
+        "claude-haiku-5-5",
+        "medium",
+        2.0,
+        1.4,
+        1.3,
+    ),
+    Rung(
+        "jobs:gpt-6.2-sol:low",
+        "haiku",
+        "jobs",
+        "gpt-6.2-sol",
+        "gpt-6.2-sol",
+        "low",
+        1.8,
+        1.2,
+        1.5,
+    ),
+    Rung(
+        "free:freepool/T3:low", "haiku", "free", "free-t3", "freepool/T3", "low", 0.2, 0.8, 0.2
+    ),
+    Rung(
+        "extlane:gemini-a-high",
+        "sonnet",
+        "extlane",
+        "gemini-a",
+        "gemini-a-high",
+        "high",
+        1.8,
+        1.7,
+        1.0,
+    ),
+    Rung(
+        "extlane:gemini-a-xhigh",
+        "sonnet",
+        "extlane",
+        "gemini-a",
+        "gemini-a-xhigh",
+        "xhigh",
+        2.2,
+        2.0,
+        1.0,
+    ),
+    Rung(
+        "extlane:gemini-c-low",
+        "sonnet",
+        "extlane",
+        "gemini-c",
+        "gemini-c-low",
+        "low",
+        2.5,
+        2.2,
+        2.0,
+    ),
+    Rung(
+        "extlane:gemini-c-medium",
+        "sonnet",
+        "extlane",
+        "gemini-c",
+        "gemini-c-medium",
+        "medium",
+        3.2,
+        2.6,
+        2.0,
+    ),
+    Rung(
+        "extlane:gemini-4-carbon-low",
+        "sonnet",
+        "extlane",
+        "gemini-4-carbon",
+        "gemini-4-carbon-low",
+        "low",
+        3.4,
+        2.1,
+        2.67,
+    ),
+    Rung(
+        "extlane:gemini-4-carbon-medium",
+        "sonnet",
+        "extlane",
+        "gemini-4-carbon",
+        "gemini-4-carbon-medium",
+        "medium",
+        4.2,
+        2.4,
+        2.67,
+    ),
+    Rung(
+        "claude:claude-sonnet-5-5:low",
+        "sonnet",
+        "claude",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-6",
+        "low",
+        5.0,
+        2.3,
+        3.3,
+    ),
+    Rung(
+        "claude:claude-sonnet-5-5:medium",
+        "sonnet",
+        "claude",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-6",
+        "medium",
+        6.0,
+        2.6,
+        3.3,
+    ),
+    Rung(
+        "claude:claude-sonnet-5-5:high",
+        "sonnet",
+        "claude",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-6",
+        "high",
+        7.2,
+        2.9,
+        3.3,
+    ),
+    Rung(
+        "jobs:gpt-6.2-sol:medium",
+        "sonnet",
+        "jobs",
+        "gpt-6.2-sol",
+        "gpt-6.2-sol",
+        "medium",
+        4.5,
+        2.3,
+        2.5,
+    ),
+    Rung(
+        "jobs:gpt-6.2-sol:high",
+        "sonnet",
+        "jobs",
+        "gpt-6.2-sol",
+        "gpt-6.2-sol",
+        "high",
+        6.2,
+        2.7,
+        2.5,
+    ),
+    Rung(
+        "free:freepool/T2:medium",
+        "sonnet",
+        "free",
+        "free-t2",
+        "freepool/T2",
+        "medium",
+        0.4,
+        1.6,
+        0.3,
+    ),
+    Rung(
+        "free:freepool/T1:high",
+        "sonnet",
+        "free",
+        "free-t1",
+        "freepool/T1",
+        "high",
+        0.6,
+        2.1,
+        0.4,
+    ),
+    Rung(
+        "extlane:gemini-c-high",
+        "opus",
+        "extlane",
+        "gemini-c",
+        "gemini-c-high",
+        "high",
+        6.0,
+        3.5,
+        2.0,
+    ),
+    Rung(
+        "extlane:gemini-4-carbon-high",
+        "opus",
+        "extlane",
+        "gemini-4-carbon",
+        "gemini-4-carbon-high",
+        "high",
+        7.5,
+        3.2,
+        2.67,
+    ),
+    Rung(
+        "extlane:gemini-c-xhigh",
+        "opus",
+        "extlane",
+        "gemini-c",
+        "gemini-c-xhigh",
+        "xhigh",
+        8.0,
+        3.8,
+        2.0,
+    ),
+    Rung(
+        "claude:claude-opus-5-5:low",
+        "opus",
+        "claude",
+        "claude-opus-5-6",
+        "claude-opus-5-6",
+        "low",
+        10.5,
+        3.3,
+        5.5,
+    ),
+    Rung(
+        "claude:claude-opus-5-5:medium",
+        "opus",
+        "claude",
+        "claude-opus-5-6",
+        "claude-opus-5-6",
+        "medium",
+        13.5,
+        3.7,
+        5.5,
+    ),
+    Rung(
+        "claude:claude-opus-5-5:high",
+        "opus",
+        "claude",
+        "claude-opus-5-6",
+        "claude-opus-5-6",
+        "high",
+        17.0,
+        4.0,
+        5.5,
+    ),
+    Rung(
+        "jobs:gpt-6.2-astra:low",
+        "opus",
+        "jobs",
+        "gpt-6.2-astra",
+        "gpt-6.2-astra",
+        "low",
+        8.5,
+        3.2,
+        4.0,
+    ),
+    Rung(
+        "jobs:gpt-6.2-astra:medium",
+        "opus",
+        "jobs",
+        "gpt-6.2-astra",
+        "gpt-6.2-astra",
+        "medium",
+        11.0,
+        3.6,
+        4.0,
+    ),
+    Rung(
+        "jobs:gpt-6.2-astra:high",
+        "opus",
+        "jobs",
+        "gpt-6.2-astra",
+        "gpt-6.2-astra",
+        "high",
+        14.5,
+        3.9,
+        4.0,
+    ),
+    Rung(
+        "claude:claude-fable-5-2:high",
+        "fable",
+        "claude",
+        "claude-fable-5-2",
+        "claude-fable-5-2",
+        "high",
+        40.0,
+        5.0,
+        12.0,
+        owner_auth=True,
+    ),
+)
+
+EXTLANE_ALLOWED = (
+    "gemini-a-low",
+    "gemini-a-medium",
+    "gemini-a-high",
+    "gemini-b-low",
+    "gemini-b-medium",
+)
+
+
+def extlane_allowed(r) -> bool:
+    return r.lane != "extlane" or r.model in EXTLANE_ALLOWED
+
+
+RUNG_BY_ID: dict[str, Rung] = {r.id: r for r in RUNGS}
+
+NEXT_FAMILY: dict[str, str | None] = {
+    "gemini-a": "claude-sonnet-5-6",
+    "gemini-4-carbon": "gemini-c",
+    "gemini-c": "claude-opus-5-6",
+    "claude-haiku-5-5": "claude-sonnet-5-6",
+    "claude-sonnet-5-6": "claude-opus-5-6",
+    "claude-opus-5-6": "claude-fable-5-2",
+    "claude-fable-5-2": None,
+    "gpt-6.2-sol": "gpt-6.2-astra",
+    "gpt-6.2-astra": None,
+    "free-t3": "free-t2",
+    "free-t2": "free-t1",
+    "free-t1": None,
+}
+
+LEVEL_DEFAULTS: dict[tuple[str, str], str] = {
+    ("haiku", "extlane"): "extlane:gemini-a-medium",
+    ("haiku", "claude"): "claude:claude-haiku-5-5:medium",
+    ("haiku", "jobs"): "jobs:gpt-6.2-sol:low",
+    ("haiku", "free"): "free:freepool/T3:low",
+    ("sonnet", "extlane"): "extlane:gemini-a-high",
+    ("sonnet", "claude"): "claude:claude-sonnet-5-5:medium",
+    ("sonnet", "jobs"): "jobs:gpt-6.2-sol:medium",
+    ("sonnet", "free"): "free:freepool/T2:medium",
+    (
+        "opus",
+        "extlane",
+    ): "claude:claude-opus-5-5:high",
+    ("opus", "claude"): "claude:claude-opus-5-5:medium",
+    ("opus", "jobs"): "jobs:gpt-6.2-astra:medium",
+    ("fable", "claude"): "claude:claude-fable-5-2:high",
+}
+
+
+@dataclass(frozen=True)
+class TaskKindSpec:
+    default_rung: str
+    floor_level: str
+    difficulty: float
+    floor_rung: str | None = None
+    lane_lock: str | None = None
+    opus_judge_security: bool = False
+    owner_auth: bool = False
+
+
+TASK_KINDS: dict[str, TaskKindSpec] = {
+    "scout": TaskKindSpec("extlane:gemini-a-low", "haiku", 1.0),
+    "ops": TaskKindSpec("extlane:gemini-a-medium", "haiku", 1.4),
+    "card-cutter": TaskKindSpec(
+        "extlane:gemini-a-high", "sonnet", 2.2
+    ),
+    "routine": TaskKindSpec(
+        "extlane:gemini-a-high", "sonnet", 2.2
+    ),
+    "judge": TaskKindSpec("claude:claude-sonnet-5-5:medium", "sonnet", 2.5),
+    "hard": TaskKindSpec(
+        "claude:claude-sonnet-5-5:high", "sonnet", 3.2
+    ),
+    "judge-shopapp": TaskKindSpec(
+        "claude:claude-opus-5-5:high",
+        "opus",
+        3.6,
+        floor_rung="claude:claude-opus-5-5:high",
+        opus_judge_security=True,
+    ),
+    "exampledb-security": TaskKindSpec(
+        "claude:claude-opus-5-5:high",
+        "opus",
+        3.6,
+        floor_rung="claude:claude-opus-5-5:high",
+        opus_judge_security=True,
+    ),
+    "exampledb-free": TaskKindSpec("free:freepool/T2:medium", "haiku", 1.8, lane_lock="free"),
+    "fable": TaskKindSpec("claude:claude-fable-5-2:high", "fable", 4.5, owner_auth=True),
+}
+
+DEFAULT_KIND_SPEC = TaskKindSpec(
+    "extlane:gemini-a-medium", "haiku", 2.2
+)
+
+
+def kind_spec(kind: str | None) -> TaskKindSpec:
+    if not kind:
+        return DEFAULT_KIND_SPEC
+    return TASK_KINDS.get(kind.strip().lower(), DEFAULT_KIND_SPEC)
+
+
+def now_local() -> str:
+    return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def prior_success_prob(rung: Rung, kind: str | None) -> float:
+    diff = kind_spec(kind).difficulty
+    x = 1.6 * (rung.cap - diff) + 0.95
+    p = 1.0 / (1.0 + math.exp(-x))
+    return max(0.08, min(0.96, p))
+
+
+def prior_tokens(rung: Rung) -> float:
+    return BASE_TOKENS * rung.cost
+
+
+def normalize_reason(reason: str | None, result_line: str | None = None) -> tuple[str, str]:
+    text = (reason or "").strip()
+    if not text and result_line:
+        m = re.search(r"\bWHY:\s*([A-Za-z0-9_-]+)", result_line)
+        if m:
+            text = m.group(1)
+        elif re.search(r"\bBAD\b", result_line):
+            text = "BAD"
+        elif result_line.strip().startswith("DID "):
+            return "-", "OK"
+        elif re.search(r"(429|quota|RESOURCE_EXHAUSTED|exhausted)", result_line, re.I):
+            text = "INFRA"
+        else:
+            text = "TOOL"
+    tag = text.upper() if text else "-"
+    if tag in ("-", "OK", "NONE", "DID"):
+        return "-", "OK"
+    if tag in QUALITY_REASONS:
+        return tag, "QUALITY"
+    if tag in INFRA_REASONS or "QUOTA" in tag or "429" in tag:
+        return tag, "INFRA"
+    if tag in HOLD_REASONS:
+        return tag, "HOLD"
+    if tag in TOOL_REASONS:
+        return tag, "TOOL"
+    if result_line and re.search(
+        r"(429|quota|RESOURCE_EXHAUSTED|watchdog|DEAD)", result_line, re.I
+    ):
+        return "INFRA", "INFRA"
+    return tag, "TOOL"
+
+
+def infer_kind_from_card(card_id: str, brief_text: str = "") -> str:
+    cid = (card_id or "").upper()
+    low = brief_text.lower()
+    if re.search(r"(^W\d+-J|^J[A-Z0-9])", cid):
+        if "shopapp" in low:
+            return "judge-shopapp"
+        return "judge"
+    if cid.startswith("R") and ("security" in low or "audit" in low):
+        return "exampledb-security"
+    if cid.startswith("R"):
+        return "exampledb-free"
+    if any(k in cid for k in ("SCOUT", "TRIAGE", "INV")):
+        return "scout"
+    if any(k in cid for k in ("LAND", "OPS", "CLEAN", "ROTATE", "REG")):
+        return "ops"
+    if any(k in cid for k in ("RUST", "ARCH", "PAR", "REFACTOR", "ESCALATE", "EXAMPLETOOLFIX")):
+        return "hard"
+    return "routine"
+
+
+@dataclass
+class HistoryEvent:
+    ts: str
+    event: str
+    task_kind: str
+    rung: str
+    outcome: str
+    reason: str
+    tokens: float | None
+    secs: float | None
+    card_id: str
+    note: str
+    weight: float = 1.0
+
+
+def load_history(history_path: Path | None = None) -> list[HistoryEvent]:
+    path = history_path or DEFAULT_HISTORY
+    if not path.is_file():
+        return []
+    events: list[HistoryEvent] = []
+    for raw in path.read_text(errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("ts\t"):
+            continue
+        parts = raw.split("\t")
+        while len(parts) < 10:
+            parts.append("")
+        ts, ev, kind, rung, outcome, reason, tok_s, sec_s, card_id, note = parts[:10]
+        try:
+            tok = float(tok_s) if tok_s and tok_s != "-" else None
+        except ValueError:
+            tok = None
+        try:
+            sec = float(sec_s) if sec_s and sec_s != "-" else None
+        except ValueError:
+            sec = None
+        events.append(
+            HistoryEvent(
+                ts=ts.strip(),
+                event=ev.strip().upper(),
+                task_kind=kind.strip().lower(),
+                rung=rung.strip(),
+                outcome=outcome.strip().upper(),
+                reason=reason.strip().upper(),
+                tokens=tok,
+                secs=sec,
+                card_id=card_id.strip(),
+                note=note.strip(),
+            )
+        )
+    return events
+
+
+def load_extlane_usage(
+    usage_path: Path | None = None,
+    workers_dir: Path | None = None,
+    jobs_dir: Path | None = None,
+    seen_card_rungs: set[tuple[str, str]] | None = None,
+) -> list[HistoryEvent]:
+    path = usage_path if usage_path is not None else DEFAULT_EXTLANE_USAGE
+    if not path or not path.is_file():
+        return []
+    wdir = workers_dir if workers_dir is not None else DEFAULT_WORKERS_DIR
+    cdir = jobs_dir if jobs_dir is not None else DEFAULT_JOBS_DIR
+    seen = seen_card_rungs or set()
+    out: list[HistoryEvent] = []
+    for raw in path.read_text(errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = raw.split("\t")
+        if len(parts) < 5:
+            continue
+        ts, cid, model, rc_s, sec_s = (p.strip() for p in parts[:5])
+        rung_id = f"extlane:{model}"
+        if rung_id not in RUNG_BY_ID:
+            continue
+        if (cid, rung_id) in seen:
+            continue
+        try:
+            rc = int(rc_s)
+        except ValueError:
+            rc = 1
+        try:
+            secs = float(sec_s)
+        except ValueError:
+            secs = None
+        result_line = ""
+        for candidate in (wdir / f"{cid}.result", cdir / f"{cid}.result"):
+            if candidate.is_file():
+                result_line = (
+                    candidate.read_text(errors="replace").strip().splitlines()[0]
+                    if candidate.stat().st_size
+                    else ""
+                )
+                break
+        if result_line.startswith("DID "):
+            outcome, reason = "DID", "-"
+        elif result_line.startswith("DIDNT "):
+            reason, _ = normalize_reason(None, result_line)
+            outcome = "DIDNT"
+        else:
+            outcome = "DID" if rc == 0 else "DIDNT"
+            reason = "-" if rc == 0 else "TOOL"
+        rung = RUNG_BY_ID[rung_id]
+        tokens = (secs * 150.0 * rung.price_factor) if (secs is not None and secs > 0) else None
+        kind = infer_kind_from_card(cid, result_line)
+        out.append(
+            HistoryEvent(
+                ts=ts,
+                event="OUTCOME",
+                task_kind=kind,
+                rung=rung_id,
+                outcome=outcome,
+                reason=reason,
+                tokens=tokens,
+                secs=secs,
+                card_id=cid,
+                note="from extlane/usage.tsv",
+                weight=1.0,
+            )
+        )
+    return out
+
+
+def combined_events(
+    history_path: Path | None = None,
+    usage_path: Path | None = None,
+    workers_dir: Path | None = None,
+    jobs_dir: Path | None = None,
+) -> tuple[list[HistoryEvent], list[HistoryEvent]]:
+    hist = load_history(history_path)
+    seen = {
+        (e.card_id, e.rung) for e in hist if e.event == "OUTCOME" and e.card_id and e.card_id != "-"
+    }
+    usage = load_extlane_usage(usage_path, workers_dir, jobs_dir, seen)
+    return hist, hist + usage
+
+
+def estimate_rung(rung: Rung, kind: str | None, events: list[HistoryEvent]) -> dict:
+    target_kind = (kind or "routine").strip().lower()
+    wins = 0.0
+    trials = 0.0
+    tok_sum = 0.0
+    tok_w = 0.0
+    for ev in events:
+        if ev.event != "OUTCOME" or ev.rung != rung.id:
+            continue
+        _, bucket = normalize_reason(ev.reason)
+        if ev.outcome == "DIDNT" and bucket in ("INFRA", "HOLD"):
+            continue
+        w = ev.weight if ev.task_kind == target_kind else (0.35 * ev.weight)
+        trials += w
+        if ev.outcome == "DID":
+            wins += w
+        tok = ev.tokens
+        if tok is None and ev.secs is not None and ev.secs > 0:
+            tok = ev.secs * 150.0 * rung.price_factor
+        if tok is not None and tok > 0:
+            tok_sum += w * tok
+            tok_w += w
+    p0 = prior_success_prob(rung, target_kind)
+    t0 = prior_tokens(rung)
+    p_hat = (wins + PRIOR_P_ALPHA * p0) / (trials + PRIOR_P_ALPHA)
+    t_hat = (tok_sum + PRIOR_T_BETA * t0) / (tok_w + PRIOR_T_BETA)
+    expected = t_hat / max(p_hat, 0.05)
+    return {
+        "rung": rung.id,
+        "p0": round(p0, 4),
+        "p_hat": round(p_hat, 4),
+        "t0": round(t0, 1),
+        "t_hat": round(t_hat, 1),
+        "expected_tokens": round(expected, 1),
+        "obs_trials": round(trials, 2),
+        "obs_wins": round(wins, 2),
+    }
+
+
+def family_rungs(lane: str, family: str) -> list[Rung]:
+    return sorted(
+        (r for r in RUNGS if r.lane == lane and r.family == family and extlane_allowed(r)),
+        key=lambda r: EFFORT_RANK[r.effort],
+    )
+
+
+def escalation_candidates(current: Rung, fable_auth: bool = False) -> list[tuple[str, Rung]]:
+    cands: list[tuple[str, Rung]] = []
+    fam = family_rungs(current.lane, current.family)
+    for r in fam:
+        if EFFORT_RANK[r.effort] > EFFORT_RANK[current.effort]:
+            if r.owner_auth and not fable_auth:
+                break
+            cands.append(("effort+1", r))
+            break
+    nxt_fam = NEXT_FAMILY.get(current.family)
+    if nxt_fam:
+        nf = family_rungs(current.lane, nxt_fam)
+        match = next((r for r in nf if r.effort == current.effort), None)
+        if match is None:
+            lower_or_eq = [r for r in nf if EFFORT_RANK[r.effort] <= EFFORT_RANK[current.effort]]
+            match = lower_or_eq[-1] if lower_or_eq else (nf[0] if nf else None)
+        if match is not None and match.cap > current.cap and (not match.owner_auth or fable_auth):
+            if all(r.id != match.id for _, r in cands):
+                cands.append(("model+1", match))
+    return cands
+
+
+def step_down_rung(current: Rung, kind: str | None = None) -> Rung | None:
+    spec = kind_spec(kind)
+    if spec.floor_rung and current.id == spec.floor_rung:
+        return None
+    floor_rank = LEVEL_RANK[spec.floor_level]
+    fam = family_rungs(current.lane, current.family)
+    lower_same = [r for r in fam if EFFORT_RANK[r.effort] < EFFORT_RANK[current.effort]]
+    if lower_same:
+        cand = lower_same[-1]
+        if LEVEL_RANK[cand.level] >= floor_rank:
+            if not spec.floor_rung or cand.cap >= RUNG_BY_ID[spec.floor_rung].cap:
+                return cand
+    same_lane_lower = [
+        r
+        for r in RUNGS
+        if r.lane == current.lane
+        and extlane_allowed(r)
+        and r.cap < current.cap
+        and LEVEL_RANK[r.level] >= floor_rank
+        and (not spec.floor_rung or r.cap >= RUNG_BY_ID[spec.floor_rung].cap)
+    ]
+    if not same_lane_lower:
+        return None
+    same_lane_lower.sort(key=lambda r: (r.cap, -r.cost))
+    return same_lane_lower[-1]
+
+
+def switch_lane_same_level(
+    current: Rung,
+    kind: str | None = None,
+    exclude_lanes: set[str] | None = None,
+) -> Rung | None:
+    spec = kind_spec(kind)
+    if spec.lane_lock:
+        return current
+    excluded = set(exclude_lanes or ()) | {current.lane}
+    for target_lane in LANE_FAILOVER.get(current.lane, ()):
+        if target_lane in excluded:
+            continue
+        if spec.opus_judge_security and current.level == "opus":
+            if target_lane == "claude":
+                return RUNG_BY_ID["claude:claude-opus-5-5:high"]
+            if target_lane == "extlane":
+                return RUNG_BY_ID["claude:claude-opus-5-5:high"]
+        same_lvl = [
+            r
+            for r in RUNGS
+            if r.lane == target_lane and r.level == current.level and extlane_allowed(r)
+        ]
+        if not same_lvl:
+            continue
+        default_id = LEVEL_DEFAULTS.get((current.level, target_lane))
+        exact_eff = [r for r in same_lvl if r.effort == current.effort]
+        if default_id and RUNG_BY_ID[default_id] in same_lvl:
+            def_rung = RUNG_BY_ID[default_id]
+            fam_match = next((r for r in exact_eff if r.family == def_rung.family), None)
+            return fam_match or def_rung
+        return exact_eff[0] if exact_eff else same_lvl[0]
+    return None
+
+
+def kind_state(kind: str, hist_events: list[HistoryEvent]) -> dict:
+    k = kind.strip().lower()
+    spec = kind_spec(k)
+    default_rung = spec.default_rung
+    consec_fails = 0
+    consec_wins = 0
+    pending_probe: str | None = None
+    for ev in hist_events:
+        if ev.task_kind != k:
+            continue
+        if ev.event == "PROMOTE" and ev.rung in RUNG_BY_ID:
+            default_rung = ev.rung
+            consec_fails = 0
+            consec_wins = 0
+            pending_probe = None
+        elif ev.event == "DEMOTE" and ev.rung in RUNG_BY_ID:
+            default_rung = ev.rung
+            consec_fails = 0
+            consec_wins = 0
+            pending_probe = None
+        elif ev.event == "PROBE_DOWN" and ev.rung in RUNG_BY_ID:
+            pending_probe = ev.rung
+            consec_wins = 0
+        elif ev.event == "OUTCOME":
+            _, bucket = normalize_reason(ev.reason)
+            if ev.outcome == "DIDNT" and bucket in ("INFRA", "HOLD"):
+                continue
+            if pending_probe and ev.rung == pending_probe:
+                pending_probe = None
+                consec_wins = 0
+                consec_fails = 0
+                continue
+            if ev.rung != default_rung:
+                continue
+            if ev.outcome == "DID":
+                consec_wins += 1
+                consec_fails = 0
+            elif ev.outcome == "DIDNT" and bucket == "QUALITY":
+                consec_fails += 1
+                consec_wins = 0
+    return {
+        "task_kind": k,
+        "default_rung": default_rung,
+        "consec_fails": consec_fails,
+        "consec_wins": consec_wins,
+        "pending_probe": pending_probe,
+        "probe_ready": consec_wins >= PROBE_DOWN_AFTER_WINS,
+    }
+
+
+def choose_next(
+    current_rung_id: str,
+    reason: str | None = None,
+    result_line: str | None = None,
+    kind: str | None = None,
+    events: list[HistoryEvent] | None = None,
+    exclude_lanes: set[str] | None = None,
+    fable_auth: bool = False,
+) -> dict:
+    if current_rung_id not in RUNG_BY_ID:
+        raise ValueError(f"unknown rung: {current_rung_id}")
+    cur = RUNG_BY_ID[current_rung_id]
+    tag, bucket = normalize_reason(reason, result_line)
+    ev_list = events if events is not None else []
+    if bucket == "OK":
+        return {
+            "action": "KEEP",
+            "reason": tag,
+            "bucket": bucket,
+            "from_rung": cur.id,
+            "next_rung": cur.id,
+            "rung": cur.to_dict(),
+            "candidates": [],
+            "note": "previous attempt succeeded",
+        }
+    if bucket == "HOLD":
+        return {
+            "action": "HOLD",
+            "reason": tag,
+            "bucket": bucket,
+            "from_rung": cur.id,
+            "next_rung": cur.id,
+            "rung": cur.to_dict(),
+            "candidates": [],
+            "note": f"external blocker ({tag}): do not escalate model; resolve dependency/grant first",
+        }
+    if bucket in ("INFRA", "TOOL"):
+        switched = switch_lane_same_level(cur, kind=kind, exclude_lanes=exclude_lanes)
+        if switched is not None and switched.id != cur.id:
+            return {
+                "action": "SWITCH_LANE",
+                "reason": tag,
+                "bucket": bucket,
+                "from_rung": cur.id,
+                "next_rung": switched.id,
+                "rung": switched.to_dict(),
+                "candidates": [],
+                "note": f"{tag} failure: switched lane {cur.lane}->{switched.lane} at same level {cur.level} (no escalation)",
+            }
+        return {
+            "action": "RETRY_SAME",
+            "reason": tag,
+            "bucket": bucket,
+            "from_rung": cur.id,
+            "next_rung": cur.id,
+            "rung": cur.to_dict(),
+            "candidates": [],
+            "note": f"{tag} failure: no alternate lane at level {cur.level}; retry same rung",
+        }
+    cands = escalation_candidates(cur, fable_auth=fable_auth)
+    if not cands:
+        note = (
+            "at Opus ceiling (Fable requires explicit owner authorization)"
+            if cur.level == "opus" and not fable_auth
+            else f"at ceiling for lane {cur.lane}"
+        )
+        return {
+            "action": "CEILING",
+            "reason": tag,
+            "bucket": bucket,
+            "from_rung": cur.id,
+            "next_rung": cur.id,
+            "rung": cur.to_dict(),
+            "candidates": [],
+            "note": note,
+        }
+    scored = []
+    for move, rung in cands:
+        est = estimate_rung(rung, kind, ev_list)
+        est["move"] = move
+        est["cost"] = rung.cost
+        scored.append(
+            (est["expected_tokens"], rung.cost, 0 if move == "effort+1" else 1, est, rung)
+        )
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    best_est, best_rung = scored[0][3], scored[0][4]
+    return {
+        "action": "ESCALATE",
+        "reason": tag,
+        "bucket": bucket,
+        "from_rung": cur.id,
+        "next_rung": best_rung.id,
+        "move": best_est["move"],
+        "rung": best_rung.to_dict(),
+        "candidates": [s[3] for s in scored],
+        "note": (
+            f"quality failure ({tag}): chose {best_est['move']} -> {best_rung.id} "
+            f"(E[tok]={best_est['expected_tokens']:.0f}, p={best_est['p_hat']:.2f})"
+        ),
+    }
+
+
+def resolve_tier(
+    tier_raw: str,
+    kind: str | None = None,
+    lane: str | None = None,
+    fable_auth: bool = False,
+    history_path: Path | None = None,
+    usage_path: Path | None = None,
+) -> dict:
+    raw = tier_raw.strip()
+    if raw.upper().startswith("TIER "):
+        raw = raw[5:].strip()
+    why = ""
+    if "WHY:" in raw:
+        head, why = raw.split("WHY:", 1)
+        token = head.strip().split()[0] if head.strip() else ""
+        why = why.strip()
+    else:
+        parts = raw.split()
+        token = parts[0] if parts else ""
+        why = " ".join(parts[1:])
+    tok_low = token.lower()
+    if not tok_low:
+        raise ValueError("empty TIER")
+    if any(ex in tok_low for ex in EXCLUDED_TOKENS):
+        raise ValueError(f"TIER '{token}' uses an excluded/deprecated model not on the ladder")
+    if (
+        re.search(
+            r"gemini-4-(carbon|neon)|gemini-pro-orchestrator|gemini-a-xhigh", tok_low
+        )
+        and "claude" not in tok_low
+    ):
+        raise ValueError(
+            f"TIER '{token}': extlane carbon/neon/orchestrator/xhigh refused"
+        )
+    auth = (
+        fable_auth
+        or os.environ.get("FABLE_AUTH") == "1"
+        or bool(re.search(r"owner\s+(auth|approv|order)|authorized", why, re.I))
+    )
+    pref_lane = (lane or "extlane").strip().lower()
+
+    m_lvl = re.fullmatch(r"level-(haiku|sonnet|opus|fable)", tok_low)
+    if m_lvl:
+        lvl = m_lvl.group(1)
+        if lvl == "fable":
+            if not auth:
+                raise ValueError(
+                    "level-fable requires owner authorization (WHY: owner authorized ... or FABLE_AUTH=1)"
+                )
+            r = RUNG_BY_ID["claude:claude-fable-5-2:high"]
+            return {
+                "mode": "level",
+                "tier": tok_low,
+                "rung": r.id,
+                **r.to_dict(),
+                "probe": False,
+                "why": why,
+            }
+        if kind:
+            spec = kind_spec(kind)
+            if spec.lane_lock:
+                pref_lane = spec.lane_lock
+            hist, _ = combined_events(history_path, usage_path)
+            st = kind_state(kind, hist)
+            cand = RUNG_BY_ID[st["default_rung"]]
+            if (
+                LEVEL_RANK[cand.level] >= LEVEL_RANK[lvl]
+                and (not lane or cand.lane == pref_lane)
+                and (not cand.owner_auth or auth)
+            ):
+                probe = False
+                if st["probe_ready"]:
+                    down = step_down_rung(cand, kind)
+                    if down and LEVEL_RANK[down.level] >= LEVEL_RANK[lvl]:
+                        cand = down
+                        probe = True
+                return {
+                    "mode": "level",
+                    "tier": tok_low,
+                    "rung": cand.id,
+                    **cand.to_dict(),
+                    "probe": probe,
+                    "why": why,
+                }
+            if spec.opus_judge_security and lvl == "opus":
+                r = RUNG_BY_ID["claude:claude-opus-5-5:high"]
+                return {
+                    "mode": "level",
+                    "tier": tok_low,
+                    "rung": r.id,
+                    **r.to_dict(),
+                    "probe": False,
+                    "why": why,
+                }
+        rid = (
+            LEVEL_DEFAULTS.get((lvl, pref_lane))
+            or LEVEL_DEFAULTS.get((lvl, "extlane"))
+            or LEVEL_DEFAULTS.get((lvl, "claude"))
+        )
+        if not rid:
+            raise ValueError(f"no rung for level={lvl} lane={pref_lane}")
+        r = RUNG_BY_ID[rid]
+        return {
+            "mode": "level",
+            "tier": tok_low,
+            "rung": r.id,
+            **r.to_dict(),
+            "probe": False,
+            "why": why,
+        }
+
+    if token in RUNG_BY_ID:
+        r = RUNG_BY_ID[token]
+        if r.owner_auth and not auth:
+            raise ValueError(f"{r.id} requires owner authorization")
+        return {
+            "mode": "explicit",
+            "tier": token,
+            "rung": r.id,
+            **r.to_dict(),
+            "probe": False,
+            "why": why,
+        }
+
+    if tok_low.startswith("extlane-"):
+        model = tok_low[4:]
+        rid = f"extlane:{model}"
+        if rid not in RUNG_BY_ID:
+            raise ValueError(f"unknown or excluded extlane model: {model}")
+        r = RUNG_BY_ID[rid]
+        return {
+            "mode": "explicit",
+            "tier": token,
+            "rung": r.id,
+            **r.to_dict(),
+            "probe": False,
+            "why": why,
+        }
+
+    m_cdx = re.fullmatch(r"(sol|astra)-(low|medium|high)", tok_low)
+    if m_cdx:
+        mod = "gpt-6.2-sol" if m_cdx.group(1) == "sol" else "gpt-6.2-astra"
+        rid = f"jobs:{mod}:{m_cdx.group(2)}"
+        r = RUNG_BY_ID[rid]
+        return {
+            "mode": "explicit",
+            "tier": token,
+            "rung": r.id,
+            **r.to_dict(),
+            "probe": False,
+            "why": why,
+        }
+
+    m_bare = re.fullmatch(r"(haiku|sonnet|opus|fable)(?:-(low|medium|high))?", tok_low)
+    if m_bare:
+        lvl, eff = m_bare.group(1), m_bare.group(2)
+        if lvl == "fable":
+            if not auth:
+                raise ValueError("fable requires owner authorization")
+            r = RUNG_BY_ID["claude:claude-fable-5-2:high"]
+            return {
+                "mode": "explicit",
+                "tier": token,
+                "rung": r.id,
+                **r.to_dict(),
+                "probe": False,
+                "why": why,
+            }
+        if lane == "claude":
+            e = eff or ("medium" if lvl != "opus" else "high")
+            if lvl == "haiku" and e == "high":
+                e = "medium"
+            rid = f"claude:claude-{lvl}-5-5:{e}"
+            r = RUNG_BY_ID[rid]
+        else:
+            if lvl == "opus" and kind and kind_spec(kind).opus_judge_security:
+                rid = "claude:claude-opus-5-5:high"
+            elif eff == "high" and lvl == "opus":
+                rid = "extlane:gemini-c-high"
+            elif eff == "low" and lvl == "haiku":
+                rid = "extlane:gemini-a-low"
+            else:
+                rid = LEVEL_DEFAULTS[
+                    (lvl, pref_lane if (lvl, pref_lane) in LEVEL_DEFAULTS else "extlane")
+                ]
+            r = RUNG_BY_ID[rid]
+        return {
+            "mode": "explicit",
+            "tier": token,
+            "rung": r.id,
+            **r.to_dict(),
+            "probe": False,
+            "why": why,
+        }
+
+    if tok_low.startswith("claude-"):
+        if "fable" in tok_low:
+            if not auth:
+                raise ValueError("claude-fable requires owner authorization")
+            r = RUNG_BY_ID["claude:claude-fable-5-2:high"]
+        elif "opus" in tok_low:
+            r = RUNG_BY_ID["claude:claude-opus-5-5:high"]
+        elif "sonnet" in tok_low:
+            r = RUNG_BY_ID["claude:claude-sonnet-5-5:medium"]
+        elif "haiku" in tok_low:
+            r = RUNG_BY_ID["claude:claude-haiku-5-5:medium"]
+        else:
+            raise ValueError(f"unknown claude model: {token}")
+        return {
+            "mode": "explicit",
+            "tier": token,
+            "rung": r.id,
+            **r.to_dict(),
+            "probe": False,
+            "why": why,
+        }
+
+    if tok_low in ("free", "free-t1", "free-t2", "free-t3"):
+        mp = {
+            "free": "free:freepool/T2:medium",
+            "free-t1": "free:freepool/T1:high",
+            "free-t2": "free:freepool/T2:medium",
+            "free-t3": "free:freepool/T3:low",
+        }
+        r = RUNG_BY_ID[mp[tok_low]]
+        return {
+            "mode": "explicit",
+            "tier": token,
+            "rung": r.id,
+            **r.to_dict(),
+            "probe": False,
+            "why": why,
+        }
+
+    raise ValueError(f"unrecognized TIER: {token}")
+
+
+def append_history(history_path: Path, ev: HistoryEvent) -> None:
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    need_hdr = not history_path.exists() or history_path.stat().st_size == 0
+    with history_path.open("a", encoding="utf-8") as f:
+        if need_hdr:
+            f.write("ts\tevent\ttask_kind\trung\toutcome\treason\ttokens\tsecs\tcard_id\tnote\n")
+        tok_s = f"{int(round(ev.tokens))}" if ev.tokens is not None else "-"
+        sec_s = f"{int(round(ev.secs))}" if ev.secs is not None else "-"
+        note = ev.note.replace("\t", " ").replace("\n", " ")
+        f.write(
+            f"{ev.ts}\t{ev.event}\t{ev.task_kind}\t{ev.rung}\t{ev.outcome}\t"
+            f"{ev.reason}\t{tok_s}\t{sec_s}\t{ev.card_id}\t{note}\n"
+        )
+
+
+def pick_for_kind(
+    kind: str,
+    level: str | None = None,
+    lane: str | None = None,
+    commit_probe: bool = False,
+    fable_auth: bool = False,
+    history_path: Path | None = None,
+    usage_path: Path | None = None,
+) -> dict:
+    auth = fable_auth or os.environ.get("FABLE_AUTH") == "1"
+    if level and level.lower() == "fable" and not auth:
+        raise ValueError("level fable requires owner authorization (--fable-auth or FABLE_AUTH=1)")
+    hpath = history_path or DEFAULT_HISTORY
+    hist, _ = combined_events(hpath, usage_path)
+    st = kind_state(kind, hist)
+    cur = RUNG_BY_ID[st["default_rung"]]
+    spec = kind_spec(kind)
+    if level and level.lower() in LEVEL_RANK:
+        req = level.lower()
+        if LEVEL_RANK[cur.level] < LEVEL_RANK[req]:
+            pref = spec.lane_lock or lane or cur.lane
+            rid = LEVEL_DEFAULTS.get((req, pref)) or LEVEL_DEFAULTS.get((req, "extlane"))
+            if rid:
+                cur = RUNG_BY_ID[rid]
+    if lane and not spec.lane_lock and cur.lane != lane:
+        rid = LEVEL_DEFAULTS.get((cur.level, lane))
+        if rid:
+            cur = RUNG_BY_ID[rid]
+    if (cur.owner_auth or spec.owner_auth) and not auth:
+        raise ValueError(f"{cur.id} requires owner authorization (--fable-auth or FABLE_AUTH=1)")
+    probe = False
+    if st["probe_ready"] and cur.id == st["default_rung"]:
+        down = step_down_rung(cur, kind)
+        if down and (not level or LEVEL_RANK[down.level] >= LEVEL_RANK[level.lower()]):
+            probe = True
+            if commit_probe:
+                append_history(
+                    hpath,
+                    HistoryEvent(
+                        ts=now_local(),
+                        event="PROBE_DOWN",
+                        task_kind=st["task_kind"],
+                        rung=down.id,
+                        outcome="-",
+                        reason="-",
+                        tokens=None,
+                        secs=None,
+                        card_id="-",
+                        note=f"{st['consec_wins']} consecutive successes on {cur.id}; single de-escalation probe",
+                    ),
+                )
+            cur = down
+    return {
+        "task_kind": st["task_kind"],
+        "rung": cur.id,
+        **cur.to_dict(),
+        "default_rung": st["default_rung"],
+        "probe": probe,
+        "consec_wins": st["consec_wins"],
+        "consec_fails": st["consec_fails"],
+    }
+
+
+def record_outcome(
+    kind: str,
+    rung_id: str,
+    outcome: str,
+    reason: str = "-",
+    tokens: float | None = None,
+    secs: float | None = None,
+    card_id: str = "-",
+    note: str = "",
+    fable_auth: bool = False,
+    history_path: Path | None = None,
+    usage_path: Path | None = None,
+) -> dict:
+    if rung_id not in RUNG_BY_ID:
+        raise ValueError(f"unknown rung: {rung_id}")
+    out_up = outcome.strip().upper()
+    if out_up not in ("DID", "DIDNT"):
+        raise ValueError(f"outcome must be DID or DIDNT, got {outcome}")
+    tag, bucket = normalize_reason(reason if out_up == "DIDNT" else "-")
+    hpath = history_path or DEFAULT_HISTORY
+    hist_before, all_before = combined_events(hpath, usage_path)
+    st_before = kind_state(kind, hist_before)
+    ev = HistoryEvent(
+        ts=now_local(),
+        event="OUTCOME",
+        task_kind=kind.strip().lower(),
+        rung=rung_id,
+        outcome=out_up,
+        reason=tag,
+        tokens=tokens,
+        secs=secs,
+        card_id=card_id or "-",
+        note=note,
+    )
+    append_history(hpath, ev)
+    hist_after = hist_before + [ev]
+    all_after = all_before + [ev]
+    transition = None
+
+    if st_before["pending_probe"] == rung_id and out_up == "DID":
+        dem = HistoryEvent(
+            ts=now_local(),
+            event="DEMOTE",
+            task_kind=ev.task_kind,
+            rung=rung_id,
+            outcome="-",
+            reason="-",
+            tokens=None,
+            secs=None,
+            card_id=ev.card_id,
+            note=f"de-escalation probe succeeded on {rung_id} (was {st_before['default_rung']})",
+        )
+        append_history(hpath, dem)
+        transition = {"event": "DEMOTE", "from_rung": st_before["default_rung"], "to_rung": rung_id}
+    else:
+        st_after = kind_state(kind, hist_after)
+        if st_after["consec_fails"] >= PROMOTE_AFTER_FAILS and rung_id == st_after["default_rung"]:
+            nxt = choose_next(
+                rung_id,
+                reason=tag,
+                kind=ev.task_kind,
+                events=all_after,
+                fable_auth=fable_auth,
+            )
+            if nxt["action"] == "ESCALATE":
+                prom = HistoryEvent(
+                    ts=now_local(),
+                    event="PROMOTE",
+                    task_kind=ev.task_kind,
+                    rung=nxt["next_rung"],
+                    outcome="-",
+                    reason=tag,
+                    tokens=None,
+                    secs=None,
+                    card_id=ev.card_id,
+                    note=f"{st_after['consec_fails']} consecutive quality failures on {rung_id}; {nxt['move']}",
+                )
+                append_history(hpath, prom)
+                transition = {
+                    "event": "PROMOTE",
+                    "from_rung": rung_id,
+                    "to_rung": nxt["next_rung"],
+                    "move": nxt["move"],
+                }
+    st_final = kind_state(kind, load_history(hpath))
+    return {
+        "recorded": True,
+        "outcome": out_up,
+        "reason": tag,
+        "bucket": bucket,
+        "transition": transition,
+        "state": st_final,
+    }
+
+
+def infer_rung_from_files(cid: str, workers_dir: Path, jobs_dir: Path) -> str:
+    run_sh = workers_dir / f"{cid}.run.sh"
+    if run_sh.is_file():
+        txt = run_sh.read_text(errors="replace")
+        m_extlane = re.search(r"extlane -p .*--model ['\"]?([a-z0-9.-]+)", txt)
+        if m_extlane and f"extlane:{m_extlane.group(1)}" in RUNG_BY_ID:
+            return f"extlane:{m_extlane.group(1)}"
+        m_cl = re.search(r"claude -p --model ['\"]?([a-z0-9.-]+)", txt)
+        if m_cl:
+            cm = m_cl.group(1)
+            if "opus" in cm:
+                return "claude:claude-opus-5-5:high"
+            if "haiku" in cm:
+                return "claude:claude-haiku-5-5:medium"
+            return "claude:claude-sonnet-5-5:medium"
+    src = jobs_dir / "prompts/src" / f"{cid}.md"
+    if src.is_file():
+        m_t = re.search(r"^TIER\s+([^\n]+)", src.read_text(errors="replace"), re.M)
+        if m_t:
+            try:
+                return resolve_tier(m_t.group(1))["rung"]
+            except ValueError:
+                pass
+    return "claude:claude-sonnet-5-5:medium"
+
+
+def dry_run_recent(
+    workers_dir: Path | None = None,
+    jobs_dir: Path | None = None,
+    limit: int = 12,
+    history_path: Path | None = None,
+    usage_path: Path | None = None,
+) -> list[dict]:
+    wdir = workers_dir or DEFAULT_WORKERS_DIR
+    cdir = jobs_dir or DEFAULT_JOBS_DIR
+    _, all_events = combined_events(history_path, usage_path, wdir, cdir)
+    candidates: list[tuple[float, Path]] = []
+    for d in (wdir, cdir):
+        if d.is_dir():
+            for p in d.glob("*.result"):
+                try:
+                    candidates.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    seen_ids: set[str] = set()
+    rows: list[dict] = []
+    for _, path in candidates:
+        if len(rows) >= limit:
+            break
+        try:
+            first = path.read_text(errors="replace").strip().splitlines()[0]
+        except (OSError, IndexError):
+            continue
+        if not first.startswith("DIDNT "):
+            continue
+        parts = first.split()
+        cid = parts[1] if len(parts) > 1 else path.stem
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        rung_id = infer_rung_from_files(cid, wdir, cdir)
+        brief_head = ""
+        bp = wdir / f"{cid}.brief.md"
+        if bp.is_file():
+            try:
+                brief_head = bp.read_text(errors="replace")[:1500]
+            except OSError:
+                pass
+        kind = infer_kind_from_card(cid, first + "\n" + brief_head)
+        decision = choose_next(rung_id, result_line=first, kind=kind, events=all_events)
+        rows.append(
+            {
+                "card_id": cid,
+                "kind": kind,
+                "from_rung": rung_id,
+                "reason": decision["reason"],
+                "bucket": decision["bucket"],
+                "action": decision["action"],
+                "next_rung": decision["next_rung"],
+                "note": decision["note"],
+            }
+        )
+    return rows
+
+
+def free_repo_guard(res, repo=None, kind=None):
+    rung = res.get("rung") if isinstance(res.get("rung"), dict) else res
+    if str(rung.get("lane", "")) == "free":
+        return "REFUSED free rung: this setup has no free model lane"
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="ladder", description="MDAAI-HQ model & escalation ladder (state/rules/LADDER.md)"
+    )
+    ap.add_argument("--history", type=Path, default=DEFAULT_HISTORY)
+    ap.add_argument("--usage", type=Path, default=DEFAULT_EXTLANE_USAGE)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_rungs = sub.add_parser("rungs", help="List ladder rungs")
+    p_rungs.add_argument("--level", choices=LEVEL_ORDER)
+    p_rungs.add_argument("--lane", choices=("extlane", "claude", "jobs", "free"))
+    p_rungs.add_argument("--json", action="store_true")
+
+    p_res = sub.add_parser("resolve", help="Resolve a TIER value (level-* or explicit) to a rung")
+    p_res.add_argument("tier")
+    p_res.add_argument("--kind")
+    p_res.add_argument("--lane", choices=("extlane", "claude", "jobs", "free"))
+    p_res.add_argument("--fable-auth", action="store_true")
+    p_res.add_argument("--json", action="store_true")
+    p_res.add_argument(
+        "--repo",
+        help="repo the card works on; a free rung needs an allowlisted repo",
+    )
+
+    p_pick = sub.add_parser(
+        "pick", help="Pick current default rung (or de-escalation probe) for a task kind"
+    )
+    p_pick.add_argument("--kind", required=True)
+    p_pick.add_argument("--level", choices=LEVEL_ORDER)
+    p_pick.add_argument("--lane", choices=("extlane", "claude", "jobs", "free"))
+    p_pick.add_argument("--commit-probe", action="store_true")
+    p_pick.add_argument("--fable-auth", action="store_true")
+    p_pick.add_argument("--json", action="store_true")
+    p_pick.add_argument(
+        "--repo",
+        help="repo the card works on; a free rung needs an allowlisted repo",
+    )
+
+    p_next = sub.add_parser("next", help="Choose next rung after a DIDNT")
+    p_next.add_argument("--rung", required=True)
+    p_next.add_argument("--reason")
+    p_next.add_argument("--result-line")
+    p_next.add_argument("--kind", default="routine")
+    p_next.add_argument("--exclude-lane", action="append", default=[])
+    p_next.add_argument("--fable-auth", action="store_true")
+    p_next.add_argument("--json", action="store_true")
+    p_next.add_argument(
+        "--repo",
+        help="repo the card works on; a free rung needs an allowlisted repo",
+    )
+
+    p_rec = sub.add_parser(
+        "record", help="Record outcome to ladder-history.tsv and apply promote/demote rules"
+    )
+    p_rec.add_argument("--kind", required=True)
+    p_rec.add_argument("--rung", required=True)
+    p_rec.add_argument("--outcome", required=True, choices=("DID", "DIDNT"))
+    p_rec.add_argument("--reason", default="-")
+    p_rec.add_argument("--tokens", type=float)
+    p_rec.add_argument("--secs", type=float)
+    p_rec.add_argument("--card", default="-")
+    p_rec.add_argument("--note", default="")
+    p_rec.add_argument("--fable-auth", action="store_true")
+    p_rec.add_argument("--json", action="store_true")
+
+    p_dry = sub.add_parser("dry-run", help="Dry-run escalation decisions on recent real DIDNTs")
+    p_dry.add_argument("--workers-dir", type=Path, default=DEFAULT_WORKERS_DIR)
+    p_dry.add_argument("--jobs-dir", type=Path, default=DEFAULT_JOBS_DIR)
+    p_dry.add_argument("--limit", type=int, default=12)
+    p_dry.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "rungs":
+            items = [
+                r.to_dict()
+                for r in RUNGS
+                if (not args.level or r.level == args.level)
+                and (not args.lane or r.lane == args.lane)
+            ]
+            if args.json:
+                print(json.dumps({"count": len(items), "rungs": items}))
+            else:
+                print(f"RUNGS {len(items)}")
+                for i, r in enumerate(items, 1):
+                    print(
+                        f"{i:2d}\t{r['level']}\t{r['lane']}\t{r['rung']}\tcost={r['cost']}\tcap={r['cap']}"
+                    )
+            return 0
+        if args.cmd == "resolve":
+            res = resolve_tier(
+                args.tier,
+                kind=args.kind,
+                lane=args.lane,
+                fable_auth=args.fable_auth,
+                history_path=args.history,
+                usage_path=args.usage,
+            )
+            refusal = free_repo_guard(res, args.repo, args.kind)
+            if refusal:
+                print(refusal, file=sys.stderr)
+                return 3
+            if args.json:
+                print(json.dumps(res))
+            else:
+                print(
+                    f"{res['lane']}\t{res['model']}\t{res['effort']}\t{res['level']}\t{res['rung']}{' PROBE' if res.get('probe') else ''}"
+                )
+            return 0
+        if args.cmd == "pick":
+            res = pick_for_kind(
+                args.kind,
+                level=args.level,
+                lane=args.lane,
+                commit_probe=args.commit_probe,
+                fable_auth=args.fable_auth,
+                history_path=args.history,
+                usage_path=args.usage,
+            )
+            refusal = free_repo_guard(res, args.repo, args.kind)
+            if refusal:
+                print(refusal, file=sys.stderr)
+                return 3
+            if args.json:
+                print(json.dumps(res))
+            else:
+                print(
+                    f"{res['lane']}\t{res['model']}\t{res['effort']}\t{res['level']}\t{res['rung']}{' PROBE' if res.get('probe') else ''}"
+                )
+            return 0
+        if args.cmd == "next":
+            _, evs = combined_events(args.history, args.usage)
+            res = choose_next(
+                args.rung,
+                reason=args.reason,
+                result_line=args.result_line,
+                kind=args.kind,
+                events=evs,
+                exclude_lanes=set(args.exclude_lane),
+                fable_auth=args.fable_auth,
+            )
+            refusal = free_repo_guard(res, args.repo, args.kind)
+            if refusal:
+                print(refusal, file=sys.stderr)
+                return 3
+            if args.json:
+                print(json.dumps(res))
+            else:
+                r = res["rung"]
+                print(
+                    f"{res['action']}\t{r['lane']}\t{r['model']}\t{r['effort']}\t{r['level']}\t{res['next_rung']}\t{res['note']}"
+                )
+            return 0
+        if args.cmd == "record":
+            res = record_outcome(
+                args.kind,
+                args.rung,
+                args.outcome,
+                reason=args.reason,
+                tokens=args.tokens,
+                secs=args.secs,
+                card_id=args.card,
+                note=args.note,
+                fable_auth=args.fable_auth,
+                history_path=args.history,
+                usage_path=args.usage,
+            )
+            if args.json:
+                print(json.dumps(res))
+            else:
+                tr = res["transition"]
+                tstr = f"{tr['event']} {tr['from_rung']}->{tr['to_rung']}" if tr else "OK"
+                print(
+                    f"{tstr}\tdefault={res['state']['default_rung']}\twins={res['state']['consec_wins']}\tfails={res['state']['consec_fails']}"
+                )
+            return 0
+        if args.cmd == "dry-run":
+            rows = dry_run_recent(
+                args.workers_dir,
+                args.jobs_dir,
+                limit=args.limit,
+                history_path=args.history,
+                usage_path=args.usage,
+            )
+            if args.json:
+                print(json.dumps({"count": len(rows), "decisions": rows}))
+            else:
+                for r in rows:
+                    print(
+                        f"{r['card_id']}\tkind={r['kind']}\twhy={r['reason']}({r['bucket']})\t{r['action']}\t{r['from_rung']} -> {r['next_rung']}"
+                    )
+            return 0
+    except ValueError as e:
+        print(f"FAIL {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,151 @@
+#!/bin/bash
+# land-unit: runs the unit tests of a repository around a merge, and reuses an earlier pass.
+# Called by land-card.sh before and after landing a card, or by hand.
+# Without it, a merge can leave the main branch with failing tests.
+HERE=$(cd "$(dirname "$0")" && pwd)
+TSV=${LAND_UNIT_TSV:-$HERE/land-unit-tests.tsv}
+OUT=${OUT:-${MDAAI_ROOT:-$HERE/../..}/state/jobs}
+LOGDIR=${LAND_UNIT_LOGDIR:-${MDAAI_ROOT:-$HERE/../..}/state/cards/logs}
+INBOX=${LAND_UNIT_INBOX:-${MDAAI_ROOT:-$HERE/../..}/state/inbox/inbox.tsv}
+GREEN=${LAND_UNIT_GREEN:-${MDAAI_ROOT:-$HERE/../..}/state/jobs/land-unit-green.tsv}
+mode=$1 ID=$2 R=$3
+if [ "$mode" = run ]; then
+  R=$2 ID=run-${2##*/}
+  RUNDIR=${3:-.}
+fi
+[ -n "$mode" ] && [ -n "$ID" ] && [ -n "$R" ] || {
+  echo "usage: land-unit pre|post <ID> <R> ... | run <repo-path> [dir]" >&2; exit 2
+}
+cmd=$(awk -F'\t' -v r="${R##*/}" 'NR>1 && $1==r {print $2; exit}' "$TSV" 2>/dev/null)
+[ -n "$cmd" ] || exit 0
+mkdir -p "$OUT" 2>/dev/null
+envsetup() {
+  for d in /usr/local/go/bin /usr/local/bin "$HOME/go/bin" "$HOME/.bun/bin"; do [ -d "$d" ] && PATH="$d:$PATH"; done
+  export PATH
+  export GOCACHE=${LAND_UNIT_GOCACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/land-unit-go-build}
+  mkdir -p "$GOCACHE" 2>/dev/null
+}
+cmdhash=$(printf '%s' "$cmd" | sha256sum | cut -d' ' -f1)
+green_src() {
+  awk -F'\t' -v r="${R##*/}" -v h="$cmdhash" -v t="$1" '$1==r && $2==h && $3==t {s=$5} END {if (s!="") print s}' "$GREEN" 2>/dev/null
+}
+green_record() {
+  mkdir -p "$(dirname "$GREEN")" 2>/dev/null
+  (
+    flock 9
+    printf '%s\t%s\t%s\t%s\t%s\n' "${R##*/}" "$cmdhash" "$1" "$(date -u +%FT%TZ)" "$2" >&9
+  ) 9>>"$GREEN"
+}
+run_cmd() {
+  (cd "$1" && python3 "$HERE/lib/wait_active.py" --limit 900 --idle 600 --hard-mult 8 --out "$2" -- bash -c "$cmd" >"$2" 2>&1)
+}
+extract_fails() {
+  tr -d '\r' <"$1" 2>/dev/null |
+    grep -E -- '^\s*--- FAIL|^FAIL\s|^panic:|\[build failed\]|^# |cannot find package|undefined:|^ERR|error:' |
+    awk '!seen[$0]++' |
+    head -n 20
+}
+join_fails() {
+  awk -v n="$1" -v lim="$2" '
+    NR <= n {
+      gsub(/[[:space:]]+/, " ")
+      sub(/^ /, ""); sub(/ $/, "")
+      if ($0 != "") out = (out == "" ? $0 : out " | " $0)
+    }
+    END {
+      if (length(out) > lim) out = substr(out, 1, lim)
+      printf "%s", out
+    }
+  '
+}
+case $mode in
+pre)
+  W=$4 previous=$5 candidate=$6
+  git -C "$R" merge-base --is-ancestor "$previous" "$candidate" 2>/dev/null || {
+    echo "FAIL $ID WHY:UNIT-BASE candidate ${candidate:0:12} does not contain main ${previous:0:12}: merge main INSIDE $W, rerun"; exit 1
+  }
+  tree=$(git -C "$W" rev-parse "$candidate^{tree}")
+  if [ "${LAND_UNIT_REUSE:-1}" != 0 ] && [ -n "$tree" ]; then
+    src=$(green_src "$tree")
+    if [ -n "$src" ]; then
+      printf '%s\n' "$tree" >"$OUT/$ID.unit.tree"
+      echo "PASS $ID unit $cmd tree=${tree:0:12} REUSED $src"
+      exit 0
+    fi
+  fi
+  envsetup
+  log=$OUT/$ID.unit.log
+  run_cmd "$W" "$log"
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    mkdir -p "$LOGDIR" 2>/dev/null
+    cardlog=$LOGDIR/$ID.land-test.log
+    cp -f "$log" "$cardlog" 2>/dev/null || cardlog=$log
+    fails=$(extract_fails "$log")
+    if [ -n "$fails" ]; then
+      printf '%s\n' "$fails" | sed 's/^/  unit: /'
+      summary=$(printf '%s\n' "$fails" | join_fails 3 300)
+      echo "FAIL $ID WHY:UNIT-RED $cmd exit $rc: $summary log=$cardlog"
+    else
+      if [ -s "$log" ]; then
+        tail -n 10 "$log" | sed 's/^/  unit: /'
+      fi
+      echo "FAIL $ID WHY:UNIT-RED $cmd exit $rc log=$cardlog"
+    fi
+    exit 1
+  fi
+  printf '%s\n' "$tree" >"$OUT/$ID.unit.tree"
+  if [ -z "$(git -C "$W" status --porcelain 2>/dev/null)" ] && [ "$(git -C "$W" rev-parse 'HEAD^{tree}' 2>/dev/null)" = "$tree" ]; then
+    green_record "$tree" "land:$ID"
+  fi
+  echo "PASS $ID unit $cmd tree=${tree:0:12}"
+  ;;
+run)
+  envsetup
+  log=$OUT/$ID.unit.log
+  run_cmd "$RUNDIR" "$log"
+  rc=$?
+  tree=$(git -C "$RUNDIR" rev-parse 'HEAD^{tree}' 2>/dev/null)
+  if [ $rc -ne 0 ]; then
+    fails=$(extract_fails "$log" | join_fails 3 300)
+    echo "FAIL $ID WHY:UNIT-RED $cmd exit $rc: $fails log=$log"
+    exit $rc
+  fi
+  if [ -z "$(git -C "$RUNDIR" status --porcelain 2>/dev/null)" ] && [ -n "$tree" ]; then
+    green_record "$tree" "run:$(hostname -s):${RUNDIR##*/}"
+    echo "PASS $ID unit $cmd tree=${tree:0:12} RECORDED"
+  else
+    echo "PASS $ID unit $cmd tree=${tree:0:12} NOT-RECORDED (dirty or no git)"
+  fi
+  ;;
+post)
+  tree=$(git -C "$R" rev-parse 'HEAD^{tree}') || exit 0
+  [ "$(cat "$OUT/$ID.unit.tree" 2>/dev/null)" = "$tree" ] && exit 0
+  envsetup
+  td=${TMPDIR:-/tmp}/land-unit-post.$$
+  git -C "$R" worktree add -q --detach "$td" HEAD 2>/dev/null || exit 0
+  log=$OUT/$ID.unit-post.log
+  run_cmd "$td" "$log"
+  rc=$?
+  head=$(git -C "$R" rev-parse --short=12 HEAD)
+  git -C "$R" worktree remove --force "$td" 2>/dev/null
+  if [ $rc -ne 0 ]; then
+    mkdir -p "$LOGDIR" 2>/dev/null
+    cardlog=$LOGDIR/$ID.land-test-post.log
+    cp -f "$log" "$cardlog" 2>/dev/null || cardlog=$log
+    first_fail=$(extract_fails "$log" | join_fails 1 160)
+    if [ -n "$first_fail" ]; then
+      detail="$cmd exit $rc: $first_fail log=$cardlog"
+    else
+      detail="$cmd exit $rc log=$cardlog"
+    fi
+    printf '%s\tland-unit\t%s\tALARM\t-\t%s main %s red after land of %s: %s\tbin/main-ops/land-unit\n' \
+      "$(TZ=${TZ:-UTC} date '+%F %T')" "$ID" "${R##*/}" "$head" "$ID" "$detail" >>"$INBOX"
+    echo "ALARM $ID ${R##*/} main $head red after land (unit)"
+  fi
+  exit 0
+  ;;
+*)
+  echo "usage: land-unit pre|post|run" >&2; exit 2
+  ;;
+esac

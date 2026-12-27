@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# gh-run-wait: waits for a GitHub Actions run to finish and exits with its result.
+# Run it as a background job through bg, instead of an inline polling loop.
+# Without it, a session can sit blocked in a hand-written loop with no time limit.
+main() {
+  set -u
+  run=$1
+  repo=${2:-example-org/shopapp}
+  max=${3:-60}
+  for ((i = 0; i < max; i++)); do
+    s=$(gh run view "$run" -R "$repo" --json status,conclusion --jq '.status+" "+.conclusion' 2>&1)
+    case "$s" in completed*)
+      echo "CI $run $s"
+      [ "$s" = "completed success" ] && exit 0 || exit 1
+      ;;
+    esac
+    sleep 60
+  done
+  echo "CI $run still '$s' after $max min"; exit 1
+}
+main "$@"; exit $?

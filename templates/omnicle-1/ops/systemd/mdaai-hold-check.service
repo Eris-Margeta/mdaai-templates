@@ -1,0 +1,9 @@
+[Unit]
+Description=MDAAI-HQ hold-check: opens every hold whose date is over or whose condition is met
+
+[Service]
+Type=oneshot
+Environment=TZ=${TZ:-UTC}
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/bin/main-ops/hold-check
+Nice=10

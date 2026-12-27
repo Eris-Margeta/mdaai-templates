@@ -1,0 +1,3 @@
+# Folders whose Playwright browsers bin/main-ops/gc never deletes, one path per line. It reads the versions out of the
+# playwright-core package there. Without a line here a browser that no folder needs is cleaned after its time.
+# /path/to/my-app

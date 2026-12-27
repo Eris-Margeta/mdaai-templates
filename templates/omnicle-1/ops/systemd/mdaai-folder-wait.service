@@ -1,0 +1,8 @@
+[Unit]
+Description=a card refused for the folder limit starts when a folder is free
+[Service]
+Type=oneshot
+WorkingDirectory=@ROOT@
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@ROOT@/bin/main-ops/folder-wait pass
+TimeoutStartSec=600

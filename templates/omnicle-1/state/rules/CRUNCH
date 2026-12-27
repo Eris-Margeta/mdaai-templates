@@ -1,0 +1,9 @@
+# Settings of bin/main-ops/crunch-check: is there free capacity while work is ready? Read at every run.
+#   LIST=<queue: id TAB model TAB needed cards TAB repository>   may repeat; the started cards stand beside it in <name>.done
+#   STATUS=<file with "<id> TAB done" lines>                     may repeat; counts a needed card as finished
+#   FEEDER=<systemd user unit that starts the queue>             may repeat; reported when it does not run
+#   MACHINES=<machines that must be at work>
+# Paths start at the template folder or with "/". LIST is the queue that bin/main-ops/feed reads.
+LIST=state/out/feed-run/feed.tsv
+MACHINES=host-main
+# FEEDER=mdaai-bg-FEED*

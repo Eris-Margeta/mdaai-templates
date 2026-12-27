@@ -1,0 +1,1285 @@
+#!/usr/bin/env python3
+# mdaai-setup: sets up the template from your settings file: paths, state, hooks, timers and tools.
+# Run by hand at install time, to show or check the settings, apply a part, or verify it.
+# Without it, a missed manual step can leave a gate or a timer silently switched off.
+"""mdaai-setup: makes setup.toml real on this machine. The wizard calls it.
+
+  mdaai-setup check                 read setup.toml, say what is wrong or missing
+  mdaai-setup apply <part> [--dry-run]
+        parts: paths | state | hooks | shell | timers | units | queue | tools | main | all
+  mdaai-setup attach                open the running main session, from any shell
+                                    (leave it running: Ctrl-b, then d)
+  mdaai-setup guards [--live]       only: is every guard of setup/hooks.tsv still wired and its file there
+                                    (--live: and are git hooks, timers, pin and main session on)
+  mdaai-setup verify                use each part once and say OK / FAIL per part
+  mdaai-setup show                  the settings in effect (file + defaults)
+
+Safe to run again: each part looks at what is there and changes only what
+differs from setup.toml. Nothing is done with admin rights by this tool: where
+one admin command is needed (the fixed path /opt/mdaai), it is printed for you.
+
+Linux: systemd user timers. macOS: launchd agents. Windows without WSL is not
+served by this tool: see setup/WIZARD-WINDOWS.md.
+rc 0 fine | 1 something is wrong or missing | 2 usage
+"""
+
+import curses
+import importlib.util
+import ipaddress
+import json
+import os
+import platform
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+try:
+    import tomllib
+except ImportError:
+    sys.exit("mdaai-setup: needs Python 3.11 or newer (tomllib)")
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HQ = os.path.dirname(HERE)
+PREFIX = os.environ.get("MDAAI_PREFIX", "/opt/mdaai")
+LABEL = "local.mdaai"
+APPROVERS = ("owner", "main", "judge")
+GIT_HOOK_FILES = ("commit-msg", "post-commit", "pre-commit", "pre-push")
+SHIP_REPOS = "ops/bundle/ship-repos.tsv"
+SHIP_HEAD = """# The repositories that bin/main-ops/ship and the daily full check (mdaai-daily-ci) work on. TAB separated.
+# setup/mdaai-setup apply units adds a row for each [[repositories]] block of setup.toml and never changes a row.
+# rev = the branch that is checked. The other cells are shell commands with {path} {sha} {sha9} {name} {mdaai} {prev};
+# "-" = not set: the daily check needs none of them, a release (ship <name>) needs all.
+# name\tpath\trev\tpush\tghci\tdeploy\tcd\tsweep
+"""
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+QUEUE_KINDS = ("ssd", "ramdisk", "hdd")
+QUEUE_NUMBERS = {
+    "cpus": 0,
+    "threads_per_core": 1,
+    "memory_mb": 0,
+    "keep_cores": 0,
+    "keep_mb": 0,
+    "disk_jobs": 1,
+}
+REQUIRED_GIT_HOOKS = ("commit-msg", "pre-push")
+
+
+def load():
+    with open(os.path.join(HQ, "setup.example.toml"), "rb") as f:
+        cfg = tomllib.load(f)
+    mine = os.path.join(HQ, "setup.toml")
+    found = os.path.exists(mine)
+    if found:
+        with open(mine, "rb") as f:
+            for k, v in tomllib.load(f).items():
+                if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                    cfg[k].update(v)
+                else:
+                    cfg[k] = v
+    p = cfg["paths"]
+    p["hq"] = os.path.realpath(os.path.expanduser(p.get("hq") or HQ))
+    for k in ("work", "secrets"):
+        p[k] = os.path.abspath(os.path.expanduser(p[k]))
+    return cfg, found
+
+
+def timers(cfg):
+    rows = {}
+    with open(os.path.join(HERE, "timers.tsv"), encoding="utf-8") as f:
+        for ln in f:
+            c = ln.rstrip("\n").split("\t")
+            if len(c) == 3 and not ln.startswith("#"):
+                rows[c[0]] = (c[1], c[2])
+    want = cfg["timers"]["enabled"]
+    unknown = [n for n in want if n not in rows]
+    return {n: rows[n] for n in want if n in rows}, unknown, rows
+
+
+def problems(cfg, found):
+    bad = []
+    if not found:
+        bad.append("setup.toml does not exist yet: defaults are in use (run the wizard)")
+    try:
+        import zoneinfo
+
+        zoneinfo.ZoneInfo(cfg["language"]["timezone"])
+    except Exception:
+        bad.append("language.timezone %r is not a known time zone" % cfg["language"]["timezone"])
+    for k, v in cfg["approve"].items():
+        if v not in APPROVERS:
+            bad.append("approve.%s = %r: must be one of %s" % (k, v, ", ".join(APPROVERS)))
+    for k in ("workers_max", "workers_night", "heavy_max"):
+        if not isinstance(cfg["budget"][k], int) or cfg["budget"][k] < 1:
+            bad.append("budget.%s must be a whole number above 0" % k)
+    for k in ("from", "until"):
+        hm = str(cfg["quiet"][k]).split(":")
+        if len(hm) != 2 or not all(x.isdigit() for x in hm) or int(hm[0]) > 23 or int(hm[1]) > 59:
+            bad.append("quiet.%s = %r: write it as HH:MM" % (k, cfg["quiet"][k]))
+    for r in cfg.get("repositories", []):
+        for k in ("name", "path"):
+            if not r.get(k):
+                bad.append("a [[repositories]] block has no %s" % k)
+        if r.get("name") and not REPO_NAME.fullmatch(r["name"]):
+            bad.append("repository %r: a name has only letters, digits, . _ and -" % r["name"])
+        path = os.path.expanduser(r.get("path", ""))
+        if path and not os.path.isdir(os.path.join(path, ".git")):
+            bad.append("repository %s: %s is not a git clone" % (r.get("name"), path))
+    _, unknown, rows = timers(cfg)
+    for n in unknown:
+        bad.append("timers.enabled names %r; known: %s" % (n, ", ".join(sorted(rows))))
+    known = unit_files()
+    for n in cfg["units"]["enabled"]:
+        if n not in known:
+            bad.append("units.enabled names %r; known: %s" % (n, ", ".join(sorted(known))))
+    if "issue-feeder" in cfg["units"]["enabled"] and not cfg["issues"]["repo"]:
+        bad.append("units.enabled has issue-feeder, but issues.repo is empty")
+    for tool in ("git", "node", "tmux", "rsync", "claude"):
+        if not find_program(tool):
+            bad.append("%s is not installed or not on PATH" % tool)
+    for key, field in (("user.name", "author_name"), ("user.email", "author_email")):
+        if not cfg["company"].get(field) and not run("git", "config", key).stdout.strip():
+            bad.append(
+                "git has no %s, so no card can be committed: git config --global %s <value>"
+                % (key, key)
+            )
+    if cfg["queue"].get("machines"):
+        bad.extend(queue_problems(cfg))
+    if importlib.util.find_spec("yaml") is None:
+        bad.append(
+            "the Python package PyYAML is missing (bin/main-ops/ci-local needs it): install python3-yaml"
+        )
+    if not pinned_main_id():
+        bad.append(
+            "no MAIN session is pinned (state/main/session-id is missing, empty or retired): "
+            "run `python3 setup/mdaai-setup apply main` so ctx-gate, MAIN rules and handover work"
+        )
+    bad.extend(git_hooks_problems(cfg))
+    bad.extend(guard_problems())
+    return bad
+
+
+def pinned_main_id():
+    try:
+        sid = open(os.path.join(HQ, "state", "main", "session-id"), encoding="utf-8").read().strip()
+    except OSError:
+        return None
+    if not sid:
+        return None
+    try:
+        retired = {
+            ln.strip()
+            for ln in open(os.path.join(HQ, "state", "main", "retired-ids"), encoding="utf-8")
+            if ln.strip()
+        }
+    except OSError:
+        retired = set()
+    return None if sid in retired else sid
+
+
+def tmux_env():
+    env = dict(os.environ)
+    td = env.get("MDAAI_TMUX_TMPDIR") or os.path.expanduser("~/.mdaai-tmux")
+    os.makedirs(td, mode=0o700, exist_ok=True)
+    env.pop("TMUX", None)
+    env["TMUX_TMPDIR"] = td
+    env["MDAAI_TMUX_TMPDIR"] = td
+    try:
+        curses.setupterm(env.get("TERM") or "dumb", 1)
+        known = curses.tigetstr("clear")
+    except curses.error:
+        known = None
+    if not known:
+        env["TERM"] = "xterm-256color"
+    return env
+
+
+def root():
+    fixed = os.path.join(PREFIX, "hq")
+    return fixed if os.path.realpath(fixed) == HQ else HQ
+
+
+def find_program(name):
+    return shutil.which(
+        name, path=os.path.expanduser("~/.local/bin") + os.pathsep + os.environ.get("PATH", "")
+    )
+
+
+def claude_runs(loop_pid):
+    kids = [ln.split(None, 1) for ln in run("ps", "-A", "-o", "ppid=,command=").stdout.splitlines()]
+    return any(len(k) == 2 and k[0] == loop_pid and not k[1].startswith("sleep") for k in kids)
+
+
+def attach():
+    if not shutil.which("tmux"):
+        print("attach: tmux is not installed or not on PATH")
+        return 1
+    env = tmux_env()
+    if not main_tmux_state()[0]:
+        print(
+            "attach: the main session is not running. Start it with: "
+            "python3 %s/setup/mdaai-setup apply main" % root()
+        )
+        return 1
+    here = os.environ.get("TMUX", "")
+    if here and os.path.realpath(here.split(",")[0]).startswith(
+        os.path.realpath(env["TMUX_TMPDIR"]) + os.sep
+    ):
+        print("attach: this terminal already is in the tmux of the main session")
+        return 1
+    os.execvpe("tmux", ["tmux", "attach-session", "-t", "=main"], env)
+
+
+def pane_is_main_loop(pid):
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as f:
+            return b"main-loop.sh" in f.read()
+    except OSError:
+        p = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
+        return p.returncode == 0 and "main-loop.sh" in p.stdout
+
+
+def main_tmux_state():
+    if not shutil.which("tmux"):
+        return False, None
+    p = subprocess.run(
+        ["tmux", "list-panes", "-t", "=main", "-F", "#{pane_pid}"],
+        capture_output=True,
+        text=True,
+        env=tmux_env(),
+    )
+    if p.returncode != 0:
+        return False, None
+    for ln in p.stdout.splitlines():
+        pid = ln.strip()
+        if pid.isdigit() and pane_is_main_loop(pid):
+            return True, pid
+    return True, None
+
+
+def links(cfg):
+    return [(os.path.join(PREFIX, "hq"), cfg["paths"]["hq"]),
+            (os.path.join(PREFIX, "work"), cfg["paths"]["work"])]
+
+
+def apply_paths(cfg, dry):
+    todo = []
+    for d in (cfg["paths"]["work"], os.path.join(cfg["paths"]["work"], "tmp"),
+              os.path.join(cfg["paths"]["work"], "worktrees", ".land-trash"), cfg["paths"]["secrets"]):
+        if not os.path.isdir(d):
+            print("paths: create %s" % d)
+            if not dry:
+                os.makedirs(d, mode=0o700 if d == cfg["paths"]["secrets"] else 0o755, exist_ok=True)
+    for link, target in links(cfg):
+        if os.path.realpath(link) == os.path.realpath(target) and os.path.exists(link):
+            continue
+        if os.path.lexists(link) and not os.path.islink(link):
+            print(
+                "paths: %s exists and is not a link: move it away yourself, then run again" % link
+            )
+            return 1
+        todo.append((link, target))
+    if not todo:
+        print("paths: OK")
+        return 0
+    if os.access(PREFIX, os.W_OK) or (not os.path.exists(PREFIX) and os.access(os.path.dirname(PREFIX), os.W_OK)):
+        for link, target in todo:
+            print("paths: link %s -> %s" % (link, target))
+            if not dry:
+                os.makedirs(PREFIX, exist_ok=True)
+                if os.path.islink(link):
+                    os.unlink(link)
+                os.symlink(target, link)
+        return 0
+    print("paths: one admin command is needed (run it yourself, then run this again):")
+    cmd = "sudo mkdir -p %s && sudo chown %s %s" % (PREFIX, os.environ.get("USER", "$USER"), PREFIX)
+    print("  " + cmd)
+    return 1
+
+
+START_FILES = {
+    "state/main/version": "0\n",
+    "private/orders/INDEX.md": "# Orders of the owner, newest first: - YYYYMMDD HHMM order <file> | <first words>\n",
+    "state/owner/PROMISES.md": "# Promises to the owner (open until marked DONE)\n",
+    "state/owner/WAITING.md": "# Questions that wait for the owner\n",
+    "state/inbox/inbox.tsv": "",
+    "state/main/restarts.log": "",
+    "state/jobs/LANDED.txt": "",
+}
+START_DIRS = ("state/gates", "state/workers", "state/cards", "state/out", "state/audit", "state/now",
+              "state/packs", "private/chat", "private/main")
+
+
+def apply_state(cfg, dry):
+    n = 0
+    for d in START_DIRS:
+        if not os.path.isdir(os.path.join(HQ, d)):
+            n += 1
+            if not dry:
+                os.makedirs(os.path.join(HQ, d), exist_ok=True)
+    for rel, text in START_FILES.items():
+        p = os.path.join(HQ, rel)
+        if not os.path.exists(p):
+            n += 1
+            print("state: create %s" % rel)
+            if not dry:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(text)
+    tool = os.path.join(HQ, "bin", "main-ops", "tools-list")
+    if os.path.exists(tool) and not os.path.exists(os.path.join(HQ, "state/rules/TOOLS.tsv")):
+        n += 1
+        print("state: create state/rules/TOOLS.tsv")
+        if not dry:
+            p = subprocess.run([tool, "write", "--baseline"], capture_output=True, text=True,
+                               env=dict(os.environ, TOOLS_LIST_ROOT=HQ))
+            if p.returncode:
+                print("state: FAILED tools-list: %s" % (p.stderr.strip()[-200:] or p.returncode))
+                return 1
+    nh_ex = os.path.join(HQ, "ops", "newhost", "settings.example.toml")
+    nh_cfg = os.path.join(HQ, "ops", "newhost", "settings.toml")
+    if os.path.exists(nh_ex) and not os.path.exists(nh_cfg):
+        n += 1
+        print("state: copy ops/newhost/settings.example.toml -> ops/newhost/settings.toml")
+        if not dry:
+            shutil.copyfile(nh_ex, nh_cfg)
+    print("state: %s" % ("%d created" % n if n else "OK"))
+    return 0
+
+
+def try_hook(event, matcher, command):
+    tool = "Bash" if "Bash" in matcher or matcher in ("", "*") else matcher.split("|")[0]
+    call = {"session_id": "mdaai-setup", "hook_event_name": event, "cwd": HQ, "tool_name": tool,
+            "tool_input": {"command": "true"} if tool == "Bash" else {"file_path": os.path.join(HQ, "VERSION")},
+            "tool_response": {}, "prompt": "", "source": "startup"}
+    p = subprocess.run(["bash", "-c", command], input=json.dumps(call), capture_output=True, text=True,
+                       cwd=HQ, env=dict(os.environ, CLAUDE_PROJECT_DIR=HQ))
+    err = [x.strip() for x in p.stderr.splitlines() if x.strip()]
+    return p.returncode, err[-1] if err else ""
+
+
+def is_git_repo(path):
+    return os.path.isdir(path) and run("git", "-C", path, "rev-parse", "--git-dir").returncode == 0
+
+
+def resolve_hooks_path(repo_path, val):
+    p = os.path.expanduser(val)
+    if not os.path.isabs(p):
+        p = os.path.join(repo_path, p)
+    return os.path.realpath(p)
+
+
+def managed_git_repos(cfg):
+    out, seen = [], set()
+    entries = [("this folder", HQ)] + [
+        (r.get("name") or r.get("path", ""), os.path.expanduser(r.get("path", "")))
+        for r in cfg.get("repositories", [])
+        if r.get("path")
+    ]
+    for label, raw in entries:
+        rp = os.path.realpath(raw)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        out.append((label, rp))
+    return out
+
+
+def git_hooks_status(cfg):
+    hooks_real = os.path.realpath(os.path.join(HQ, "ops", "git-hooks"))
+    missing_files, nonexec_files = [], []
+    for name in REQUIRED_GIT_HOOKS:
+        f = os.path.join(hooks_real, name)
+        if not os.path.isfile(f):
+            missing_files.append("ops/git-hooks/" + name)
+        elif not os.access(f, os.X_OK):
+            nonexec_files.append("ops/git-hooks/" + name)
+    repos = []
+    for label, rp in managed_git_repos(cfg):
+        if not is_git_repo(rp):
+            repos.append((label, rp, "not-git", ""))
+            continue
+        cur = run("git", "-C", rp, "config", "--get", "core.hooksPath").stdout.strip()
+        if not cur:
+            repos.append((label, rp, "unset", ""))
+        elif resolve_hooks_path(rp, cur) == hooks_real:
+            repos.append((label, rp, "active", cur))
+        else:
+            repos.append((label, rp, "foreign", cur))
+    return missing_files, nonexec_files, repos
+
+
+def git_hooks_problems(cfg):
+    missing_files, nonexec_files, repos = git_hooks_status(cfg)
+    bad = []
+    for f in missing_files:
+        bad.append("git hook %s is missing" % f)
+    for f in nonexec_files:
+        bad.append("git hook %s is not executable: run `python3 setup/mdaai-setup apply hooks`" % f)
+    for label, rp, state, cur in repos:
+        if state == "not-git":
+            if label == "this folder":
+                bad.append(
+                    "%s is not a git clone: git hooks (forced push, public push, commit author) "
+                    "cannot be installed" % rp
+                )
+        elif state == "unset":
+            bad.append(
+                "git hooks are not installed in %s (%s): run `python3 setup/mdaai-setup apply hooks` "
+                "so forced pushes and private data in public pushes are refused" % (label, rp)
+            )
+        elif state == "foreign":
+            bad.append(
+                "git hooks in %s (%s) point to %r, not ops/git-hooks: "
+                "forced-push, public-push and commit guards are not active there" % (label, rp, cur)
+            )
+    return bad
+
+
+def guard_problems():
+    try:
+        with open(os.path.join(HERE, "hooks.tsv"), encoding="utf-8") as f:
+            want = [x.rstrip("\n").split("\t") for x in f if x.strip() and not x.startswith("#")]
+    except OSError:
+        want = []
+    if not want or any(len(x) != 3 for x in want):
+        return ["guards: setup/hooks.tsv, the list of the guards, is missing, empty or damaged"]
+    bad, wired = [], []
+    for name in ("settings.json", "settings.local.json"):
+        try:
+            with open(os.path.join(HQ, ".claude", name), encoding="utf-8") as f:
+                s = json.load(f)
+            if name == "settings.json":
+                for event, entries in s.get("hooks", {}).items():
+                    for e in entries:
+                        for h in e.get("hooks", []):
+                            wired.append([event, e.get("matcher") or "-", h.get("command", "")])
+            if s.get("disableAllHooks"):
+                bad.append("guards: .claude/%s has disableAllHooks: every guard is off" % name)
+        except FileNotFoundError:
+            if name == "settings.json":
+                bad.append("guards: .claude/settings.json is missing: every guard is off")
+        except (ValueError, AttributeError, TypeError) as x:
+            bad.append("guards: .claude/%s cannot be read: %s" % (name, x))
+    all_off = bool(bad)
+    lost = {}
+    for row in want:
+        files = re.findall(r'\$CLAUDE_PROJECT_DIR"?/([\w./-]+)', row[2])
+        if not all_off and row not in wired:
+            bad.append(
+                "guards: %s (%s, %s) is switched off: .claude/settings.json does not have it as setup/hooks.tsv does"
+                % (files[-1] if files else row[2], row[0], row[1])
+            )
+        lost.update((f, 1) for f in files if not os.path.isfile(os.path.join(HQ, f)))
+    bad.extend("guards: the file %s is gone: git checkout -- %s" % (f, f) for f in lost)
+    return bad
+
+
+def apply_claude_hooks(cfg, dry):
+    path = os.path.join(HQ, ".claude", "settings.json")
+    with open(path, encoding="utf-8") as f:
+        hooks = json.load(f).get("hooks", {})
+    missing, broken, n = [], [], 0
+    for event, entries in hooks.items():
+        for e in entries:
+            for h in e.get("hooks", []):
+                n += 1
+                for word in h.get("command", "").replace('"', "").split():
+                    if word.startswith("$CLAUDE_PROJECT_DIR/"):
+                        f = os.path.join(HQ, word.split("/", 1)[1])
+                        if not os.path.exists(f):
+                            missing.append(os.path.relpath(f, HQ))
+                        elif not f.endswith((".py", ".mjs")) and not os.access(f, os.X_OK):
+                            print("hooks: make executable %s" % os.path.relpath(f, HQ))
+                            if not dry:
+                                os.chmod(f, os.stat(f).st_mode | 0o111)
+                rc, err = try_hook(event, e.get("matcher", ""), h.get("command", ""))
+                if rc:
+                    broken.append(
+                        "%s %s: exit %d %s" % (event, h["command"].split("/")[-1], rc, err[:200])
+                    )
+    for f in sorted(set(missing)):
+        print("hooks: MISSING %s (a guard before a tool call refuses until it is back)" % f)
+    for b in broken:
+        print("hooks: BROKEN %s" % b)
+    off = guard_problems()
+    for b in off:
+        print(b)
+    print(
+        "hooks: %d wired in .claude/settings.json, each run once with a harmless call: %d files missing, %d broken"
+        % (n, len(set(missing)), len(broken))
+    )
+    return 1 if missing or broken or off else 0
+
+
+def apply_git_hooks(cfg, dry):
+    hooks_real = os.path.realpath(os.path.join(HQ, "ops", "git-hooks"))
+    want_dir = os.path.join(root(), "ops", "git-hooks")
+    rc = 0
+    for name in GIT_HOOK_FILES:
+        f = os.path.join(hooks_real, name)
+        if not os.path.isfile(f):
+            if name in REQUIRED_GIT_HOOKS:
+                print("hooks: MISSING ops/git-hooks/%s" % name)
+                rc = 1
+        elif not os.access(f, os.X_OK):
+            print("hooks: make executable ops/git-hooks/%s" % name)
+            if not dry:
+                os.chmod(f, os.stat(f).st_mode | 0o111)
+    _, _, repos = git_hooks_status(cfg)
+    active, installed, kept = 0, 0, 0
+    for label, rp, state, cur in repos:
+        if state == "not-git":
+            if label == "this folder":
+                print("hooks: %s is not a git repository (git hooks not installed)" % rp)
+                rc = 1
+            else:
+                print("hooks: %s (%s) is not a git repository (skipped)" % (label, rp))
+            continue
+        if state == "active":
+            active += 1
+        elif state == "unset":
+            print("hooks: set core.hooksPath = %s in %s (%s)" % (want_dir, label, rp))
+            if not dry:
+                p = run("git", "-C", rp, "config", "core.hooksPath", want_dir)
+                if p.returncode:
+                    print("hooks: FAILED to set core.hooksPath in %s: %s" % (rp, p.stderr.strip()))
+                    rc = 1
+                else:
+                    installed += 1
+            else:
+                installed += 1
+        elif state == "foreign":
+            kept += 1
+            print(
+                "hooks: keep existing core.hooksPath %r in %s (%s); "
+                "mdaai git hooks (%s) were not switched on there" % (cur, label, rp, want_dir)
+            )
+        if state in ("unset", "active") and not dry:
+            for key, field in (("user.name", "author_name"), ("user.email", "author_email")):
+                val = str(cfg["company"].get(field) or "").strip()
+                if val and not run("git", "-C", rp, "config", "--get", key).stdout.strip():
+                    run("git", "-C", rp, "config", key, val)
+    print(
+        "hooks: git core.hooksPath (%s): %d active, %d set, %d kept existing"
+        % (want_dir, active, installed, kept)
+    )
+    return rc
+
+
+def apply_hooks(cfg, dry):
+    return 1 if (apply_claude_hooks(cfg, dry) | apply_git_hooks(cfg, dry)) else 0
+
+
+def job_env(cfg):
+    dirs = [os.path.expanduser("~/.local/bin")]
+    dirs += [
+        os.path.dirname(p)
+        for p in map(find_program, ("claude", "node", "git", "tmux", "python3"))
+        if p
+    ]
+    dirs += ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    return {
+        "TZ": cfg["language"]["timezone"],
+        "PATH": os.pathsep.join(dict.fromkeys(dirs)),
+        "WTINV_HOSTS": " ".join(cfg["machines"]["builders"]),
+        "WTINV_MACS": cfg["machines"]["mac"],
+        "CARDTOOLS_HOST": cfg["machines"]["android"],
+        "ISSUE_REPO": cfg["issues"]["repo"],
+    }
+
+
+def user_name():
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def lingers():
+    return platform.system() == "Darwin" or os.path.exists("/var/lib/systemd/linger/" + user_name())
+
+
+def unit_text(name, sched, cmd, cfg):
+    exe = os.path.join(PREFIX, "hq", cmd)
+    kind, _, val = sched.partition(":")
+    if platform.system() == "Darwin":
+        when = ("<key>StartInterval</key><integer>%d</integer>" % int(val)) if kind == "every" else (
+            "<key>StartCalendarInterval</key><dict><key>Hour</key><integer>%d</integer>"
+            "<key>Minute</key><integer>%d</integer></dict>" % tuple(int(x) for x in val.split(":")))
+        args = "".join("<string>%s</string>" % a for a in exe.split())
+        log = os.path.join(cfg["paths"]["work"], "tmp", "timer-%s.log" % name)
+        return {"%s.%s.plist" % (LABEL, name): (
+            '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+            "<key>Label</key><string>%s.%s</string><key>ProgramArguments</key><array>%s</array>%s"
+            "<key>EnvironmentVariables</key><dict>%s</dict>"
+            "<key>StandardOutPath</key><string>%s</string><key>StandardErrorPath</key><string>%s</string>"
+            "</dict></plist>\n" % (LABEL, name, args, when,
+                                   "".join("<key>%s</key><string>%s</string>" % kv for kv in job_env(cfg).items()),
+                                   log, log))}
+    when = ("OnBootSec=60\nOnUnitActiveSec=%d" % int(val)) if kind == "every" else (
+        "OnCalendar=*-*-* %s:00\nPersistent=true" % val)
+    return {
+        "mdaai-%s.service" % name: "[Unit]\nDescription=mdaai %s\n[Service]\nType=oneshot\n"
+        "%sExecStart=%s\n"
+        % (
+            name,
+            "".join(
+                'Environment="%s=%s"\n' % (k, v.replace("%", "%%")) for k, v in job_env(cfg).items()
+            ),
+            exe,
+        ),
+        "mdaai-%s.timer" % name: "[Unit]\nDescription=mdaai %s timer\n%s[Timer]\n%s\n"
+        "[Install]\nWantedBy=timers.target\n"
+        % (
+            name,
+            "OnFailure=mdaai-autoland-dead.service\n"
+            if name == "autoland" and "autoland-dead" in cfg["units"]["enabled"]
+            else "",
+            when,
+        ),
+    }
+
+
+def timer_dir():
+    if platform.system() == "Darwin":
+        return os.path.expanduser("~/Library/LaunchAgents")
+    return os.path.join(
+        os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "systemd", "user"
+    )
+
+
+def run(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def apply_timers(cfg, dry):
+    want, _, rows = timers(cfg)
+    d, mac, rc = timer_dir(), platform.system() == "Darwin", 0
+    if not mac and not shutil.which("systemctl"):
+        print(
+            "timers: systemctl not found (container or WSL without systemd): timers not installed"
+        )
+        return 1
+    for name in sorted(rows):
+        files = unit_text(name, *rows[name], cfg)
+        if name in want:
+            changed = False
+            for fn, text in files.items():
+                p = os.path.join(d, fn)
+                if not os.path.exists(p) or open(p, encoding="utf-8").read() != text:
+                    changed = True
+                    print("timers: write %s" % p)
+                    if not dry:
+                        os.makedirs(d, exist_ok=True)
+                        with open(p, "w", encoding="utf-8") as f:
+                            f.write(text)
+            if changed and not dry:
+                if mac:
+                    p = os.path.join(d, next(iter(files)))
+                    run("launchctl", "unload", p)
+                    rc |= run("launchctl", "load", p).returncode
+                else:
+                    run("systemctl", "--user", "daemon-reload")
+                    p = run("systemctl", "--user", "enable", "--now", "mdaai-%s.timer" % name)
+                    if p.returncode:
+                        rc = 1
+                        print("timers: %s not started: %s" % (name, p.stderr.strip()[-200:]))
+        else:
+            for fn in files:
+                p = os.path.join(d, fn)
+                if os.path.exists(p):
+                    print("timers: remove %s" % p)
+                    if not dry:
+                        if mac:
+                            run("launchctl", "unload", p)
+                        elif fn.endswith(".timer"):
+                            run("systemctl", "--user", "disable", "--now", fn)
+                        os.unlink(p)
+    print("timers: %d enabled (%s)" % (len(want), ", ".join(sorted(want)) or "none"))
+    if want and not dry and not lingers():
+        run("loginctl", "enable-linger")
+        if not lingers():
+            rc = 1
+            print(
+                "timers: they stop when you log out. One admin command is needed (run it yourself):"
+            )
+            print("  sudo loginctl enable-linger %s" % user_name())
+    return 1 if rc else 0
+
+
+def unit_files():
+    out = {}
+    for d in ("ops/systemd", "ops/keeper"):
+        for fn in sorted(os.listdir(os.path.join(HQ, d))):
+            m = re.fullmatch(r"mdaai-([\w-]+)@?\.(service|timer|socket)", fn)
+            if m:
+                out.setdefault(m[1], {})[fn] = os.path.join(HQ, d, fn)
+    return out
+
+
+def unit_for(path, cfg):
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    hq = os.path.join(PREFIX, "hq")
+    text = text.replace("@ROOT@", hq).replace("/opt/mdaai/hq", hq)
+    if path.endswith(".service"):
+        text = re.sub(r"(?m)^Environment=(?:PATH|TZ)=.*\n", "", text)
+        env = "".join(
+            'Environment="%s=%s"\n' % (k, v.replace("%", "%%")) for k, v in job_env(cfg).items()
+        )
+        text = text.replace("[Service]\n", "[Service]\n" + env, 1)
+    return text
+
+
+def ship_rows():
+    try:
+        with open(os.path.join(HQ, SHIP_REPOS), encoding="utf-8") as f:
+            rows = [x.split("\t") for x in f.read().splitlines() if x.strip() and x[0] != "#"]
+    except FileNotFoundError:
+        return None
+    return {r[0]: r for r in rows}
+
+
+def ship_wanted(cfg):
+    return [
+        [r["name"], os.path.abspath(os.path.expanduser(r["path"])), r.get("base") or "main"]
+        for r in cfg.get("repositories", [])
+        if r.get("path") and REPO_NAME.fullmatch(r.get("name") or "")
+    ]
+
+
+def apply_ship_repos(cfg, dry):
+    rows, want = ship_rows(), ship_wanted(cfg)
+    new = [w for w in want if w[0] not in (rows or {})]
+    for name, path, base in want:
+        row = (rows or {}).get(name)
+        if row and row[1:3] != [path, base]:
+            print(
+                "units: %s keeps its row of %s (%s); setup.toml says %s %s"
+                % (SHIP_REPOS, name, " ".join(row[1:3]), path, base)
+            )
+    if rows is None or new:
+        print("units: write %s (%d new)" % (SHIP_REPOS, len(new)))
+        if not dry:
+            p, old = os.path.join(HQ, SHIP_REPOS), SHIP_HEAD
+            if rows is not None:
+                with open(p, encoding="utf-8") as f:
+                    old = f.read()
+            if old and not old.endswith("\n"):
+                old += "\n"
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(old + "".join("\t".join(w + ["-"] * 5) + "\n" for w in new))
+    if "daily-ci" in cfg["units"]["enabled"] and not rows and not new:
+        print("units: daily-ci has nothing to check yet: setup.toml has no [[repositories]] block")
+    for r in cfg.get("repositories", []):
+        if not (r.get("path") and REPO_NAME.fullmatch(r.get("name") or "")):
+            print("units: repository %r gets no daily check: see mdaai-setup check" % r.get("name"))
+            return 1
+    return 0
+
+
+def apply_units(cfg, dry):
+    want, known, d = cfg["units"]["enabled"], unit_files(), timer_dir()
+    rc = apply_ship_repos(cfg, dry)
+    if platform.system() == "Darwin" or not shutil.which("systemctl"):
+        print("units: these jobs need systemd (Linux): not installed")
+        return 1 if want and platform.system() != "Darwin" else rc
+    for name, files in sorted(known.items()):
+        start = next((f for f in files if not f.endswith(".service")), None) or next(iter(files))
+        changed = False
+        if name not in want:
+            here = [f for f in files if os.path.exists(os.path.join(d, f))]
+            if here and not dry:
+                run("systemctl", "--user", "disable", "--now", start)
+            for fn in here:
+                print("units: remove %s" % os.path.join(d, fn))
+                if not dry:
+                    os.unlink(os.path.join(d, fn))
+            continue
+        for fn, path in files.items():
+            p, text = os.path.join(d, fn), unit_for(path, cfg)
+            if os.path.exists(p) and open(p, encoding="utf-8").read() == text:
+                continue
+            changed = True
+            print("units: write %s" % p)
+            if not dry:
+                os.makedirs(d, exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(text)
+        if changed and not dry:
+            run("systemctl", "--user", "daemon-reload")
+            if "[Install]" in unit_for(files[start], cfg):
+                p = run("systemctl", "--user", "enable", "--now", start)
+                if p.returncode:
+                    rc = 1
+                    print("units: %s not started: %s" % (name, p.stderr.strip()[-200:]))
+    print("units: %d enabled (%s)" % (len(want), ", ".join(sorted(want)) or "none"))
+    return rc
+
+
+def apply_shell(cfg, dry):
+    rcfile = os.path.expanduser("~/.zshrc" if platform.system() == "Darwin" else "~/.bashrc")
+    env = os.path.join(PREFIX, "hq", "bin", "shadow", "env.sh")
+    line = '[ -n "${MDAAI_MAIN:-}" ] && [ -f %s ] && . %s\n' % (env, env)
+    try:
+        with open(rcfile, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = ""
+    if line in text:
+        print("shell: OK (%s)" % rcfile)
+        return 0
+    print("shell: add one line to %s: %s" % (rcfile, line.strip()))
+    if not dry:
+        with open(rcfile, "a", encoding="utf-8") as f:
+            f.write(("" if not text or text.endswith("\n") else "\n") + line)
+    return 0
+
+
+def apply_tools(cfg, dry):
+    rc = 0
+    for key, url in cfg["tools"].items():
+        dest = os.path.join(cfg["paths"]["work"], url.rstrip("/").rsplit("/", 1)[-1])
+        if os.path.isdir(os.path.join(dest, ".git")):
+            print("tools: %s present at %s" % (key, dest))
+            continue
+        print("tools: clone %s -> %s" % (url, dest))
+        if not dry:
+            p = run("git", "clone", "--depth", "1", url, dest)
+            if p.returncode:
+                rc = 1
+                print("tools: clone FAILED: %s" % p.stderr.strip()[-200:])
+    return rc | apply_htim(cfg, dry)
+
+
+def apply_htim(cfg, dry):
+    cli = os.path.join(
+        cfg["paths"]["work"],
+        cfg["tools"]["holy_time_is_money"].rstrip("/").rsplit("/", 1)[-1],
+        "packages",
+        "cli",
+    )
+    if not os.path.exists(os.path.join(cli, "dist", "src", "cli.js")):
+        print("tools: build htim in %s (npm ci, npm run build)" % cli)
+        if not dry:
+            if not find_program("npm"):
+                print("tools: npm is not installed (it comes with Node.js or as the package npm)")
+                return 1
+            for step in (["npm", "ci"], ["npm", "run", "build"]):
+                p = subprocess.run(step, cwd=cli, capture_output=True, text=True)
+                if p.returncode:
+                    print(
+                        "tools: %s FAILED: %s"
+                        % (" ".join(step), (p.stderr or p.stdout).strip()[-300:])
+                    )
+                    return 1
+    link = os.path.expanduser("~/.local/bin/htim")
+    if not find_program("htim"):
+        print("tools: link %s" % link)
+        if not dry:
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            if os.path.islink(link):
+                os.unlink(link)
+            os.symlink(os.path.join(root(), "bin", "main-ops", "htim"), link)
+    if not dry and not shutil.which("htim"):
+        print("tools: ~/.local/bin is not on PATH in this shell: open a new terminal, or add it")
+    return 0
+
+
+def apply_main(cfg, dry):
+    if not shutil.which("tmux"):
+        print("main: tmux is not installed or not on PATH")
+        return 1
+    mdaai_root = root()
+    loop_script = os.path.join(mdaai_root, "bin", "main-loop.sh")
+    if not os.path.exists(loop_script):
+        print("main: MISSING bin/main-loop.sh")
+        return 1
+    if not dry and not os.access(loop_script, os.X_OK):
+        os.chmod(loop_script, os.stat(loop_script).st_mode | 0o111)
+    sid = pinned_main_id()
+    has_sess, loop_pid = main_tmux_state()
+    if sid and loop_pid:
+        print("main: OK (pinned session %s running in tmux session main, pid %s)" % (sid, loop_pid))
+        return 0
+    if has_sess and not loop_pid:
+        print(
+            "main: tmux session 'main' already exists without bin/main-loop.sh: "
+            "close or rename it, then run again"
+        )
+        return 1
+    if not find_program("claude"):
+        print(
+            "main: Claude Code (the program claude) is not installed or not on PATH, so nothing was started: "
+            "install it, sign in once, then run this again"
+        )
+        return 1
+    if not sid:
+        if dry:
+            print("main: write state/main/fresh-start.prompt (from bin/state-now.py core)")
+            print("main: start bin/main-loop.sh in tmux session main (window main)")
+            return 0
+        if not os.path.exists(os.path.join(HQ, "state", "main", "version")):
+            apply_state(cfg, False)
+        ver_path = os.path.join(HQ, "state", "main", "version")
+        try:
+            ver = open(ver_path, encoding="utf-8").read().strip()
+        except OSError:
+            ver = ""
+        if not ver or ver == "0":
+            os.makedirs(os.path.dirname(ver_path), exist_ok=True)
+            with open(ver_path, "w", encoding="utf-8") as f:
+                f.write("1\n")
+        fresh = os.path.join(HQ, "state", "main", "fresh-start.prompt")
+        if not os.path.exists(fresh) or os.path.getsize(fresh) == 0:
+            p = subprocess.run(
+                [sys.executable, os.path.join(HQ, "bin", "state-now.py"), "core"],
+                capture_output=True,
+                text=True,
+                cwd=HQ,
+                env=dict(os.environ, MDAAI_ROOT=HQ),
+            )
+            if p.returncode != 0 or not p.stdout.strip():
+                print(
+                    "main: bin/state-now.py core failed: %s"
+                    % (p.stderr.strip()[:200] or "empty output")
+                )
+                return 1
+            prompt = (
+                p.stdout.rstrip()
+                + "\n\nFirst start after setup. Read CLAUDE.md, setup.toml, "
+                + "state/rules/STANDING.md and state/rules/FACTORY.md, then tell the owner "
+                + "that MAIN is up and ready.\n"
+            )
+            with open(fresh, "w", encoding="utf-8") as f:
+                f.write(prompt)
+            print("main: wrote state/main/fresh-start.prompt (%d bytes)" % len(prompt.encode()))
+    elif dry:
+        print("main: restart bin/main-loop.sh in tmux session main (resuming %s)" % sid)
+        return 0
+    env = tmux_env()
+    p = subprocess.run(
+        [
+            "tmux",
+            "new-session",
+            "-d",
+            "-s",
+            "main",
+            "-n",
+            "main",
+            "-x",
+            "200",
+            "-y",
+            "50",
+            "-c",
+            mdaai_root,
+            "env",
+            "MDAAI_ROOT=" + mdaai_root,
+            "MDAAI_TMUX_TMPDIR=" + env["MDAAI_TMUX_TMPDIR"],
+            loop_script,
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if p.returncode != 0 and "duplicate session" not in p.stderr:
+        print(
+            "main: tmux new-session failed: %s" % (p.stderr.strip()[:200] or "rc %d" % p.returncode)
+        )
+        return 1
+    deadline = time.monotonic() + 5.0
+    cur_sid, cur_pid = pinned_main_id(), main_tmux_state()[1]
+    while (not cur_sid or not cur_pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+        cur_sid, cur_pid = pinned_main_id(), main_tmux_state()[1]
+    if not cur_sid or not cur_pid:
+        print(
+            "main: FAILED (session-id=%s, tmux main pid=%s); check state/main/restarts.log"
+            % (cur_sid or "missing", cur_pid or "none")
+        )
+        return 1
+    if sid:
+        print(
+            "main: restarted bin/main-loop.sh in tmux session main (window main, resuming %s, pid %s)"
+            % (cur_sid, cur_pid)
+        )
+    else:
+        print(
+            "main: started bin/main-loop.sh in tmux session main (window main, pinned %s, pid %s)"
+            % (cur_sid, cur_pid)
+        )
+    print("main: open it from any shell with: python3 %s/setup/mdaai-setup attach" % mdaai_root)
+    return 0
+
+
+def queue_host(cfg):
+    q = cfg["queue"]
+    return (
+        q.get("hostname") or platform.node().split(".")[0].lower(),
+        q.get("address") or "127.0.0.1",
+    )
+
+
+def queue_problems(cfg):
+    q, bad, seen = cfg["queue"], [], set()
+    host, addr = queue_host(cfg)
+    machines = q.get("machines", [])
+    for what, a in [("queue.address", addr)] + [
+        ("queue machine %s: address" % m.get("name"), m.get("address"))
+        for m in machines
+        if m.get("name") != "host-main"
+    ]:
+        try:
+            ipaddress.ip_address(a)
+        except ValueError:
+            bad.append("%s = %r is not an address" % (what, a))
+    if not REPO_NAME.fullmatch(host):
+        bad.append("queue.hostname %r is not a host name" % host)
+    for m in machines:
+        name = m.get("name") or ""
+        if not REPO_NAME.fullmatch(name) or name == "no-tool" or name in seen:
+            bad.append("queue machine %r: the name is missing, taken or not allowed" % name)
+        seen.add(name)
+        if not REPO_NAME.fullmatch(m.get("hostname", "x")):
+            bad.append("queue machine %s: hostname is not a host name" % name)
+        n = {k: m.get(k, d) for k, d in QUEUE_NUMBERS.items()}
+        wrong = [k for k, v in n.items() if type(v) is not int or v < 0]
+        if wrong or not n["cpus"] or not n["memory_mb"] or not n["threads_per_core"]:
+            bad.append("queue machine %s: cpus and memory_mb are needed, whole numbers" % name)
+        elif n["cpus"] % n["threads_per_core"]:
+            bad.append("queue machine %s: cpus is no multiple of threads_per_core" % name)
+        elif n["keep_cores"] * n["threads_per_core"] >= n["cpus"] or n["keep_mb"] >= n["memory_mb"]:
+            bad.append("queue machine %s: keep_cores or keep_mb leaves nothing for jobs" % name)
+        if m.get("kind", "ssd") not in QUEUE_KINDS:
+            bad.append("queue machine %s: kind must be one of %s" % (name, ", ".join(QUEUE_KINDS)))
+    if seen - {"host-main"} and addr.startswith("127."):
+        bad.append("queue.address is needed: the other machines call this one back there")
+    for t in q.get("tools", []):
+        if not re.fullmatch(r"[a-z][a-z0-9]*", t):
+            bad.append("queue.tools: %r: only small letters and digits" % t)
+    return bad
+
+
+def queue_files(cfg):
+    q = cfg["queue"]
+    host, addr = queue_host(cfg)
+    hosts, nodes = ["127.0.0.1 localhost", "%s %s" % (addr, host)], []
+    top = {
+        "cpus": 1,
+        "memory_mb": 1000,
+        "disk_jobs": 1,
+    }
+    machines = q.get("machines", [])
+    for m in machines:
+        n = {k: m.get(k, d) for k, d in QUEUE_NUMBERS.items()}
+        main = m["name"] == "host-main"
+        at, own = (addr, host) if main else (m["address"], m.get("hostname") or m["name"])
+        if not main:
+            hosts.append(" ".join(dict.fromkeys([at, own, m["name"]])))
+        size = "CPUs=%d SocketsPerBoard=1 CoresPerSocket=%d ThreadsPerCore=%d" % (
+            n["cpus"],
+            n["cpus"] // n["threads_per_core"],
+            n["threads_per_core"],
+        )
+        size += " CoreSpecCount=%d" % n["keep_cores"] if n["keep_cores"] else ""
+        size += " RealMemory=%d" % n["memory_mb"]
+        size += " MemSpecLimit=%d" % n["keep_mb"] if n["keep_mb"] else ""
+        size += " Gres=disk:%d" % n["disk_jobs"]
+        nodes.append(
+            "NodeName=%s NodeHostname=%s NodeAddr=%s %s Feature=%s State=UNKNOWN"
+            % (m["name"], own, at, size, m.get("kind", "ssd"))
+        )
+        for k in ("cpus", "memory_mb", "disk_jobs"):
+            top[k] = max(top[k], n[k])
+    nodes.append(
+        "NodeName=no-tool NodeAddr=127.0.0.2 CPUs=%d SocketsPerBoard=1 CoresPerSocket=%d ThreadsPerCore=1"
+        " RealMemory=%d Gres=disk:%d Feature=%s State=DOWN"
+        % (
+            top["cpus"],
+            top["cpus"],
+            top["memory_mb"],
+            top["disk_jobs"],
+            ",".join(dict.fromkeys(QUEUE_KINDS + tuple(q.get("tools", [])))),
+        )
+    )
+    names = [m["name"] for m in machines]
+    nodes.append(
+        "PartitionName=heavy Nodes=%s Default=YES State=UP DefMemPerCPU=1000 DefaultTime=02:00:00 MaxTime=UNLIMITED"
+        % ",".join(names + ["no-tool"])
+    )
+    with open(os.path.join(HQ, "ops/slurm/slurm.conf"), encoding="utf-8") as f:
+        text = f.read()
+    for mark, new in (
+        ("@CONTROLLER@", "SlurmctldHost=%s(%s)" % (host, addr)),
+        ("@MACHINES@", "\n".join(nodes)),
+    ):
+        if text.count("\n%s\n" % mark) != 1:
+            sys.exit("mdaai-setup: ops/slurm/slurm.conf has no line %s" % mark)
+        text = text.replace(mark, new)
+    order = ["host-main"] + [x for x in names if x != "host-main"]
+    return {
+        "slurm.conf": text,
+        "hosts": "\n".join(hosts) + "\n",
+        "machines": " ".join(order) + "\n",
+    }
+
+
+def apply_queue(cfg, dry):
+    d, changed = os.path.join(HQ, "state/slurm/conf"), False
+    if not cfg["queue"].get("machines") and not os.path.exists(os.path.join(d, "machines")):
+        print("queue: off (setup.toml has no [[queue.machines]] block)")
+        return 0
+    bad = queue_problems(cfg)
+    for b in bad:
+        print("queue: " + b)
+    if bad:
+        return 1
+    for name, text in queue_files(cfg).items():
+        p = os.path.join(d, name)
+        if os.path.exists(p) and open(p, encoding="utf-8").read() == text:
+            continue
+        changed = True
+        print("queue: write %s" % p)
+        if not dry:
+            os.makedirs(d, exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+    if changed:
+        print("queue: now send it (admin rights on every machine): ops/slurm/slurm-setup install")
+        print("queue: on machines that have the queue already:     ops/slurm/slurm-setup config")
+    else:
+        print("queue: OK")
+    return 0
+
+
+PARTS = {
+    "paths": apply_paths,
+    "state": apply_state,
+    "hooks": apply_hooks,
+    "shell": apply_shell,
+    "timers": apply_timers,
+    "units": apply_units,
+    "queue": apply_queue,
+    "tools": apply_tools,
+    "main": apply_main,
+}
+
+
+def timers_off(cfg):
+    want = list(timers(cfg)[0])
+    if platform.system() == "Darwin":
+        out = run("launchctl", "list").stdout
+        return [n for n in want if "%s.%s" % (LABEL, n) not in out]
+    if not shutil.which("systemctl"):
+        return want
+    return [
+        n
+        for n in want
+        if any(
+            run("systemctl", "--user", ask, "-q", "mdaai-%s.timer" % n).returncode
+            for ask in ("is-active", "is-enabled")
+        )
+    ]
+
+
+def verify(cfg):
+    res, why = {}, {}
+    res["paths"] = all(
+        os.path.realpath(a) == os.path.realpath(b) and os.path.isdir(a) for a, b in links(cfg)
+    )
+    res["hooks"] = apply_claude_hooks(cfg, True) == 0
+    gh_bad = git_hooks_problems(cfg)
+    res["git hooks"] = not gh_bad
+    if gh_bad:
+        why["git hooks"] = "; ".join(gh_bad)
+    off = timers_off(cfg)
+    res["timers"] = not off
+    if off:
+        why["timers"] = "off: %s: run apply timers" % ", ".join(off)
+    elif timers(cfg)[0] and shutil.which("systemctl") and not lingers():
+        res["timers"] = False
+        why["timers"] = "they stop when you log out: sudo loginctl enable-linger " + user_name()
+    units = [n for n in cfg["units"]["enabled"] if n in unit_files()]
+    res["units"] = platform.system() == "Darwin" or all(
+        os.path.exists(os.path.join(timer_dir(), f)) for n in units for f in unit_files()[n]
+    )
+    if "daily-ci" in units:
+        have = ship_rows()
+        lost = [w[0] for w in ship_wanted(cfg) if w[0] not in (have or {})]
+        if have is None or lost:
+            res["units"] = platform.system() == "Darwin"
+            why["units"] = "%s %s: run apply units" % (
+                SHIP_REPOS,
+                "is missing" if have is None else "has no row for " + ", ".join(lost),
+            )
+    htim = find_program("htim")
+    res["time keeping (htim)"] = bool(htim) and run(htim, "--help").returncode == 0
+    if not res["time keeping (htim)"]:
+        why["time keeping (htim)"] = "run: python3 setup/mdaai-setup apply tools"
+    q = os.path.join(HQ, "bin", "q")
+    res["output helper (bin/q)"] = (
+        os.path.exists(q) and "ok" in run(q, "verify", "--", "echo", "ok").stdout
+    )
+    gc = os.path.join(HQ, "bin", "main-ops", "gc")
+    p = run(gc, "--machine", "host-main") if os.path.exists(gc) else None
+    lines = p.stdout.splitlines() if p else []
+    res["cleaner dry run (gc)"] = (
+        bool(p) and p.returncode == 0 and any(x.startswith("RUN ") for x in lines)
+    )
+    why["cleaner dry run (gc)"] = "; ".join(
+        x for x in lines if x.startswith("ERROR" if p and p.returncode else "ALARM")
+    ) or (p.stderr.strip()[-200:] if p else "bin/main-ops/gc is missing")
+    sid = pinned_main_id()
+    _, loop_pid = main_tmux_state()
+    res["main session pin"] = bool(sid)
+    res["main loop (tmux main)"] = bool(loop_pid)
+    res["claude runs in it"] = bool(loop_pid) and claude_runs(loop_pid)
+    for k, ok in res.items():
+        print("%-28s %-5s %s" % (k, "OK" if ok else "FAIL", why.get(k, "")))
+    return 0 if all(res.values()) else 1
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    if argv[0] == "guards" and argv[1:] in ([], ["--live"]):
+        bad = guard_problems()
+        if argv[1:]:
+            cfg, _ = load()
+            bad.extend(git_hooks_problems(cfg))
+            bad.extend("timer mdaai-%s is off: apply timers" % n for n in timers_off(cfg))
+            if not pinned_main_id():
+                bad.append("no MAIN session is pinned (state/main/session-id): apply main")
+            elif not main_tmux_state()[1]:
+                bad.append("the pinned main session does not run in tmux session main: apply main")
+        print("\n".join(bad) or "guards: OK")
+        return 1 if bad else 0
+    cfg, found = load()
+    dry = "--dry-run" in argv
+    args = [a for a in argv if a != "--dry-run"]
+    if args[0] == "show":
+        print(json.dumps(cfg, indent=2))
+        return 0
+    if args[0] == "check":
+        bad = problems(cfg, found)
+        for b in bad:
+            print("check: " + b)
+        print("check: %s" % ("%d thing(s) to fix" % len(bad) if bad else "OK"))
+        return 1 if bad else 0
+    if args[0] == "apply" and len(args) == 2 and (args[1] in PARTS or args[1] == "all"):
+        rc = 0
+        for part in PARTS if args[1] == "all" else [args[1]]:
+            rc |= PARTS[part](cfg, dry)
+        return rc
+    if args == ["attach"]:
+        return attach()
+    if args[0] == "verify":
+        return verify(cfg)
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

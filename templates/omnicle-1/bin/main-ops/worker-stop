@@ -1,0 +1,49 @@
+#!/bin/bash
+# worker-stop: stops a worker and its background jobs by card id, and can record the reason.
+# Run by hand, and by the watchdog for a worker that hangs.
+# Without it, a stopped card can leave jobs running that still use the machine and files.
+set -u
+ID="${1:-}"
+[ -n "$ID" ] || {
+  echo "usage: worker-stop <ID> [--reason TEXT]" >&2; exit 2
+}
+shift
+REASON=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --reason)
+    REASON="${2:-}"; shift 2
+    ;;
+  *)
+    echo "unknown arg $1" >&2; exit 2
+    ;;
+  esac
+done
+ROOT="${MDAAI_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
+units=$(systemctl --user list-units --plain --no-legend --no-pager --state=active,activating,reloading 'mdaai-w-*.service' 'mdaai-bg-*.service' | awk '{print $1}')
+want=()
+allw=$(systemctl --user list-units --all --plain --no-legend --no-pager 'mdaai-w-*.service' | awk '{print $1}')
+while read -r u; do
+  [ -n "$u" ] || continue
+  case "$u" in
+  "mdaai-w-$ID.service") want+=("$u") ;;
+  "mdaai-bg-$ID-"*.service)
+    own=1
+    while read -r w; do
+      l="${w#mdaai-w-}"
+      l="${l%.service}"
+      [ "$l" != "$ID" ] && [[ "$u" == "mdaai-bg-$l-"* ]] && [[ "$l" == "$ID-"* ]] && own=0
+    done <<<"$allw"
+    [ $own = 1 ] && want+=("$u")
+    ;;
+  esac
+done <<<"$units"
+for u in "${want[@]}"; do
+  systemctl --user stop "$u" && echo "stopped $u"
+done
+[ ${#want[@]} -gt 0 ] || echo "no active units for $ID"
+if [ -n "$REASON" ]; then
+  mkdir -p "$ROOT/state/main"
+  printf '%s stopped by MAIN: %s\n' "$ID" "$REASON" >>"$ROOT/state/main/abandoned.txt"
+fi
+exit 0

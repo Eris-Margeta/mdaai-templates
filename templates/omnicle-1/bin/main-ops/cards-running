@@ -1,0 +1,7 @@
+#!/bin/bash
+# cards-running: prints one short line of the cards and jobs that are running now.
+# Run by hand, instead of process searches that can match the searcher itself.
+/opt/mdaai/hq/bin/main-ops/live-work --running-line
+printf 'jobs: '
+pgrep -f jobs-card-bwrap -a | awk '$2 ~ /python/ {print $NF}' | sort | tr '\n' ' '
+echo "(n=$(pgrep -f jobs-card-bwrap -a | awk '$2 ~ /python/' | wc -l))"

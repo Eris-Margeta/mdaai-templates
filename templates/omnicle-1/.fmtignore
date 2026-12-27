@@ -1,0 +1,5 @@
+# The files of the template keep their layout, so that a later version of the template merges without noise.
+# One extended regular expression per line, matched against the path.
+^(bin|ops|setup|state|scripts)/
+^\.claude/
+^[^/]*\.json$

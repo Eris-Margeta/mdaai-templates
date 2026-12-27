@@ -1,6 +1,39 @@
-# Lessons (one tagged line each)
-
-For what a guard cannot refuse. MAIN attaches matching lessons to briefs (`LESSONS: L2 L5`), a few per brief, never all.
-Format: `L<n> [tag,tag] <imperative lesson> (from: MISTAKES M<n>)`
-
-(none yet)
+# LESSONS: one line per risk and what to do about it
+# Form: `- L<n> [tag,tag] the risk -> what to do -> check: the program that holds it, or MISSING`
+# Ids never change. Tags (fixed words): git worktree tests ci bash-script agents toolchain storage cutter landing time paths infra
+# Workers do not read this whole file. The brief names the ids (`LESSONS: L3 L7`) or says `LESSONS: none`; when the brief has neither, `bin/main-ops/lessons-for <brief>` chooses by tag.
+# These are starter lessons. Add your own below; when a lesson repeats, build its check.
+- L1 [ci,agents] a worker that stops before its CI job ends can cause a second CI for the same commit -> a worker leaves its job running and the result is read from that job -> check: `bin/main-ops/bg wait`, `bin/gate/worker-ci-guard.py`
+- L2 [ci,tests,agents] a long job that loops over many test steps without output looks stuck and may be stopped -> give every step its own background job so each end line counts as progress -> check: `bin/main-ops/progress-gate`
+- L3 [ci,landing] a CI per card on top of the CI of the joined branch uses up the heavy slots -> one CI for the joined branch; a card gets its own CI only when it lands alone -> check: `bin/main-ops/land-group`, `bin/main-ops/heavy-lock`
+- L4 [agents] a worker that has finished looks the same as an idle one -> before poking look for a fresh result line and new commits -> check: `bin/main-ops/cards-running`, `bin/main-ops/card-ledger`
+- L5 [paths,agents] relative paths in a brief let a session write into the folder of another repository -> every output path in a brief is absolute and the working folder is checked first -> check: `bin/gate/tree-guard.py`, else MISSING
+- L6 [ci] a CI run that fails without a log, or is stopped, can lose the jobs that had finished -> log every exit code, store each job result when it ends, repeat only the unfinished jobs -> check: `bin/main-ops/ci-local`
+- L7 [tests,ci] tests that need a database fail when they run bare, and the failure looks like a machine problem -> run them through the project's runner with a throwaway database; put the command in the brief -> check: MISSING
+- L8 [agents,time] a command without a live process can keep a session waiting -> watch the process, not the clock; when nothing runs, save the work and report -> check: `bin/main-ops/wait-active`
+- L9 [paths,agents] progress written outside the worktree is not seen, so a working session looks stuck -> keep progress files inside the card's own folder or use a named background job -> check: `bin/main-ops/progress-gate`
+- L10 [tests,landing] review and general CI do not prove that a change compiles on its platform -> a change to platform code needs a real build on that platform before it lands -> check: `bin/main-ops/place-run`, else MISSING
+- L11 [agents,time] a fixed time limit can stop a session that still works -> look for live processes first; save work in progress before any restart -> check: `bin/main-ops/timeout-lint`, `bin/main-ops/worker-stop`
+- L12 [agents] workers can take every slot, so that no helper or checker can start -> one limit for all sessions, with a share kept free for helpers and checkers -> check: MISSING
+- L13 [tests,time] running the whole long suite after every small fix wastes time -> repeat the one failing test with a filter until it passes, then run everything once -> check: `bin/gate/tree-reuse-guard.py`
+- L14 [worktree,git] edits in the main checkout block the landing of other work -> workers edit only in their own worktree -> check: `bin/gate/tree-guard.py`, `bin/main-ops/card-worktree`
+- L15 [bash-script] a shell script that is edited while it runs breaks in the middle, and a replacement can lose its run permission -> write the new file beside it, copy the file mode, rename over the old one -> check: `bin/gate/running-script-guard.py`
+- L16 [git,toolchain] a commit of chosen paths can run the format hook on a temporary index, and its fixes do not reach the real one -> commit through one wrapper that formats first and holds a lock -> check: `bin/main-ops/shared-commit`
+- L17 [tests,toolchain] when a simulator is missing, a test on a different device proves nothing -> stop and name the missing runtime; never test on a stand-in -> check: MISSING
+- L18 [bash-script,tests] a clean-up command at the end of a script can set its exit code and make good runs look failed -> end with the verdict of the tests; clean-up commands may not decide the exit code -> check: MISSING
+- L19 [toolchain,time] a full build for every small screen edit is slow -> edit with hot reload; a full build is for proof and release -> check: `bin/gate/hot-loop-guard.py`, `bin/main-ops/hotbuild_class.py`
+- L20 [time] times typed from memory are wrong -> copy every time stamp from the system clock in the same step -> check: `bin/main-ops/localstamp.py`
+- L21 [cutter,paths] a brief can name files and folders that do not exist on the base branch -> list the tree of the base branch for every path before launch; patterns must match real files -> check: `bin/main-ops/cutgate.py briefcheck`, `bin/main-ops/files_spec.py`
+- L22 [bash-script,storage] after a failed change of folder a relative delete removes files from the wrong place -> test every folder change and mount before a delete; never delete relative to a folder you did not check -> check: `bin/gate/worker-delete-guard.py`
+- L23 [cutter,agents] starting a card again from zero throws away the work it has committed -> give the committed work to a read-only reviewer, then cut a smaller card from the findings -> check: MISSING
+- L24 [git,landing] a push to a production branch can go live, and deleting a remote branch can lose work -> guard production branches; remove a remote branch only after it is archived -> check: `ops/git-hooks`, `bin/main-ops/prune-card-remote`
+- L25 [ci,bash-script] a gate that was changed without running its own tests can refuse every launch -> after any change to a gate run its tests for every lane in the same step, in the real service environment and a fresh checkout, not only in a toy repository -> check: `bin/main-ops/cardgate_lane.py`
+- L26 [cutter] new cards can repeat fixes that are already in, or expect worktrees that nobody makes -> compare against the tip before cutting; the launcher makes the worktree -> check: `bin/main-ops/dupcheck-gate`, `bin/main-ops/launchdup.py`
+- L27 [agents,infra] a loop that calls the most expensive model directly spends without a budget -> scripts reach that model only through the worker launcher with its grant -> check: `bin/main-ops/fablegate.py`
+- L28 [cutter] free text in the FILES line is read as claims and blocks unrelated cards -> FILES holds plain path patterns only; claims end when the card lands -> check: `bin/main-ops/files_spec.py`, `bin/card-lint`
+- L29 [cutter] a duplicate check that is only in the prompt can be passed over -> hold the duplicate check in code, not in the prompt; a card names its issue and what proves the gap -> check: `bin/main-ops/dupcheck-gate`, `bin/main-ops/issue-close-landed`
+- L30 [ci,landing] a CI workflow without an entry in the CI list never runs in the group CI -> land the workflow and its list entry in one group -> check: `bin/main-ops/ci-repo` (parity), else MISSING
+- L31 [cutter,agents] a brief that is overwritten after its card has started no longer describes the work -> take a new id right before writing; never overwrite a file you did not make -> check: `bin/gate/brief-reuse-guard.py`
+- L32 [agents] a usage limit stops all sessions at once and can leave files half edited -> after the limit ends look for half-edited files first, then start the stopped cards again in the worktrees that were kept -> check: MISSING
+- L33 [landing,git] branches that each add a line to the same shared list collide when they land -> do such cards one after another, or give the list a merge rule that joins lines -> check: `bin/main-ops/regmerge.py`, `bin/main-ops/tree-overlap.py`
+- L34 [cutter,tests] a TEST line that is prose, or names a runner the project does not use, makes good work count as failed -> copy a command that runs and look up the runner in the project's scripts first -> check: `bin/main-ops/cutgate.py briefcheck`

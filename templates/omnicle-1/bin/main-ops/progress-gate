@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+# progress-gate: watches running workers for real progress, such as new commits or changed files.
+# With --apply it raises a stall alarm, then saves the work and stops the worker;
+# without it, it only shows a table. Prevents a stuck worker from running for hours.
+"""progress-gate: no worker runs for hours without VERIFIED progress.
+
+VERIFIED PROGRESS (any of), per running worker (mdaai-w-* claude/extlane units, Jobs bwrap cards):
+  - own worktree (run.sh cwd, /opt/mdaai/work/worktrees/<ID>, card/<ID> worktrees of live repos, /opt/mdaai/work/worktrees/<stem> named in
+    the brief): HEAD moved or diff/untracked fingerprint changed since the last sample
+  - shared MDAAI-HQ tree (cwd = MDAAI-HQ): a commit whose message names <ID>, or a dirty file outside state/ whose content names <ID>,
+    or a state/out/*<ID>* report changed
+  - a bg job of the worker (mdaai-bg-<ID>-*) ended DID (inbox bg line)
+  - LONGRUN dispatchers only: card-ledger states / launches / abandoned.txt changed
+NOT progress: log growth, CPU, repro runs. The SAME bg failure (signature, e.g. 'wall' for 'wall 2400s hit') repeated
+REPEAT_FAIL times since the last bg DID = STOP.
+
+Thresholds: state/rules/PROGRESS (CRUNCH row when state/rules/MODE is CRUNCH/URGENT, and ALWAYS for extlane workers).
+Exemption: a line 'LONGRUN: <owner reason> <max min>' in state/workers/<ID>.brief.md -> STOP=max(STOP, max),
+ALARM=max(ALARM, max/2).
+
+  progress-gate              dry run: table '<ID> <lane> <min since progress> <verdict> <evidence>' (state untouched)
+  progress-gate --apply      sample + act: ALARM -> 'STALL <ID> <min> min no verified progress (<evidence>)' (once per
+                             ALARM period); STOP -> WIP commit of the worktree to its card branch ('WIP from <lane>
+                             unverified'), state/workers/<ID>.result 'DIDNT <ID> WHY:STALL ...', stop mdaai-w-<ID> + its
+                             mdaai-bg-<ID>-* units (Jobs: tmux window jobs:<ID>), print 'STALLSTOP <ID> <why>'.
+                             The watchdog turns those lines into inbox rows. State: state/cards/progress.json.
+  progress-gate --status     '<ID> <min> <evidence>' from progress.json (live-work)
+  progress-gate --extlane-backfill   append finished extlane cards missing from state/cards/extlane-outcomes.tsv
+extlane outcomes (owner judges extlane): state/cards/extlane-outcomes.tsv 'id model minutes verified result ended'.
+Stdlib only; never prints secrets. Test hooks: MDAAI_ROOT, PROGRESS_GATE_NOW, PROGRESS_GATE_SYSTEMCTL,
+PROGRESS_GATE_TMUX, PROGRESS_GATE_JOBS_DIR, plus live-work's LIVE_WORK_UNITS / LIVE_WORK_JOBS.
+"""
+
+import argparse
+import collections
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+ROOT = Path(os.environ.get("MDAAI_ROOT") or Path(__file__).resolve().parents[2]).resolve()
+STATE = ROOT / "state"
+NOW = float(os.environ.get("PROGRESS_GATE_NOW") or os.environ.get("LIVE_WORK_NOW") or time.time())
+JOBS_DIR = Path(os.environ.get("PROGRESS_GATE_JOBS_DIR", "/opt/mdaai/work/worktrees"))
+SYSTEMCTL = shlex.split(os.environ.get("PROGRESS_GATE_SYSTEMCTL", "systemctl"))
+TMUX = shlex.split(os.environ.get("PROGRESS_GATE_TMUX", "tmux"))
+PROGRESS = STATE / "cards/progress.json"
+OUTCOMES = STATE / "cards/extlane-outcomes.tsv"
+LOCAL_TZ = ZoneInfo(os.environ.get("TZ") or "UTC")
+CARD_ID = re.compile(r"(?<![\w-])[A-Z][A-Z0-9]*[0-9]{4}-[A-Z0-9][A-Z0-9-]*(?![\w-])")
+LONGRUN = re.compile(r"^\s*[-*]?\s*`?LONGRUN:\s*(\S.*?)\s+(\d+)\s*(?:min)?`?\s*$", re.M)
+BASE_BRANCHES = {"main", "master", "develop", "develop", "production", "prod"}
+ROOT_SKIP = ("state/", "private/", "MAIN.md", "ENTRY", ".wt-")
+INBOX_TAIL = 1_500_000
+MAX_SCAN = 2_000_000
+
+
+GIT_READ_CMDS = {
+    "status",
+    "diff-index",
+    "ls-files",
+    "rev-parse",
+    "log",
+    "show",
+    "cat-file",
+    "symbolic-ref",
+    "worktree",
+}
+
+
+def git(cwd, *args, timeout=20):
+    pre = ["--no-optional-locks"] if args and args[0] in GIT_READ_CMDS else []
+    try:
+        p = subprocess.run(
+            ["git", *pre, "-C", str(cwd), *args],
+            capture_output=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def sha(data):
+    return hashlib.sha1(data if isinstance(data, bytes) else data.encode()).hexdigest()[:16]
+
+
+def mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def read(path, limit=200_000):
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def load_live_work():
+    os.environ.setdefault("MDAAI_ROOT", str(ROOT))
+    path = str(Path(__file__).resolve().parent / "live-work")
+    loader = importlib.machinery.SourceFileLoader("live_work_pg", path)
+    spec = importlib.util.spec_from_loader("live_work_pg", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def thresholds(lane, brief):
+    rows = {}
+    for line in read(STATE / "rules/PROGRESS").splitlines():
+        parts = line.split()
+        if parts and not parts[0].startswith("#"):
+            rows[parts[0]] = {
+                k: int(v) for k, _, v in (p.partition("=") for p in parts[1:]) if v.isdigit()
+            }
+    crunch = rows.get("CRUNCH") or {"ALARM": 30, "STOP": 60, "REPEAT_FAIL": 3}
+    normal = rows.get("NORMAL") or {"ALARM": 60, "STOP": 120, "REPEAT_FAIL": 4}
+    mode = re.search(r"^MODE=(\w+)", read(STATE / "rules/MODE"), re.M)
+    t = dict(
+        crunch if lane == "extlane" or (mode and mode.group(1) in ("CRUNCH", "URGENT")) else normal
+    )
+    t["mode"] = "crunch" if t == crunch else "normal"
+    m = LONGRUN.search(brief)
+    if m:
+        t["ALARM"], t["STOP"] = (
+            max(t["ALARM"], int(m.group(2)) // 2),
+            max(t["STOP"], int(m.group(2))),
+        )
+        t["longrun"] = m.group(1)[:60]
+    return t
+
+
+
+
+def worktree_fp(wt):
+    head = git(wt, "rev-parse", "HEAD")
+    if head is None:
+        return None
+    head = head.decode().strip()
+    status = git(wt, "status", "--porcelain=v1", "-z", "--untracked-files=all") or b""
+    diff = git(wt, "diff-index", "-p", "--binary", "HEAD", timeout=40) or b""
+    newest = float((git(wt, "log", "-1", "--format=%ct") or b"0").decode().strip() or 0)
+    untracked = []
+    for entry in status.split(b"\0"):
+        if len(entry) < 4:
+            continue
+        path = Path(wt) / entry[3:].decode("utf-8", "replace")
+        t = mtime(path)
+        newest = max(newest, t)
+        if entry.startswith(b"??"):
+            try:
+                untracked.append(
+                    f"{entry[3:].decode('utf-8', 'replace')}:{path.stat().st_size}:{int(t)}"
+                )
+            except OSError:
+                pass
+    return sha(head + sha(diff) + "|".join(sorted(untracked))), newest, head
+
+
+ROOT_DIRTY = None
+
+
+def root_dirty():
+    global ROOT_DIRTY
+    if ROOT_DIRTY is None:
+        ROOT_DIRTY = []
+        for entry in (git(ROOT, "status", "--porcelain=v1", "-z") or b"").split(b"\0"):
+            if len(entry) < 4:
+                continue
+            rel = entry[3:].decode("utf-8", "replace")
+            p = ROOT / rel
+            if rel.startswith(ROOT_SKIP) or rel.endswith("/") or not p.is_file():
+                continue
+            try:
+                if p.stat().st_size > MAX_SCAN:
+                    continue
+                ROOT_DIRTY.append((rel, p.read_bytes(), mtime(p)))
+            except OSError:
+                pass
+    return ROOT_DIRTY
+
+
+def shared_fp(ident, start):
+    parts, newest = [], 0.0
+    log = (
+        git(
+            ROOT,
+            "log",
+            f"--since=@{int(start)}",
+            "-F",
+            f"--grep={ident}",
+            "--format=%H %ct",
+            "-n",
+            "50",
+        )
+        or b""
+    )
+    for line in log.decode().splitlines():
+        h, _, ct = line.partition(" ")
+        parts.append("c" + h)
+        newest = max(newest, float(ct or 0))
+    key = ident.encode()
+    for rel, body, t in root_dirty():
+        if key in body:
+            parts.append(f"f{rel}:{sha(body)}")
+            newest = max(newest, t)
+    out = STATE / "out"
+    if out.is_dir():
+        for p in out.glob(f"*{ident}*"):
+            if p.is_file() and not p.name.startswith("bg-"):
+                t = mtime(p)
+                parts.append(f"o{p.name}:{p.stat().st_size}:{int(t)}")
+                newest = max(newest, t)
+    return sha("|".join(sorted(parts))), newest, len(parts)
+
+
+def dispatch_fp():
+    rows = [
+        l.split("\t")[:2]
+        for l in read(STATE / "cards/LEDGER.tsv", 5_000_000).splitlines()
+        if not l.startswith("#")
+    ]
+    states = "|".join(sorted(f"{r[0]}={r[1]}" for r in rows if len(r) == 2))
+    launches = len(list((STATE / "workers").glob("*.run.sh"))) + len(
+        list((STATE / "jobs").glob("*.launch.log"))
+    )
+    return sha(states + f"|{launches}|{mtime(STATE / 'main/abandoned.txt')}")
+
+
+def worktrees_of(ident, cwd, brief, repos):
+    found = []
+    if cwd and Path(cwd).resolve() != ROOT:
+        found.append(Path(cwd))
+    found.append(JOBS_DIR / ident)
+    for stem in set(
+        re.findall(re.escape(str(JOBS_DIR)) + r"/([A-Za-z0-9][A-Za-z0-9_.-]*)", brief)
+    ):
+        found.append(JOBS_DIR / stem)
+    for repo in repos:
+        porcelain = (git(repo, "worktree", "list", "--porcelain") or b"").decode("utf-8", "replace")
+        for block in porcelain.split("\n\n"):
+            m = re.search(r"^worktree (.+)$", block, re.M)
+            if m and re.search(rf"^branch refs/heads/card/{re.escape(ident)}$", block, re.M):
+                found.append(Path(m.group(1)))
+    out, seen = [], set()
+    for p in found:
+        try:
+            r = p.resolve()
+        except OSError:
+            continue
+        if r not in seen and r != ROOT and (r / ".git").exists():
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def fail_sig(msg):
+    m = re.search(r"first_fail=([^\s:]+)", msg)
+    if m:
+        name = ".".join(CARD_ID.sub("", m.group(1)).split(".")[-2:])
+        return "andemu first_fail " + name.lower()[-60:]
+    if re.search(r"\bwall \d+\s*s hit", msg):
+        return "wall"
+    s = CARD_ID.sub("", msg)
+    s = re.sub(r"\b[0-9a-f]{7,40}\b", "#", s)
+    s = re.sub(r"\d+(?:\.\d+)?", "#", s)
+    return re.sub(r"\s+", " ", s).strip().lower()[:60] or "?"
+
+
+def bare_andemu(msg):
+    return (
+        bool(re.match(r"\s*(?:tests [^|]*\| )?ANDEMU-(?:ARTIFACTS|SHOTS)\b", msg))
+        and "first_fail=" not in msg
+    )
+
+
+def fail_counts(events, reset):
+    return collections.Counter(
+        fail_sig(msg)
+        for ts, job, st, msg in events
+        if st == "DIDNT"
+        and ts >= reset
+        and "ci-local: NOTE diff touches" not in msg
+        and not bare_andemu(msg)
+    )
+
+
+def inbox_bg():
+    path = STATE / "inbox/inbox.tsv"
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, path.stat().st_size - INBOX_TAIL))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    out = []
+    for line in data.splitlines():
+        p = line.split("\t")
+        if len(p) < 6 or p[1] != "bg" or not p[4].startswith("rc=") or p[3] not in ("DID", "DIDNT"):
+            continue
+        try:
+            ts = datetime.strptime(p[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=LOCAL_TZ).timestamp()
+        except ValueError:
+            continue
+        out.append((ts, p[2], p[3], p[5]))
+    return out
+
+
+
+
+def run_sh_facts(ident):
+    body = read(STATE / f"workers/{ident}.run.sh")
+    cwd = re.search(r'^cd "([^"]+)"', body, re.M)
+    model = re.search(r'--model "?([^" \n]+)', body)
+    lane = "extlane" if re.search(r"\bextlane -p\b", body) else "claude"
+    return (cwd.group(1) if cwd else ""), (model.group(1) if model else "?"), lane
+
+
+def owned_ids(ident):
+    try:
+        body = (STATE / "workers" / f"{ident}.brief.md").read_text(errors="replace")
+    except OSError:
+        return []
+    out = []
+    for line in body.splitlines():
+        if line.startswith("OWNS"):
+            out += re.findall(
+                r"\b[A-Z][A-Z0-9]*-[A-Za-z0-9_.-]+[A-Za-z0-9]", line.partition(":")[2]
+            )
+    return out[:60]
+
+
+def owner_of(job, workers):
+    try:
+        rec = (STATE / "out" / f"bg-{job}.owner").read_text().strip()
+    except OSError:
+        rec = ""
+    if rec in workers:
+        return rec
+    return max((w for w in workers if job.startswith(w + "-")), key=len, default=None)
+
+
+def sample(lw, old):
+    unit_map = lw.units()
+    workers = {
+        n[len("mdaai-w-") :].removesuffix(".service"): t
+        for n, t in unit_map.items()
+        if n.startswith("mdaai-w-")
+    }
+    bgs = {
+        n[len("mdaai-bg-") :].removesuffix(".service"): t
+        for n, t in unit_map.items()
+        if n.startswith("mdaai-bg-")
+    }
+    for w in list(
+        workers
+    ):
+        mk, rs = STATE / f"workers/{w}.slot", STATE / f"workers/{w}.run.sh"
+        if mk.exists():
+            workers[w] = max(workers[w], mk.stat().st_mtime)
+        elif rs.exists() and "extlane-slot" in rs.read_text(errors="replace"):
+            workers[w] = NOW
+    jobs = {}
+    for c in lw.jobs_ids():
+        if c not in workers:
+            jobs[c] = (
+                mtime(STATE / f"jobs/{c}.launch.log") or (old.get(c) or {}).get("start") or NOW
+            )
+    repos = [Path(p) for p, _ in lw.repos()]
+    events = inbox_bg()
+    allw = set(workers) | set(jobs)
+    recs = {}
+    for ident, start in list(workers.items()) + list(jobs.items()):
+        brief = read(STATE / f"workers/{ident}.brief.md", 100_000)
+        if ident in jobs:
+            cwd, model, lane = str(JOBS_DIR / ident), "jobs", "jobs"
+        else:
+            cwd, model, lane = run_sh_facts(ident)
+        prev = old.get(ident) or {}
+        if abs(prev.get("start", -1) - start) > 120:
+            prev = {}
+        t = thresholds(lane, brief)
+        wts = worktrees_of(ident, cwd, brief, repos)
+        parts, newest, heads = [], 0.0, []
+        for wt in wts:
+            fp = worktree_fp(wt)
+            if fp:
+                parts.append(fp[0])
+                newest = max(newest, fp[1])
+                heads.append(fp[2][:7])
+        shared = not cwd or Path(cwd).resolve() == ROOT
+        nshared = 0
+        if shared:
+            sfp, snew, nshared = shared_fp(ident, start)
+            parts.append(sfp)
+            newest = max(newest, snew)
+        greps = [
+            f"--grep={g}" for g in [ident] + owned_ids(ident)
+        ]
+        for repo in repos:
+            for line in (
+                (
+                    git(
+                        repo,
+                        "log",
+                        "--all",
+                        f"--since=@{int(start)}",
+                        "-F",
+                        *greps,
+                        "--format=%H %ct",
+                        "-n",
+                        "50",
+                    )
+                    or b""
+                )
+                .decode()
+                .splitlines()
+            ):
+                h, _, ct = line.partition(" ")
+                parts.append("r" + h)
+                newest = max(newest, float(ct or 0))
+                nshared += 1
+        if "longrun" in t:
+            parts.append(dispatch_fp())
+        fp = sha("|".join(parts))
+        own = [
+            str(Path(x).resolve())
+            for x in ([cwd] if cwd and Path(cwd).resolve() != ROOT else [])
+            + [str(JOBS_DIR / ident)]
+        ]
+        rec = {
+            "start": start,
+            "lane": lane,
+            "model": model,
+            "fp": fp,
+            "worktrees": [str(w) for w in wts],
+            "own_wts": own,
+            "shared": shared,
+            "alarmed": prev.get("alarmed", 0),
+            "verified": prev.get("verified", False),
+            "mode": t["mode"],
+            "ALARM": t["ALARM"],
+            "STOP": t["STOP"],
+            "REPEAT_FAIL": t["REPEAT_FAIL"],
+        }
+        if "longrun" in t:
+            rec["longrun"] = t["longrun"]
+        if (
+            not prev
+        ):
+            if newest > start and (wts or nshared):
+                rec["last"], rec["evidence"], rec["verified"] = (
+                    min(newest, NOW),
+                    "worktree/commit change (first sample)",
+                    True,
+                )
+            else:
+                rec["last"], rec["evidence"] = start, "none since start"
+        elif prev.get("fp") != fp:
+            rec["last"], rec["verified"] = NOW, True
+            rec["evidence"] = (
+                "commit " + ",".join(heads)
+                if heads and heads != prev.get("heads")
+                else "diff/files changed"
+            )
+        else:
+            rec["last"], rec["evidence"] = prev["last"], prev.get("evidence", "?")
+        rec["heads"] = heads
+        mine = [e for e in events if e[0] >= start - 60 and owner_of(e[1], allw) == ident]
+        last_did = start
+        for ts, job, st, msg in mine:
+            if st == "DID":
+                last_did = max(last_did, ts)
+                if ts > rec["last"]:
+                    rec["last"], rec["evidence"], rec["verified"] = ts, f"bg {job} DID", True
+        reset = max(last_did, (rec["last"] - 30) if rec.get("verified") else 0)
+        fails = fail_counts(mine, reset)
+        rec["fails"] = dict(fails.most_common(3))
+        rec["bg"] = sorted(j for j in bgs if owner_of(j, allw) == ident)
+        for job in rec["bg"]:
+            try:
+                with open(STATE / "out" / f"bg-{job}.log", "rb") as f:
+                    f.seek(max(0, f.seek(0, 2) - 400))
+                    tail = f.read().decode("utf-8", "replace")
+            except OSError:
+                tail = ""
+            last_line = tail.strip().splitlines()[-1] if tail.strip() else ""
+            if re.search(
+                r"waiting for /tmp/verify-e2e-|^WAIT ci-local |^WAIT host-", last_line
+            ):
+                rec["last"], rec["evidence"] = NOW, f"QUEUED {job} (shared queue, paused)"
+                break
+            if re.search(r"GOT lock .*\(running", last_line):
+                try:
+                    started = (STATE / "out" / f"bg-{job}.log").stat().st_mtime
+                except OSError:
+                    started = 0
+                if NOW - started < 120 * 60:
+                    rec["last"], rec["evidence"] = (
+                        NOW,
+                        f"RUNNING {job} (long single step, {int((NOW - started) / 60)} min)",
+                    )
+                    break
+        else:
+            cpu_prev = prev.get("bgcpu") or {}
+            for job in rec["bg"]:
+                cpu = lw.CPU.get(f"mdaai-bg-{job}.service")
+                started = float(bgs.get(job) or NOW)
+                why = ""
+                if cpu is not None and job in cpu_prev and cpu - cpu_prev[job] >= 1e9:
+                    why = f"cpu +{(cpu - cpu_prev[job]) / 1e9:.0f}s"
+                elif NOW - mtime(STATE / "out" / f"bg-{job}.log") < 600:
+                    why = "log written"
+                elif NOW - mtime(STATE / "out" / f"bg-{job}.alive") < 600:
+                    why = "alive"
+                elif NOW - mtime(STATE / "out" / f"bg-{job}.qwait") < 300:
+                    why = "queued"
+                if why and NOW - started < 120 * 60:
+                    rec["last"], rec["evidence"] = (
+                        NOW,
+                        f"WORKING {job} ({why}, {int((NOW - started) / 60)} min)",
+                    )
+                    break
+        rec["bgcpu"] = {
+            j: lw.CPU[f"mdaai-bg-{j}.service"]
+            for j in rec["bg"]
+            if f"mdaai-bg-{j}.service" in lw.CPU
+        }
+        res = STATE / f"workers/{ident}.result"
+        rec["done"] = mtime(res) >= start and res.stat().st_size > 0 if res.exists() else False
+        recs[ident] = rec
+    orphans = {j: s for j, s in bgs.items() if owner_of(j, allw) is None}
+    return recs, orphans
+
+
+def verdict(rec):
+    mins = (NOW - rec["last"]) / 60
+    if rec.get("done"):
+        return "DONE", mins, ""
+    sig, n = max(rec["fails"].items(), key=lambda kv: kv[1], default=("", 0))
+    if n >= rec["REPEAT_FAIL"]:
+        return "STOP", mins, f"REPEAT_FAIL '{sig}' x{n}"
+    if mins >= rec["STOP"]:
+        return "STOP", mins, f"{int(mins)} min >= STOP {rec['STOP']}"
+    if mins >= rec["ALARM"]:
+        return "ALARM", mins, f"{int(mins)} min >= ALARM {rec['ALARM']}"
+    return "OK", mins, ""
+
+
+
+
+def wip_commit(wt, ident, lane):
+    st = git(wt, "status", "--porcelain")
+    if st is None:
+        return f"{wt.name}:not-git"
+    if not st.strip():
+        return f"{wt.name}:clean"
+    branch = (git(wt, "symbolic-ref", "--short", "-q", "HEAD") or b"").decode().strip()
+    if branch in BASE_BRANCHES:
+        patch = STATE / f"workers/{ident}.wip.patch"
+        patch.write_bytes(
+            (git(wt, "diff-index", "-p", "--binary", "HEAD", timeout=60) or b"")
+            + b"\n# untracked:\n"
+            + (git(wt, "ls-files", "--others", "--exclude-standard") or b"")
+        )
+        return f"{wt.name}:patch(base {branch}) {patch.relative_to(ROOT)}"
+    if not branch:
+        branch = f"card/{ident}-wip"
+        n = 2
+        while git(wt, "rev-parse", "-q", "--verify", f"refs/heads/{branch}") is not None:
+            branch = f"card/{ident}-wip{n}"
+            n += 1
+        if git(wt, "switch", "-q", "-c", branch) is None:
+            return f"{wt.name}:switch-failed"
+    if git(wt, "add", "-A", timeout=120) is None:
+        return f"{wt.name}:add-failed"
+    if (
+        git(
+            wt,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            f"WIP {ident} saved at stop",
+            timeout=120,
+        )
+        is None
+    ):
+        return f"{wt.name}:commit-failed"
+    head = (git(wt, "rev-parse", "--short", "HEAD") or b"?").decode().strip()
+    return f"{wt.name}:{branch}@{head}"
+
+
+def shared_wip(ident):
+    rels = [rel for rel, body, _ in root_dirty() if ident.encode() in body]
+    if not rels:
+        return "shared:none"
+    patch = STATE / f"workers/{ident}.wip.patch"
+    patch.write_bytes(
+        (git(ROOT, "diff-index", "-p", "--binary", "HEAD", "--", *rels, timeout=60) or b"")
+        + ("\n# untracked/other files naming the id:\n" + "\n".join(rels) + "\n").encode()
+    )
+    return f"shared:patch {patch.relative_to(ROOT)} ({len(rels)} files stay in the tree)"
+
+
+def live_owner(wt, ident, others):
+    r = str(Path(wt).resolve())
+    return next(
+        (
+            o
+            for o, orec in sorted((others or {}).items())
+            if o != ident and not orec.get("stopped") and r in orec.get("own_wts", [])
+        ),
+        "",
+    )
+
+
+def term_landers(units, wait=None):
+    wait = int(os.environ.get("PROGRESS_GATE_LANDER_WAIT", "90")) if wait is None else wait
+    root = Path(os.environ.get("PROGRESS_GATE_CGROUP_ROOT", "/sys/fs/cgroup"))
+    pids = []
+    for u in units:
+        try:
+            cg = subprocess.run(
+                [*SYSTEMCTL, "--user", "show", "-p", "ControlGroup", "--value", u],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            ).stdout.strip()
+            if not cg:
+                continue
+            for p in (root / cg.lstrip("/") / "cgroup.procs").read_text().split():
+                if "examplelib_land.py" in Path(f"/proc/{p}/cmdline").read_bytes().decode(
+                    errors="replace"
+                ):
+                    pids.append(int(p))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    for p in pids:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.time() + wait
+    while pids and time.time() < end:
+        pids = [
+            p
+            for p in pids
+            if Path(f"/proc/{p}").exists()
+            and Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[-1].split()[:1] != ["Z"]
+        ]
+        if pids:
+            time.sleep(1)
+    return pids
+
+
+def bg_growing(job, minutes=10):
+    for suf in ("log", "qwait", "alive"):
+        try:
+            if NOW - (STATE / "out" / f"bg-{job}.{suf}").stat().st_mtime < minutes * 60:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def bg_alive_fresh(job, minutes=10):
+    m = mtime(STATE / "out" / f"bg-{job}.alive")
+    return m > 0 and NOW - m < minutes * 60
+
+
+def bg_autoland_owned(job):
+    for l in read(STATE / "cards/LEDGER.tsv", 5_000_000).splitlines():
+        p = l.split("\t")
+        if len(p) > 6 and p[4].startswith("autoland:") and f"mdaai-bg-{job}" in p[6].split():
+            return True
+    return False
+
+
+def bg_has_worker_card(job):
+    own = read(STATE / f"out/bg-{job}.owner").strip()
+    if own == "MAIN":
+        return False
+    if own and (STATE / "workers" / f"{own}.brief.md").is_file():
+        return True
+    cand = job
+    while cand:
+        if (STATE / "workers" / f"{cand}.brief.md").is_file():
+            return True
+        m = re.match(r"^(.+)[-_.]", cand)
+        cand = m.group(1) if m else ""
+    return False
+
+
+def stop_worker(ident, rec, why, others=None):
+    wip = []
+    for w in rec["worktrees"]:
+        lo = live_owner(w, ident, others)
+        wip.append(
+            f"{Path(w).name}:shared-live:{lo}" if lo else wip_commit(Path(w), ident, rec["lane"])
+        )
+    if rec["shared"]:
+        wip.append(shared_wip(ident))
+    mins = int((NOW - rec["last"]) / 60)
+    line = (
+        f"DIDNT {ident} WHY:STALL {mins} min no verified progress (last: {rec['evidence']}); {why}; "
+        f"lane={rec['lane']} wip={' '.join(wip) or 'none'}"
+    )[:600]
+    res = STATE / f"workers/{ident}.result"
+    res.write_text(line + "\n")
+    if rec["lane"] == "jobs":
+        subprocess.run(
+            [*TMUX, "kill-window", "-t", f"jobs:={ident}"], capture_output=True, timeout=20
+        )
+    else:
+        keep = [j for j in rec.get("bg", []) if bg_growing(j)]
+        for j in keep:
+            with open(STATE / "inbox/inbox.tsv", "a") as f:
+                f.write(
+                    f"{datetime.fromtimestamp(NOW, LOCAL_TZ).strftime('%Y-%m-%d %H:%M:%S')}\tworkers\t{j}\tBGKEPT\tWHY:GROWING\t"
+                    f"worker {ident} STALL-stopped; bg log still growing, kept running (salvage), MAIN owns it now\tstate/out/bg-{j}.log\n"
+                )
+        units = [f"mdaai-w-{ident}.service"] + [
+            f"mdaai-bg-{j}.service" for j in rec.get("bg", []) if j not in keep
+        ]
+        term_landers(units)
+        subprocess.run([*SYSTEMCTL, "--user", "stop", *units], capture_output=True, timeout=120)
+    if (
+        read(res).strip() != line
+    ):
+        res.write_text(line + "\n")
+    return wip
+
+
+def outcome_row(ident, rec, verified, result):
+    OUTCOMES.parent.mkdir(parents=True, exist_ok=True)
+    have = read(OUTCOMES, 5_000_000)
+    if not have:
+        have = "id\tmodel\tminutes\tverified\tresult\tended\n"
+        OUTCOMES.write_text(have)
+    if any(l.split("\t")[0] == ident for l in have.splitlines()):
+        return
+    end = datetime.fromtimestamp(NOW, LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+    with open(OUTCOMES, "a") as f:
+        f.write(
+            f"{ident}\t{rec.get('model', '?')}\t{int((NOW - rec['start']) / 60)}\t{'yes' if verified else 'no'}\t"
+            f"{result[:100].replace(chr(9), ' ')}\t{end}\n"
+        )
+
+
+def extlane_backfill():
+    ledger = {}
+    for l in read(STATE / "cards/LEDGER.tsv", 5_000_000).splitlines():
+        p = l.split("\t")
+        if len(p) > 1:
+            ledger[p[0]] = p[1]
+    n = 0
+    for run in sorted((STATE / "workers").glob("*.run.sh")):
+        ident = run.name[: -len(".run.sh")]
+        cwd, model, lane = run_sh_facts(ident)
+        res = STATE / f"workers/{ident}.result"
+        if lane != "extlane" or not res.is_file():
+            continue
+        text = read(res).strip()
+        ok = text.startswith("DID ") and ledger.get(ident) in ("LANDED", "DID-UNLANDED", "DONE")
+        global NOW
+        saved, NOW = NOW, mtime(res)
+        before = read(OUTCOMES, 5_000_000)
+        outcome_row(ident, {"model": model, "start": mtime(run)}, ok, text)
+        NOW = saved
+        n += read(OUTCOMES, 5_000_000) != before
+    print(f"extlane-backfill: {n} row(s) added -> {OUTCOMES.relative_to(ROOT)}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--apply", action="store_true")
+    g.add_argument("--status", action="store_true")
+    g.add_argument("--extlane-backfill", action="store_true")
+    a = ap.parse_args()
+    if a.extlane_backfill:
+        extlane_backfill()
+        return 0
+    try:
+        old = json.loads(PROGRESS.read_text()).get("workers", {})
+    except (OSError, ValueError):
+        old = {}
+    if a.status:
+        for ident, rec in sorted(old.items()):
+            print(f"{ident} {int((NOW - rec['last']) / 60)} {rec.get('evidence', '?')}")
+        return 0
+    lw = load_live_work()
+    recs, orphans = sample(lw, old)
+    lines = []
+    for ident, rec in sorted(recs.items()):
+        v, mins, why = verdict(rec)
+        rec["verdict"] = v
+        if not a.apply:
+            print(
+                f"{ident} {rec['lane']} {int(mins)}m {v} {why or '-'} | last: {rec['evidence']} | fails={rec['fails']} "
+                f"wt={len(rec['worktrees'])}{' shared' if rec['shared'] else ''} {rec['mode']}"
+                f"{' LONGRUN' if 'longrun' in rec else ''}"
+            )
+            continue
+        if v == "STOP":
+            wip = stop_worker(ident, rec, why, recs)
+            rec["stopped"] = NOW
+            lines.append(
+                f"STALLSTOP {ident} {int(mins)} min {why} (last: {rec['evidence']}) wip={' '.join(wip)}"
+            )
+            if rec["lane"] == "extlane":
+                outcome_row(ident, rec, False, read(STATE / f"workers/{ident}.result").strip())
+        elif v == "ALARM" and NOW - rec.get("alarmed", 0) >= rec["ALARM"] * 60:
+            rec["alarmed"] = NOW
+            lines.append(f"STALL {ident} {int(mins)} min no verified progress ({rec['evidence']})")
+    for job, start in sorted(orphans.items()):
+        mins = (NOW - start) / 60
+        prev = old.get("bg." + job) or {}
+        t = thresholds("bg", "")
+        skip_stall = bg_alive_fresh(job) or bg_autoland_owned(job) or not bg_has_worker_card(job)
+        if not a.apply:
+            if skip_stall:
+                continue
+            print(
+                f"bg.{job} bg {int(mins)}m {'ALARM' if mins >= t['STOP'] else 'OK'} (owner not running; alarm only)"
+            )
+            continue
+        rec = {
+            "start": start,
+            "last": start,
+            "lane": "bg",
+            "evidence": "running, owner worker not running",
+            "alarmed": prev.get("alarmed", 0),
+        }
+        own = read(STATE / f"out/bg-{job}.owner").strip()
+        if own and re.search(r"(^|[-_])(ci\d*|cilocal)([-_]|\d|$)", job, re.I):
+            res = read(STATE / f"workers/{own}.result").strip().splitlines()
+            if res and re.match(rf"(DID|DIDNT) {re.escape(own)}\b", res[-1]):
+                subprocess.run(
+                    ["systemctl", "--user", "stop", f"mdaai-bg-{job}"],
+                    capture_output=True,
+                    timeout=60,
+                )
+                lines.append(
+                    f"ORPHANSTOP bg.{job} stopped: owner {own} finished ({res[-1][:60]})"
+                )
+                continue
+        if skip_stall:
+            continue
+        if mins >= t["STOP"] and NOW - rec["alarmed"] >= max(t["ALARM"] * 60, 86400):
+            rec["alarmed"] = NOW
+            lines.append(
+                f"STALL bg.{job} {int(mins)} min running, owner worker not running (alarm only)"
+            )
+        recs["bg." + job] = rec
+    if not a.apply:
+        return 0
+    for ident, rec in old.items():
+        if ident not in recs and rec.get("lane") == "extlane" and not rec.get("stopped"):
+            res = read(STATE / f"workers/{ident}.result").strip()
+            if res:
+                outcome_row(ident, rec, res.startswith("DID ") and rec.get("verified", False), res)
+    PROGRESS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PROGRESS.with_suffix(".tmp")
+    tmp.write_text(
+        json.dumps(
+            {"updated": NOW, "workers": {k: v for k, v in recs.items() if not v.get("stopped")}},
+            indent=1,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    os.replace(tmp, PROGRESS)
+    for line in lines:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

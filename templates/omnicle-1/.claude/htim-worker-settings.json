@@ -1,0 +1,112 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/opt/mdaai/hq/.claude/hooks/holy-time-is-money.mjs\" post-tool-use",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/opt/mdaai/hq/.claude/hooks/holy-time-is-money.mjs\" pre-tool-use",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f /opt/mdaai/hq/bin/gate/issue-repo-guard.py ] || exit 0; exec python3 -I /opt/mdaai/hq/bin/gate/issue-repo-guard.py"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f /opt/mdaai/hq/bin/gate/worker-ci-guard.py ] || exit 0; exec python3 -I /opt/mdaai/hq/bin/gate/worker-ci-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f /opt/mdaai/hq/bin/gate/brief-reuse-guard.py ] || exit 0; exec python3 -I /opt/mdaai/hq/bin/gate/brief-reuse-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f /opt/mdaai/hq/bin/main-ops/place-run ] || exit 0; exec python3 -I /opt/mdaai/hq/bin/main-ops/place-run hook"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/opt/mdaai/hq/.claude/hooks/holy-time-is-money.mjs\" user-prompt-submit",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/opt/mdaai/hq/.claude/hooks/holy-time-is-money.mjs\" post-tool-use-failure",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"/opt/mdaai/hq/.claude/hooks/holy-time-is-money.mjs\" session-start",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/mdaai/hq/bin/gate/worker-stop-guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# owner-order: stores an order from the owner word for word in a new file and adds it to the index.
+# Run by hand with a short name, with the text on standard input.
+# Without it, orders are later rebuilt from memory and drift from what was said.
+_g=$(readlink -f "$0") && . "${_g%/*}/lib/argguard.sh" && argguard '1' "$@" || exit 2
+set -euo pipefail
+slug=${1:?usage: owner-order <slug> < verbatim}
+[[ $slug =~ ^[a-z0-9][a-z0-9-]*$ ]] || {
+  echo "slug: lowercase a-z0-9-" >&2; exit 2
+}
+ROOT=${MDAAI_ROOT:-$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)}
+export TZ=${TZ:-UTC}
+at=${OO_NOW:+@$OO_NOW}
+at=${at:-now}
+fn=$(date -d "$at" +%Y%m%d-%H%M)
+d=$(date -d "$at" +%d.%m)
+hm=$(date -d "$at" +%H:%M)
+idx=$(date -d "$at" '+%Y%m%d %H%M')
+f=$ROOT/private/orders/$fn-$slug.md
+[ -e "$f" ] && {
+  echo "exists: $f" >&2; exit 1
+}
+{
+  echo "# Owner $d $hm (verbatim)"
+  echo
+  cat
+} >"$f"
+line="- $idx ${KIND:-order} $fn-$slug.md | ${SUMMARY:-$slug}"
+python3 - "$ROOT/private/orders/INDEX.md" "$line" <<'PY'
+import sys
+p,l=sys.argv[1:]
+t=open(p).read().split('\n')
+i=next((k for k,x in enumerate(t) if x.startswith('- ')),len(t))
+t.insert(i,l); open(p,'w').write('\n'.join(t))
+PY
+echo "$f"

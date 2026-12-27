@@ -1,0 +1,11 @@
+# Install: bin/main-ops install path of the other mdaai-*.service units (replace @ROOT@), then
+#   systemctl --user daemon-reload && systemctl --user enable --now mdaai-tools-list.timer
+[Unit]
+Description=MDAAI-HQ tools-list: the daily look whether a tool, timer, hook or guard was forgotten
+
+[Service]
+Type=oneshot
+Environment=TZ=${TZ:-UTC}
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/bin/main-ops/tools-list daily
+Nice=10

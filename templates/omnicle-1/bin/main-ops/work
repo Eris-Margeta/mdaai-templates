@@ -1,0 +1,1691 @@
+#!/usr/bin/env python3
+# work: stops, parks or starts all work of one project and leaves nothing behind.
+# Run by hand: work stop|park|start <project>|all --order <order file>, or work status.
+# The projects stand in state/rules/WORK-STATE.tsv.
+# Nothing is deleted before its commit is in the base or on the remote; what is kept is named.
+# Without it, stopped work leaves folders, branches and workers behind.
+"""work: stop, park or start all work of a project, and leave nothing behind.
+
+  work stop  <project>|all --order <order file> [--limit MIN] [--merge-limit MIN] [--plan]
+  work park  <project>|all --order <order file> --reason TEXT [--limit MIN] [--merge-limit MIN] [--plan]
+  work start <project>|all --order <order file> [--plan]
+  work status                 the table state/rules/WORK-STATE.tsv
+  work gate <repo or folder>  exit 0 = work may start there, 75 + one line WHY:STOPPED = its project is stopped or parked
+  work doctor                 what a stopped or parked project still has two hours later (enforce-doctor w1); exit 1 = something
+
+stop (short): the state is written first, so nothing new starts (feed and claude-worker.sh read it; judges may still start).
+  1 workers    may finish within --limit (10) minutes, then bin/main-ops/worker-stop ends them (without a reason: the card is
+               not abandoned)
+  2 commit     open changes are committed in their own folder; the hooks of the repo run; a commit they refuse = folder kept
+  3 merge      finished cards go through autoland as always (check, judge, landing); this tool merges nothing. It waits at most
+               --merge-limit (90) minutes; a card still on its way is named, exit 75: run the same command again
+  4 push       the base goes up by the project's push road (column `push`: git | cmd:<command> | none:<why>), never forced
+  5 clean up   a branch whose tip is an ancestor of the base is deleted with its folder, here, on GitHub and on the machines of
+               the HOST lines of MACHINES.md and the Macs. An unfinished branch is pushed under its own name, gets one line why
+               and a line in state/main/AUTOLAND-HOLD-CARDS, and loses its folder
+               One that another unfinished branch contains goes too, with its line in the journal. A folder in the middle of a
+               rebase, merge, cherry-pick or revert, or with a secret or data file only there, stays and is named
+park (long): as stop; then the unfinished branches of a repo become one ref refs/archive/<project> (its commit holds INDEX.tsv
+  and has every tip as a parent), and the waiting feeder rows, the timers and the helpers (column `units`) are switched off.
+start: puts back what the journal says was taken: units, feeder rows, holds, branches, folders. The state is written last.
+  Workers are not started again: each one that was ended is named. Merged work stays gone.
+
+Safe: P1 nothing is deleted before its commit is an ancestor of the base, or is on the remote by sha (asked again right before).
+  Same content under other commits is not a proof. P2 in doubt it is kept and named (KEPT line). P3 state/work/DELETED.tsv has
+  time, project, place, kind, name, sha, proof BEFORE each deletion: `git branch <name> <sha>` makes it again. A remote branch
+  goes only when its tip is in the REMOTE base or in the archive ref there. P4 nothing here deploys; units not listed in the
+  column `units` are named, never switched.
+Broken off anywhere: run the same command again. What was taken is in state/work/<project>.json, written before it is taken.
+Kept on purpose: a line of state/rules/WT-KEEP (`<branch | host:path> <sha prefix> <reason>`).
+Exit: 0 nothing left | 3 done, but something is kept and named | 75 a card or a machine is still open, run it again | 2 refused.
+Tests: WORK_ROOT, WORK_SSH (program: <host>, script on stdin), WORK_MACS, WORK_LEFTOVERS, WORK_POLL, WORK_NOW, WORK_DIE_AFTER."""
+
+import base64
+import fcntl
+import fnmatch
+import functools
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+os.environ.setdefault("TZ", "UTC")
+time.tzset()
+
+HEAD = ["project", "state", "since", "order", "reason", "repos", "push", "units"]
+STATES = ("running", "stopped", "parked")
+OTHER = "other"
+CARD = re.compile(r"[A-Z]\d{4}-[A-Z0-9][A-Za-z0-9-]*")
+PROTECTED = re.compile(
+    r"(main|master|develop|gh-pages|production|prod|HEAD|release/.*|archive/.*)$"
+)
+MOVING = {"new", "after-fix", "merge", "ci", "ci-wait", "ci-queue", "ci-batch", "infra-wait"}
+MOVING |= {"judge", "judge-wait", "verdict", "fix-wait", "land"}
+DAY = 86400
+GRACE = 2 * 3600
+ME = []
+SECRETISH = re.compile(r"(^|/)(\.env[^/]*|[^/]+\.(p8|p12|pem|key|jks|keystore|sqlite3?|db|dump))$")
+CACHES = {"node_modules", "target", ".build", "DerivedData", ".venv", "vendor", "_cache", "dist"}
+
+
+
+
+class Project:
+    def __init__(self, cells):
+        for k, v in zip(HEAD, cells):
+            setattr(self, k, v)
+        self.repos = [tuple(x.split(":")) for x in cells[5].split() if x != "-"]
+        self.units = [x for x in cells[7].split() if x != "-"]
+
+    def line(self):
+        repos = " ".join(":".join(r) for r in self.repos) or "-"
+        cells = [self.project, self.state, self.since, self.order, self.reason, repos]
+        return "\t".join([*cells, self.push, " ".join(self.units) or "-"])
+
+    def why(self):
+        return "WHY:STOPPED project %s is %s since %s (order %s): bin/main-ops/work start %s" % (
+            self.project,
+            self.state,
+            self.since,
+            self.order,
+            self.project,
+        )
+
+
+def table(root):
+    path = Path(root) / "state/rules/WORK-STATE.tsv"
+    try:
+        lines = path.read_text().splitlines()
+    except FileNotFoundError:
+        return {}
+    out, seen = {}, False
+    for n, line in enumerate(lines, 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        cells = line.split("\t")
+        if not seen:
+            if cells != HEAD:
+                raise ValueError("WORK-STATE.tsv line %d: wrong header" % n)
+            seen = True
+            continue
+        bad = len(cells) != len(HEAD) or cells[1] not in STATES or cells[0] in out
+        if bad or any(x != "-" and len(x.split(":")) != 3 for x in cells[5].split()):
+            raise ValueError("WORK-STATE.tsv line %d cannot be read" % n)
+        out[cells[0]] = Project(cells)
+    if not seen:
+        raise ValueError("WORK-STATE.tsv has no header")
+    return out
+
+
+def main_repo(path):
+    r = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+    )
+    d = r.stdout.strip()
+    return d[:-5] if r.returncode == 0 and d.endswith("/.git") else os.path.realpath(str(path))
+
+
+def project_of(tab, path):
+    if path and path != "-":
+        known = {os.path.realpath(r[0]): p for p in tab.values() for r in p.repos}
+        real = main_repo(path) if os.path.exists(path) else os.path.realpath(path)
+        while real != "/":
+            if real in known:
+                return known[real]
+            real = os.path.dirname(real)
+    return tab.get(OTHER)
+
+
+def stopped(tab, path):
+    p = project_of(tab, path)
+    return p.why() if p and p.state != "running" else ""
+
+
+
+
+class Run:
+    def __init__(self, root, plan):
+        self.root, self.plan = Path(root), plan
+        self.dir = self.root / "state/work"
+        self.kept, self.open, self.steps = [], [], 0
+        self.die = int(os.environ.get("WORK_DIE_AFTER") or 0)
+        keep = self.read("state/rules/WT-KEEP").splitlines()
+        self.keep = {}
+        for k in (x.split(None, 2) for x in keep if x[:1] != "#"):
+            if len(k) > 2:
+                self.keep[k[0]] = (self.keep.get(k[0], ((),))[0] + (k[1],),)
+
+    def read(self, rel):
+        try:
+            return (self.root / rel).read_text(errors="replace")
+        except OSError:
+            return ""
+
+    def now(self):
+        return float(os.environ.get("WORK_NOW") or time.time())
+
+    def stamp(self):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(self.now()))
+
+    def say(self, *a):
+        print(*a, flush=True)
+
+    def act(self, text):
+        self.say(("PLAN " if self.plan else "DO   ") + text)
+        if self.plan:
+            return False
+        self.steps += 1
+        if self.die and self.steps >= self.die:
+            sys.stdout.flush()
+            os._exit(99)
+        return True
+
+    def keeps(self, p, what, why):
+        line = "KEPT %s %s: %s" % (p.project, what, " ".join(why.split())[:200])
+        if line not in self.kept:
+            self.kept.append(line)
+            self.say(line)
+
+    def opens(self, p, what):
+        line = "OPEN %s %s" % (p.project, what)
+        if line not in self.open:
+            self.open.append(line)
+            self.say(line)
+
+    def put(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(".%s.%d" % (path.name, os.getpid()))
+        tmp.write_text(text)
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+
+    def deleted(self, p, place, kind, name, sha, proof):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with open(self.dir / "DELETED.tsv", "a") as f:
+            f.write("\t".join([self.stamp(), p.project, place, kind, name, sha, proof]) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def journal(self, p):
+        try:
+            j = json.loads((self.dir / (p.project + ".json")).read_text())
+        except FileNotFoundError:
+            j = {}
+        for k, v in (("workers", {}), ("branches", {}), ("units", {}), ("feed", {}), ("holds", [])):
+            j.setdefault(k, v)
+        return j
+
+    def save(self, p, j):
+        if not self.plan:
+            self.put(self.dir / (p.project + ".json"), json.dumps(j, indent=1, sort_keys=True))
+
+    def set_state(self, p, state, order, reason):
+        path = self.root / "state/rules/WORK-STATE.tsv"
+        p.state, p.since, p.order, p.reason = state, self.stamp(), order, reason
+        lines = path.read_text().splitlines()
+        lines = [p.line() if x.split("\t")[0] == p.project else x for x in lines]
+        self.put(path, "\n".join(lines) + "\n")
+
+
+def sh(cmd, cwd=None, t=600, stdin=None, env=None):
+    try:
+        r = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=t,
+            input=stdin if stdin is not None else "",
+            env=env,
+        )
+        return r.returncode, r.stdout.strip("\n"), r.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 124, "", type(e).__name__
+
+
+def git(repo, *a, t=600):
+    return sh(["git", "-C", str(repo), *a], t=t)
+
+
+def gitq(repo, *a):
+    return sh(["git", "--no-optional-locks", "-C", str(repo), *a])
+
+
+def tip(repo, ref):
+    rc, out, _ = gitq(repo, "rev-parse", "-q", "--verify", ref + "^{commit}")
+    return out if rc == 0 else ""
+
+
+def inside(repo, sha, *refs):
+    for r in refs:
+        if r and gitq(repo, "merge-base", "--is-ancestor", sha, r)[0] == 0:
+            return r
+    return ""
+
+
+def last(text):
+    lines = [x for x in text.splitlines() if x.strip()]
+    return lines[-1].strip() if lines else "no message"
+
+
+
+
+class Repo:
+
+    def __init__(self, run, p, spec, look=True):
+        self.run, self.p = run, p
+        self.path, self.base, self.remote = spec
+        self.ok = Path(self.path, ".git").exists() and bool(self.basetip())
+        self.heads = {}
+        if self.ok and look:
+            self.look()
+
+    def basetip(self):
+        return tip(self.path, "refs/heads/" + self.base)
+
+    def look(self):
+        for name in gitq(self.path, "remote")[1].split():
+            url = gitq(self.path, "remote", "get-url", name)[1]
+            if url.endswith(".bundle") or (url.startswith("/") and not os.path.isdir(url)):
+                continue
+            self.heads[name] = self.ask(name)
+            if not self.run.plan and self.heads[name] is not None:
+                git(self.path, "fetch", "-q", "--no-tags", name)
+
+    def ask(self, name):
+        rc, out, _ = gitq(self.path, "ls-remote", name, "refs/heads/*", "refs/archive/*")
+        return dict(reversed(x.split("\t")) for x in out.splitlines()) if rc == 0 else None
+
+    def on(self, name, ref):
+        rc, out, _ = gitq(self.path, "ls-remote", name, ref)
+        sha = out.split("\t")[0] if rc == 0 and out else ""
+        if self.heads.get(name) is not None:
+            self.heads[name].pop(ref, None)
+            if sha:
+                self.heads[name][ref] = sha
+        return sha
+
+    def remote_base(self, name):
+        return (self.heads.get(name) or {}).get("refs/heads/" + self.base, "")
+
+    def merged(self, sha):
+        if inside(self.path, sha, "refs/heads/" + self.base):
+            return "in %s" % self.base
+        there = self.remote_base(self.remote)
+        return "in %s/%s" % (self.remote, self.base) if inside(self.path, sha, there) else ""
+
+    def locals(self):
+        out = gitq(
+            self.path, "for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/heads"
+        )
+        return dict(x.split("\t") for x in out[1].splitlines())
+
+    def trees(self):
+        out, cur = [], {}
+        for line in [*gitq(self.path, "worktree", "list", "--porcelain")[1].splitlines(), ""]:
+            if line:
+                k, _, v = line.partition(" ")
+                cur[k] = v
+            elif cur:
+                branch = cur.get("branch", "")[len("refs/heads/") :] or None
+                out.append((cur["worktree"], branch, cur.get("HEAD", ""), "locked" in cur))
+                cur = {}
+        return out[1:]
+
+    def own(self):
+        return gitq(self.path, "symbolic-ref", "-q", "--short", "HEAD")[1]
+
+
+def dirty(path):
+    rc, out, _ = gitq(path, "status", "--porcelain")
+    return len(out.splitlines()) if rc == 0 else None
+
+
+MID = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")
+MID_TEXT = "in the middle of a rebase, merge, cherry-pick or revert: finish or abort it"
+
+
+def mid_step(path):
+    args = [x for m in MID for x in ("--git-path", m)]
+    rc, out, _ = gitq(path, "rev-parse", "--path-format=absolute", *args)
+    return rc != 0 or any(os.path.lexists(x) for x in out.splitlines())
+
+
+def rebasing(path):
+    args = ("--git-path", "rebase-merge/head-name", "--git-path", "rebase-apply/head-name")
+    for f in gitq(path, "rev-parse", "--path-format=absolute", *args)[1].splitlines():
+        try:
+            return Path(f).read_text().strip().removeprefix("refs/heads/")
+        except OSError:
+            pass
+    return ""
+
+
+def half_made(path):
+    if mid_step(path):
+        return True
+    if os.path.exists(
+        gitq(path, "rev-parse", "--path-format=absolute", "--git-path", "index.lock")[1]
+    ):
+        return True
+    every = len(gitq(path, "ls-files")[1].splitlines())
+    gone = len(gitq(path, "ls-files", "-d")[1].splitlines())
+    return gone > 20 and gone * 2 > every
+
+
+def only_here(path, repo):
+    rc, out, _ = gitq(path, "ls-files", "-o", "-i", "--exclude-standard", "-z")
+    if rc:
+        return ["ignored files cannot be read"]
+    bad = []
+    for f in out.split("\0"):
+        if not SECRETISH.search(f) or CACHES & set(f.split("/")[:-1]):
+            continue
+        try:
+            a, b = Path(path, f), Path(repo, f)
+            if a.is_symlink() or a.stat().st_size == 0:
+                continue
+            if not b.is_file() or a.read_bytes() != b.read_bytes():
+                bad.append(f)
+        except OSError:
+            bad.append(f)
+    return bad
+
+
+@functools.lru_cache(None)
+def users():
+    sys.path.insert(0, str(HERE))
+    import wtcap_lib
+
+    wtcap_lib._unit_props = functools.lru_cache(None)(wtcap_lib._unit_props)
+    return wtcap_lib
+
+
+def autolands(path, branch):
+    top = os.environ.get("AUTOLAND_BATCH_TMP") or "/opt/mdaai/work/tmp/autoland-batch"
+    inside_it = os.path.realpath(path).startswith(os.path.realpath(top) + "/")
+    return inside_it or (branch or "").startswith("batch/")
+
+
+def in_use(path):
+    return users().inuse(path)
+
+
+def look_again(cards):
+    users()._unit_props.cache_clear()
+    cards.active = cards.units()
+
+
+
+
+class Cards:
+
+    def __init__(self, run, tab):
+        self.run, self.tab = run, tab
+        self.workers = run.root / "state/workers"
+        self.auto = self.active = None
+
+    def text(self, cid, end):
+        return self.run.read("state/workers/%s.%s" % (cid, end))
+
+    def place(self, cid):
+        repo = re.search(r"(?m)^REPO:\s*`?([^\s`,;]+)", self.text(cid, "brief.md"))
+        cwd = re.search(r'(?m)^cd\s+"?([^"\n|]+?)"?\s*(?:\|\||$)', self.text(cid, "run.sh"))
+        return repo.group(1) if repo else "", cwd.group(1) if cwd else ""
+
+    def project(self, cid):
+        repo, cwd = self.place(cid)
+        return project_of(self.tab, repo if repo.startswith("/") else cwd)
+
+    def units(self):
+        rc, out, _ = sh(
+            [
+                "systemctl",
+                "--user",
+                "list-units",
+                "--plain",
+                "--no-legend",
+                "--no-pager",
+                "--state=active,activating,reloading",
+                "mdaai-w-*.service",
+                "mdaai-bg-*.service",
+            ]
+        )
+        if rc:
+            return None
+        mine = Path("/proc/self/cgroup").read_text()
+        got = {}
+        for u in (x.split()[0] for x in out.splitlines() if x.strip()):
+            m = re.match(r"mdaai-(w|bg)-(.+)\.service$", u)
+            if not m or u in mine:
+                continue
+            cid = m.group(2)
+            if m.group(1) == "bg":
+                while cid and not (self.workers / (cid + ".brief.md")).exists():
+                    cid = cid.rpartition("-")[0]
+            if CARD.fullmatch(cid):
+                got.setdefault(cid, []).append(u)
+        return got
+
+    def busy(self, p):
+        got = self.units()
+        if got is None:
+            return None
+        return {
+            c: u for c, u in got.items() if not re.match(r"J\d{4}-", c) and self.project(c) is p
+        }
+
+    def owner(self, path):
+        if self.active is None:
+            return "somebody: systemd gave no answer"
+        for part in path.split("/"):
+            for cid in self.active:
+                if CARD.fullmatch(part) and re.match(
+                    re.escape(part) + r"(-(R|AF|AC|ACI|MF)\d+)*$", cid
+                ):
+                    return "running card " + cid
+        return ""
+
+    def states(self):
+        if self.auto is None:
+            self.auto = {}
+            for f in (self.run.root / "state/autoland").glob("*.json"):
+                try:
+                    d = json.loads(f.read_text())
+                    if isinstance(d, dict):
+                        self.auto[f.stem] = (d, f.stat().st_mtime)
+                except (OSError, ValueError):
+                    pass
+        return self.auto
+
+    def rounds(self, branch):
+        stem = branch.partition("/")[2]
+        names = set(self.states()) | {stem}
+        pat = re.compile(re.escape(stem) + r"(-(R|AF|AC|ACI|MF)\d+)*$")
+        return sorted(n for n in names if pat.match(n))
+
+    def held(self, cid):
+        lines = self.run.read("state/main/AUTOLAND-HOLD-CARDS").splitlines()
+        hold = self.run.root / ("state/autoland/%s.hold" % cid)
+        return hold.exists() or any(x.split(None, 1)[:1] == [cid] for x in lines)
+
+    def moving(self, branch):
+        if not branch.startswith("card/"):
+            return ""
+        for cid in self.rounds(branch):
+            if self.held(cid):
+                continue
+            d, at = self.states().get(cid, ({}, 0))
+            if d:
+                fresh = self.run.now() - max(at, float(d.get("did") or 0)) < DAY
+                if d.get("step") in MOVING and fresh:
+                    return "%s autoland %s" % (cid, d["step"])
+                continue
+            f = self.workers / (cid + ".result")
+            done = self.text(cid, "result").lstrip().startswith("DID ")
+            if done and self.run.now() - f.stat().st_mtime < DAY:
+                return "%s finished, autoland has not taken it yet" % cid
+        return ""
+
+    def why(self, branch, j):
+        for cid in reversed(self.rounds(branch)):
+            d = self.states().get(cid, ({}, 0))[0]
+            if cid in j["workers"]:
+                return "worker %s was ended %s" % (cid, j["workers"][cid]["at"])
+            text = last(self.text(cid, "result")) if self.text(cid, "result").strip() else ""
+            if d.get("step") == "done":
+                note = d.get("why") or d.get("note") or text
+                return "autoland %s of %s: %s" % (d.get("end"), cid, note)
+            if text:
+                return text
+        return ""
+
+
+
+SCRIPT = r"""
+mode=$1; shift
+inuse() { if [ -d /proc/self ]; then ls -l /proc/[0-9]*/cwd 2>/dev/null | sed 's/.* -> //'
+  else lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; fi | awk -v d="$1" '$0==d || index($0, d "/")==1 {f=1} END {exit !f}'; }
+mid() { for x in @MID@; do [ -e "$(git -C "$1" rev-parse --path-format=absolute --git-path "$x")" ] && return 0; done; return 1; }
+only() { # folder, kind: as only_here; a linked folder may have an equal copy in its main checkout
+  m=; [ "$2" = linked ] && m=$(cd "$1" && cd "$(git rev-parse --git-common-dir)/.." && pwd)
+  git -C "$1" ls-files -o -i --exclude-standard -z >/dev/null 2>&1 || { echo 'ignored files cannot be read'; return; }
+  git -C "$1" ls-files -o -i --exclude-standard -z | tr '\0' '\n' | LC_ALL=C grep -aE '@SECRETISH@' | LC_ALL=C grep -avE '(^|/)(@CACHES@)/' |
+    while IFS= read -r f; do
+      [ -L "$1/$f" ] && continue
+      [ -e "$1/$f" ] && [ ! -s "$1/$f" ] && continue
+      [ -n "$m" ] && cmp -s "$1/$f" "$m/$f" && continue
+      printf '%s\n' "$f"
+    done; }
+b64() { base64 | tr -d '\n'; }
+case $mode in
+list) # one H line per checkout, one B line per card branch
+  for r in "$@"; do eval "r=$r"; [ -d "$r" ] && find "$r" -maxdepth 6 -name .git -not -path '*/node_modules/*' -not -path '*/_cache/*' 2>/dev/null; done | sort -u | while read -r g; do
+    d=${g%/.git}; h=$(git -C "$d" rev-parse -q --verify HEAD 2>/dev/null) || continue
+    k=clone; [ -f "$g" ] && k=linked
+    [ $k = clone ] && [ "$(git -C "$d" worktree list 2>/dev/null | wc -l)" -gt 1 ] && k=main
+    u=free; inuse "$d" && u=used
+    c=$(cd "$d" && cd "$(git rev-parse --git-common-dir)/.." && pwd)
+    printf '@H\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$(git -C "$d" symbolic-ref -q --short HEAD || echo HEAD)" "$h" \
+      "$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ')" "$k" "$u" "$(git -C "$d" stash list 2>/dev/null | wc -l | tr -d ' ')" "$c"
+    [ $k = linked ] || git -C "$d" for-each-ref --format="@B%09$d%09%(refname:short)%09%(objectname)" refs/heads
+  done ;;
+commit) mid "$1" && { printf '@NO\t@MID_TEXT@\n'; exit 0; }
+  git -C "$1" add -A && git -C "$1" commit -q -m "$2" >&2 &&
+    printf '@OK\t%s\n' "$(git -C "$1" rev-parse HEAD)" ;;
+bundle) # folder, ref, a commit we have
+  not=; git -C "$1" cat-file -e "$3^{commit}" 2>/dev/null && not="--not $3"
+  printf '@P\t%s\n' "$(git -C "$1" bundle create -q - "$2" $not 2>/dev/null | b64)" ;;
+rmtree) # folder, sha, kind: everything is looked at again here
+  [ "$(git -C "$1" rev-parse HEAD)" = "$2" ] && [ -z "$(git -C "$1" status --porcelain 2>&1)" ] && ! inuse "$1" || exit 1
+  mid "$1" && { printf '@NO\t@MID_TEXT@\n'; exit 0; }
+  f=$(only "$1" "$3" | head -3 | tr '\n\t' '  ')
+  [ -z "$f" ] || { printf '@NO\tfiles git does not know: %s\n' "$f"; exit 0; }
+  if [ "$3" = linked ]; then m=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir) && git --git-dir="$m" worktree remove "$1" || exit 1
+  else [ -z "$(git -C "$1" stash list)" ] && [ "$(git -C "$1" worktree list | wc -l)" -eq 1 ] && [ "$4" = "$(git -C "$1" for-each-ref --format='%(objectname)' refs/heads | sort -u | tr '\n' ,)" ] && rm -rf -- "$1" || exit 1; fi
+  printf '@OK\tgone\n' ;;
+rmbranch) git -C "$1" worktree list --porcelain | grep -qx "branch refs/heads/$2" && exit 1
+  git -C "$1" worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r w; do for x in rebase-merge rebase-apply; do
+    cat "$(git -C "$w" rev-parse --path-format=absolute --git-path $x/head-name)"; done; done 2>/dev/null | grep -qxF "refs/heads/$2" && exit 1
+  git -C "$1" update-ref -d "refs/heads/$2" "$3" && printf '@OK\tgone\n' ;;
+esac
+"""
+for _k, _v in (
+    ("@MID@", " ".join(MID)),
+    ("@MID_TEXT@", MID_TEXT),
+    ("@SECRETISH@", SECRETISH.pattern),
+    ("@CACHES@", "|".join(re.escape(x) for x in sorted(CACHES))),
+):
+    SCRIPT = SCRIPT.replace(_k, _v)
+LINUX_ROOTS = ["/srv", "/home", "/root", "/opt"]
+MAC_ROOTS = ["$HOME"]
+
+
+class Machine:
+    def __init__(self, run, name, root, mac):
+        self.no = ""
+        self.run, self.name, self.root, self.mac = run, name, root, mac
+
+    def call(self, *args, t=300):
+        script = "set -- %s\n%s" % (shlex.join(args), SCRIPT)
+        stub = os.environ.get("WORK_SSH")
+        env = None
+        if stub:
+            cmd, stdin = [stub, self.name], script
+        else:
+            ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+            cmd, stdin = [*ssh, self.name, "bash -s"], script
+        rc, out, _ = sh(cmd, t=t, stdin=stdin, env=env)
+        got = [x.split("\t") for x in out.splitlines() if x.startswith("@")]
+        return got if rc == 0 or (self.mac and got) else None
+
+    def ok(self, *args):
+        got = self.call(*args)
+        self.no = got[-1][1] if got and got[-1][0] == "@NO" else ""
+        return got[-1][1] if got and got[-1][0] == "@OK" else ""
+
+    def look(self):
+        roots = MAC_ROOTS if self.mac else LINUX_ROOTS
+        if os.environ.get("WORK_SSH"):
+            roots = [self.root]
+        got = self.call("list", *roots)
+        if got is None:
+            return None
+        heads = {}
+        for x in got:
+            if x[0] == "@B":
+                heads.setdefault(x[1], {})[x[2]] = x[3]
+        return [x[1:] for x in got if x[0] == "@H" and len(x) == 9], heads
+
+
+def machines(run):
+    out = []
+    for m in re.finditer(r"(?m)^HOST\s+(\S+)\s+(\S+)", run.read("state/rules/MACHINES.md")):
+        out.append(Machine(run, m.group(1), m.group(2), False))
+    macs = os.environ.get("WORK_MACS")
+    for name in (macs or "").split():
+        out.append(Machine(run, name, "", True))
+    return out
+
+
+def card_folder(path, branch):
+    return branch.startswith(("card/", "work/")) or any(CARD.match(x) for x in path.split("/")[-2:])
+
+
+
+
+class Stop:
+    def __init__(self, run, tab, projects, opts):
+        self.run, self.tab, self.projects, self.opts = run, tab, projects, opts
+        self.cards = Cards(run, tab)
+
+    def go(self):
+        run, verb = self.run, self.opts["verb"]
+        state = "stopped" if verb == "stop" else "parked"
+        for p in self.projects:
+            if run.plan or p.state == state:
+                continue
+            if run.act("%s: state %s -> %s" % (p.project, p.state, state)):
+                run.set_state(p, state, self.opts["order"], self.opts["reason"])
+        self.stop_workers()
+        for p in self.projects:
+            self.commit_open(p)
+        self.wait_merges()
+        for p in self.projects:
+            self.one(p)
+            if verb == "park":
+                self.park(p)
+
+    def stop_workers(self):
+        run = self.run
+        end = time.time() + self.opts["limit"] * 60
+        while True:
+            busy = {p: self.cards.busy(p) for p in self.projects}
+            some = [c for b in busy.values() for c in b or ()]
+            if run.plan or not some or time.time() >= end:
+                break
+            run.say("WAIT workers may finish: " + " ".join(some))
+            time.sleep(min(self.opts["poll"], max(0.1, end - time.time())))
+        for p, found in busy.items():
+            if found is None:
+                run.opens(p, "systemd gave no answer: nobody knows who works")
+                continue
+            j = run.journal(p)
+            for cid, units in sorted(found.items()):
+                if cid not in j["workers"]:
+                    repo, cwd = self.cards.place(cid)
+                    j["workers"][cid] = {"at": run.stamp(), "units": units, "cwd": cwd}
+                    run.save(p, j)
+                if run.act("%s: end worker %s (%s)" % (p.project, cid, " ".join(units))):
+                    sh([str(HERE / "worker-stop"), cid], t=300)
+            if not run.plan and found:
+                for cid in self.cards.busy(p) or ():
+                    run.opens(p, "worker %s is still running" % cid)
+
+    def commit_open(self, p):
+        run, j = self.run, self.run.journal(p)
+        look_again(self.cards)
+        for spec in p.repos:
+            repo = Repo(run, p, spec, look=False)
+            if not repo.ok:
+                continue
+            for path, branch, head, locked in repo.trees():
+                if not Path(path).is_dir() or locked or self.hands_off(repo, path, branch, head):
+                    continue
+                n = dirty(path)
+                if not n:
+                    continue
+                if half_made(path):
+                    run.keeps(
+                        p, path, "half made or in the middle of a git step: nothing was committed"
+                    )
+                    continue
+                if not branch:
+                    branch = "work/%s-%s" % (slug(path), head[:7])
+                    if run.act(
+                        "%s: branch %s for the open changes in %s" % (p.project, branch, path)
+                    ):
+                        if not self.new_branch(p, path, branch):
+                            continue
+                if run.act("%s: commit %d open files in %s" % (p.project, n, path)):
+                    msg = "WIP: open changes when work was stopped (%s)" % slug(path)
+                    git(path, "add", "-A")
+                    rc, out, err = git(path, *ME, "commit", "-q", "-m", msg, t=3600)
+                    if rc:
+                        run.keeps(p, path, "its open changes: commit refused: " + last(err or out))
+        run.save(p, j)
+
+    def new_branch(self, p, path, branch):
+        rc, out, err = git(path, "switch", "-q", "-c", branch)
+        if rc:
+            self.run.keeps(p, path, "branch %s could not be made: %s" % (branch, last(err or out)))
+        return rc == 0
+
+    def hands_off(self, repo, path, branch, head):
+        run, p = self.run, repo.p
+        if autolands(path, branch):
+            return "autoland's own folder"
+        k = run.keep.get(branch or "") or run.keep.get("host-main:" + path)
+        if k and head.startswith(k[0]):
+            return "WT-KEEP"
+        move = self.cards.moving(branch or "")
+        if move:
+            return move
+        use = in_use(path) or self.cards.owner(path)
+        if use and not run.plan:
+            run.keeps(p, path, "in use by " + use)
+        elif use:
+            run.say("PLAN %s: %s is in use by %s: wait, then end it" % (p.project, path, use))
+        return use
+
+    def wait_merges(self):
+        run = self.run
+        end = time.time() + self.opts["merge_limit"] * 60
+        kicked = False
+        while True:
+            self.cards.auto = None
+            wait = {}
+            for p in self.projects:
+                for path, _, _ in p.repos:
+                    if not Path(path, ".git").exists():
+                        continue
+                    out = gitq(path, "for-each-ref", "--format=%(refname:short)", "refs/heads/card")
+                    for b in out[1].split():
+                        m = self.cards.moving(b)
+                        if m:
+                            wait[m] = p
+            if run.plan:
+                for m, p in wait.items():
+                    run.say("PLAN %s: wait for the check, judge and landing of %s" % (p.project, m))
+                return
+            if not wait or time.time() >= end:
+                break
+            if not kicked:
+                sh(["systemctl", "--user", "start", "--no-block", "mdaai-autoland.service"])
+                kicked = True
+            run.say("WAIT on the way into the base: " + "; ".join(wait))
+            time.sleep(min(self.opts["poll"], max(0.1, end - time.time())))
+        for m, p in wait.items():
+            run.opens(p, m)
+
+    def one(self, p):
+        run = self.run
+        repos = []
+        for spec in p.repos:
+            r = Repo(run, p, spec)
+            if r.ok:
+                repos.append(r)
+            else:
+                run.keeps(p, spec[0], "no git repo with branch %s: nothing was looked at" % spec[1])
+        self.push_bases(p, repos)
+        spots = [] if run.plan else [(m, *self.fetch_from(p, repos, m)) for m in machines(run)]
+        for r in repos:
+            self.clean(r)
+        for m, trees, heads in spots:
+            self.clean_machine(p, repos, m, trees, heads)
+        if run.plan:
+            for row in inventory(run, p, repos):
+                run.say("PLAN %s: look at %s, prove its commits, remove it" % (p.project, row))
+
+    def push_bases(self, p, repos):
+        run = self.run
+        ahead = []
+        for r in repos:
+            here, there = r.basetip(), r.remote_base(r.remote)
+            if r.remote == "-":
+                continue
+            if r.heads.get(r.remote) is None:
+                run.opens(p, "%s: remote %s gave no answer" % (r.path, r.remote))
+            elif here != there and not inside(r.path, here, there):
+                ahead.append((r, there))
+        for r, there in ahead:
+            if p.push.startswith("none:"):
+                run.say("NOTE %s: %s is not pushed (%s)" % (p.project, r.path, p.push[5:]))
+            elif there and not inside(r.path, there, r.basetip()):
+                run.keeps(p, r.path, "%s/%s has other commits than here" % (r.remote, r.base))
+            elif p.push == "git" and run.act("%s: push %s of %s" % (p.project, r.base, r.path)):
+                sha = r.basetip()
+                spec = "%s:refs/heads/%s" % (sha, r.base)
+                rc, out, err = git(r.path, "push", "-q", r.remote, spec, t=7200)
+                if rc or not inside(r.path, sha, r.on(r.remote, "refs/heads/" + r.base)):
+                    run.keeps(p, r.path, "push of %s refused: %s" % (r.base, last(err or out)))
+        cmd = p.push[4:] if p.push.startswith("cmd:") else ""
+        if cmd and ahead and run.act("%s: push road %s" % (p.project, cmd)):
+            rc, out, err = sh(["bash", "-c", cmd], cwd=str(run.root), t=7200)
+            if rc:
+                run.keeps(p, cmd, "push road ended with %d: %s" % (rc, last(err or out)))
+            for r, _ in ahead:
+                r.on(r.remote, "refs/heads/" + r.base)
+
+    def clean(self, r):
+        run, p = self.run, r.p
+        j = run.journal(p)
+        self.cards.auto = None
+        look_again(self.cards)
+        own, trees = r.own(), {}
+        found = r.trees()
+        rebased = {rebasing(x) for x in [r.path, *(t[0] for t in found)] if Path(x).is_dir()}
+        for path, branch, head, locked in found:
+            if not branch and not self.hands_off(r, path, branch, head):
+                if locked:
+                    run.keeps(p, path, "the folder is locked")
+                    continue
+                if Path(path).is_dir() and mid_step(path):
+                    run.keeps(p, path, MID_TEXT)
+                    continue
+                if not r.merged(head) and not self.elsewhere(r, head):
+                    branch = "work/%s-%s" % (slug(path), head[:7])
+                    if run.act("%s: branch %s for the commits in %s" % (p.project, branch, path)):
+                        if not self.new_branch(p, path, branch):
+                            continue
+            trees.setdefault(branch, []).append((path, head, locked))
+        for path, head, locked in trees.pop(None, []):
+            if locked or self.hands_off(r, path, None, head):
+                continue
+            proof = r.merged(head) or self.elsewhere(r, head)
+            if proof:
+                self.drop_folder(r, path, head, proof)
+        heads = r.locals()
+        if run.plan:
+            heads.update({b: t[0][1] for b, t in trees.items() if b and b not in heads})
+        todo, off = [], set()
+        for b, sha in heads.items():
+            k = run.keep.get(b)
+            if b in (r.base, own) or PROTECTED.match(b) or (k and sha.startswith(k[0])):
+                if b == own and b != r.base:
+                    run.keeps(p, "%s %s" % (r.path, b), "the main checkout stands on it")
+                off.add(b)
+                continue
+            if b in rebased:
+                run.keeps(p, "%s %s" % (r.path, b), "a folder is in the middle of its rebase")
+                off.add(b)
+                continue
+            why = [
+                self.hands_off(r, t[0], b, sha)
+                for t in trees.get(b, []) or [("", sha, False)]
+                if t[0]
+            ] or [self.cards.moving(b) or ("autoland's own" if b.startswith("batch/") else "")]
+            if any(why):
+                off.add(b)
+                if self.cards.moving(b) and not run.plan:
+                    run.opens(p, self.cards.moving(b))
+                continue
+            todo.append((b, sha))
+        ended = {
+            x["cwd"]
+            for c, x in j["workers"].items()
+            if not self.cards.text(c, "result").startswith("DID ")
+        }
+        rest = []
+        for b, sha in todo:
+            begun = b in branch_names(j, r) or any(t[0] in ended for t in trees.get(b, []))
+            opened = run.plan and any(dirty(t[0]) for t in trees.get(b, []))
+            proof = r.merged(sha)
+            if proof and not begun and not opened:
+                if all([self.drop_folder(r, t[0], sha, proof, t[2]) for t in trees.get(b, [])]):
+                    self.drop_branch(r, b, sha, proof)
+            else:
+                rest.append((b, sha))
+        for (
+            b,
+            sha,
+        ) in rest:
+            by = [o for o, s in rest if o != b and (s != sha or o < b) and inside(r.path, sha, s)]
+            if by and not r.merged(sha) and not dirty_any(trees.get(b, [])):
+                if self.keep_branch(r, j, by[0], dict(rest)[by[0]], trees.get(by[0], [])):
+                    proof = "in %s on %s" % (by[0], r.remote)
+                    self.note(r, j, b, sha, trees.get(b, []), by[0])
+                    if all([self.drop_folder(r, t[0], sha, proof, t[2]) for t in trees.get(b, [])]):
+                        self.drop_branch(r, b, sha, proof)
+                continue
+            if self.keep_branch(r, j, b, sha, trees.get(b, [])):
+                for path, _, locked in trees.get(b, []):
+                    self.drop_folder(r, path, sha, "on %s" % r.remote, locked)
+        self.clean_remote(r, off)
+        if not run.plan:
+            git(r.path, "worktree", "prune")
+
+    def elsewhere(self, r, sha):
+        out = gitq(
+            r.path, "for-each-ref", "--contains", sha, "--format=%(refname:short)", "refs/heads"
+        )
+        return "in branch " + out[1].split()[0] if out[0] == 0 and out[1] else ""
+
+    def note(self, r, j, b, sha, trees, within=""):
+        run, p, key = self.run, r.p, "%s|%s" % (r.path, b)
+        if key not in j["branches"]:
+            why = (
+                self.cards.why(b, j)
+                or gitq(r.path, "log", "-1", "--format=last commit %cs: %s", sha)[1]
+            )
+            j["branches"][key] = {
+                "sha": sha,
+                "path": trees[0][0] if trees else "",
+                "why": " ".join(why.split())[:200],
+                "pushed": "refs/heads/" + b in (r.heads.get(r.remote) or {}),
+            }
+        v = j["branches"][key]
+        v.update(sha=sha, within=within)
+        run.save(p, j)
+        text = "%s (contained in %s)" % (v["why"], within) if within else v["why"]
+        run.say("UNFINISHED %s %s %s: %s" % (p.project, b, sha[:9], text))
+
+    def keep_branch(self, r, j, b, sha, trees):
+        run, p, ref = self.run, r.p, "refs/heads/" + b
+        self.note(r, j, b, sha, trees)
+        self.hold(p, j, b)
+        there = (r.heads.get(r.remote) or {}).get(ref, "")
+        if there == sha:
+            return True
+        if r.remote == "-" or r.heads.get(r.remote) is None:
+            run.keeps(p, "%s %s" % (r.path, b), "no remote answers, so branch and folder stay")
+            return False
+        if there and not inside(r.path, there, sha):
+            run.keeps(p, "%s %s" % (r.path, b), "%s has other commits under this name" % r.remote)
+            return False
+        if not run.act("%s: push %s %s" % (p.project, b, sha[:9])):
+            return True
+        rc, out, err = git(r.path, "push", "-q", r.remote, "%s:%s" % (sha, ref), t=7200)
+        if r.on(r.remote, ref) == sha:
+            return True
+        run.keeps(p, "%s %s" % (r.path, b), "push refused: " + last(err or out))
+        return False
+
+    def hold(self, p, j, b):
+        run = self.run
+        if not b.startswith("card/"):
+            return
+        path = run.root / "state/main/AUTOLAND-HOLD-CARDS"
+        for cid in self.cards.rounds(b):
+            if self.cards.held(cid):
+                continue
+            line = "%s %s %s: %s" % (
+                cid,
+                p.state,
+                run.stamp(),
+                p.reason if p.reason != "-" else p.order,
+            )
+            if run.plan:
+                continue
+            j["holds"].append(line)
+            run.save(p, j)
+            if run.act("%s: hold %s for autoland" % (p.project, cid)):
+                old = path.read_text() if path.exists() else ""
+                run.put(path, old + ("\n" if old and old[-1] != "\n" else "") + line + "\n")
+
+    def drop_folder(self, r, path, sha, proof, locked=False):
+        run, p = self.run, r.p
+        if not Path(path).is_dir():
+            return True
+        if run.plan:
+            run.act("%s: remove folder %s (%s %s)" % (p.project, path, sha[:9], proof))
+            return True
+        mine = only_here(path, r.path)
+        n = dirty(path)
+        why = (
+            "the folder is locked"
+            if locked
+            else MID_TEXT
+            if mid_step(path)
+            else "%s open files" % n
+            if n != 0
+            else "it moved while we looked"
+            if tip(path, "HEAD") != sha
+            else "files git does not know: " + " ".join(mine[:3])
+            if mine
+            else ""
+        )
+        if why:
+            run.keeps(p, path, why)
+            return False
+        if run.act("%s: remove folder %s (%s %s)" % (p.project, path, sha[:9], proof)):
+            run.deleted(p, "host-main:" + r.path, "folder", path, sha, proof)
+            rc, out, err = git(r.path, "worktree", "remove", path)
+            if rc:
+                run.keeps(p, path, last(err or out))
+        return not Path(path).exists()
+
+    def drop_branch(self, r, b, sha, proof):
+        run, p = self.run, r.p
+        if not run.act("%s: delete branch %s (%s %s)" % (p.project, b, sha[:9], proof)):
+            return
+        run.deleted(p, "host-main:" + r.path, "branch", b, sha, proof)
+        rc, out, err = git(r.path, "update-ref", "-d", "refs/heads/" + b, sha)
+        if rc:
+            run.keeps(p, "%s %s" % (r.path, b), last(err or out))
+        else:
+            git(r.path, "config", "--remove-section", "branch." + b)
+
+    def clean_remote(self, r, off):
+        run, p = self.run, r.p
+        here = r.locals()
+        for name, refs in r.heads.items():
+            if refs is None:
+                run.opens(p, "%s: remote %s gave no answer" % (r.path, name))
+                continue
+            waits, other = [], 0
+            kept = [s for ref, s in refs.items() if ref[11:] in here and ref[11:] not in off]
+            for ref, sha in sorted(refs.items()):
+                b = ref[len("refs/heads/") :]
+                if (
+                    not ref.startswith("refs/heads/")
+                    or b == r.base
+                    or PROTECTED.match(b)
+                    or b in off
+                ):
+                    continue
+                k = run.keep.get(b)
+                if k and sha.startswith(k[0]):
+                    continue
+                if b in here and not (run.plan and r.merged(here[b])):
+                    continue
+                if inside(r.path, sha, refs.get("refs/heads/" + r.base, "")):
+                    proof = "in %s/%s" % (name, r.base)
+                elif name == r.remote and inside(r.path, sha, *kept):
+                    proof = "in an unfinished branch on %s" % name
+                elif r.merged(sha):
+                    waits.append(b)
+                    continue
+                else:
+                    other += 1
+                    continue
+                self.drop_remote(r, name, ref, sha, proof)
+            if waits:
+                run.keeps(
+                    p,
+                    "%s %s" % (name, " ".join(waits)),
+                    "merged here, but the base is not pushed there",
+                )
+            if other:
+                run.say(
+                    "NOTE %s: %d branches only on %s of %s are not merged"
+                    % (p.project, other, name, r.path)
+                )
+
+    def drop_remote(self, r, name, ref, sha, proof):
+        run, p = self.run, r.p
+        if not run.act("%s: delete %s on %s (%s %s)" % (p.project, ref[11:], name, sha[:9], proof)):
+            return
+        run.deleted(p, "%s of %s" % (name, r.path), "remote-branch", ref[11:], sha, proof)
+        lease = "--force-with-lease=%s:%s" % (ref, sha)
+        rc, out, err = git(r.path, "push", "-q", lease, name, ":" + ref, t=7200)
+        if r.on(name, ref):
+            run.keeps(p, "%s %s" % (name, ref[11:]), "delete refused: " + last(err or out))
+
+    def fetch_from(self, p, repos, m):
+        run = self.run
+        got = m.look()
+        if got is None:
+            run.opens(p, "machine %s gave no answer" % m.name)
+            return [], {}
+        trees, heads, mine, here = [], {}, {}, []
+        for path, branch, head, n, kind, use, stash, main in got[
+            0
+        ]:
+            r = next((r for r in repos if self.ours(r, head, got[1].get(main, {}))), None)
+            where = "%s:%s" % (m.name, path)
+            if not r or where in run.keep:
+                continue
+            why = ""
+            if not card_folder(path, branch):
+                if int(n):
+                    run.say(
+                        "NOTE %s: %s has %s open files, a main checkout: not touched"
+                        % (p.project, where, n)
+                    )
+            elif use == "used" or int(stash):
+                why = "a process works in it" if use == "used" else "it has a stash"
+            elif int(n) and run.act("%s: commit %s open files in %s" % (p.project, n, where)):
+                new = m.ok("commit", path, "WIP: open changes when work was stopped")
+                why = "" if new else m.no or "its open changes could not be committed"
+                for own in got[1].values():
+                    if new and own.get(branch) == head:
+                        own[branch] = new
+                head = new or head
+            if why:
+                run.keeps(p, where, why)
+            elif card_folder(path, branch):
+                mine[path] = head
+            here.append((r, path, branch, kind))
+        for r, path, branch, kind in here:
+            own = got[1].get(path, {})
+            refs = {
+                b: s for b, s in own.items() if b.startswith(("card/", "work/")) or path in mine
+            }
+            if path in mine:
+                refs[branch] = mine[path]
+            if all([self.bring(r, m, path, b, s) for b, s in refs.items()]) and path in mine:
+                trees.append((r, path, mine[path], kind, sorted(set(own.values()))))
+            heads[path] = (
+                r,
+                {b: s for b, s in refs.items() if b.startswith(("card/", "work/")) and b in own},
+            )
+        return trees, heads
+
+    def ours(self, r, head, heads):
+        known = [
+            s
+            for s in [head, *heads.values()]
+            if gitq(r.path, "cat-file", "-e", s + "^{commit}")[0] == 0
+        ]
+        return bool(known) or any(
+            "%s|%s" % (r.path, b) in self.run.journal(r.p)["branches"] for b in heads
+        )
+
+    def bring(self, r, m, path, b, sha):
+        run, p = self.run, r.p
+        if not Path(r.path).exists():
+            return False
+        if gitq(r.path, "cat-file", "-e", sha + "^{commit}")[0] == 0:
+            if r.merged(sha) or self.elsewhere(r, sha):
+                return True
+        name = b if b != "HEAD" else "work/%s-%s-%s" % (m.name, slug(path), sha[:7])
+        if PROTECTED.match(name) or name == r.base:
+            name = "work/%s-%s-%s" % (m.name, slug(path), sha[:7])
+        if not run.act("%s: bring %s %s from %s:%s" % (p.project, name, sha[:9], m.name, path)):
+            return True
+        ref = "HEAD" if b == "HEAD" else "refs/heads/" + b
+        got = m.call("bundle", path, ref, r.basetip(), t=1800)
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or None) as td:
+            f = Path(td, "b.bundle")
+            try:
+                f.write_bytes(base64.b64decode(got[-1][1], validate=True))
+            except (TypeError, IndexError, ValueError):
+                f.write_bytes(b"")
+            git(r.path, "fetch", "-q", "--no-tags", str(f), ref)
+        if gitq(r.path, "cat-file", "-e", sha + "^{commit}")[0]:
+            run.keeps(p, "%s:%s" % (m.name, path), "commit %s could not be brought here" % sha[:9])
+            return False
+        old = tip(r.path, "refs/heads/" + name)
+        if old and not inside(r.path, old, sha):
+            name, old = "work/%s-%s-%s" % (m.name, slug(path), sha[:7]), ""
+        if any(t[1] == name for t in r.trees()):
+            name, old = "work/%s-%s-%s" % (m.name, slug(path), sha[:7]), ""
+        rc = git(r.path, "update-ref", "refs/heads/" + name, sha, old or "0" * 40)[0]
+        return rc == 0
+
+    def clean_machine(self, p, repos, m, trees, heads):
+        run = self.run
+        for r, path, head, kind, tips in trees:
+            every = sorted({head, *tips})
+            proofs = [self.safe(r, s) for s in every]
+            where = "%s:%s" % (m.name, path)
+            if kind == "main" or not all(proofs):
+                why = (
+                    "other folders hang on it"
+                    if kind == "main"
+                    else "a commit is neither merged nor on the remote"
+                )
+                run.keeps(p, where, why)
+            elif run.act("%s: remove %s (%s %s)" % (p.project, where, head[:9], proofs[-1])):
+                for s, proof in zip(every, proofs):
+                    run.deleted(p, m.name, "folder", path, s, proof)
+                if not m.ok("rmtree", path, head, kind, "".join(s + "," for s in tips)):
+                    run.keeps(
+                        p, where, m.no or "it changed while we looked, or the machine refused"
+                    )
+                elif kind == "clone":
+                    heads.pop(path, None)
+        for path, (r, refs) in heads.items():
+            for b, sha in refs.items():
+                proof = self.safe(r, sha)
+                where = "%s:%s %s" % (m.name, path, b)
+                if not proof:
+                    run.keeps(p, where, "neither merged nor on the remote")
+                elif run.act("%s: delete branch %s (%s %s)" % (p.project, where, sha[:9], proof)):
+                    run.deleted(p, "%s:%s" % (m.name, path), "branch", b, sha, proof)
+                    if not m.ok("rmbranch", path, b, sha):
+                        run.keeps(p, where, "it is checked out there, or it moved")
+        doubt = any("%s:%s/" % (m.name, m.root) in x for x in run.kept)
+        if (
+            not m.mac and not doubt
+        ):
+            tool = os.environ.get("WORK_LEFTOVERS") or str(HERE / "remote-leftovers")
+            sh([tool, "--clean", "--host", m.name], t=900)
+
+    def safe(self, r, sha):
+        got = r.merged(sha)
+        if got:
+            return got
+        for ref, there in (r.heads.get(r.remote) or {}).items():
+            if inside(r.path, sha, there) and r.on(r.remote, ref) == there:
+                return "on %s in %s" % (r.remote, ref)
+        return ""
+
+    def park(self, p):
+        run = self.run
+        for spec in p.repos:
+            r = Repo(run, p, spec)
+            if r.ok:
+                self.archive(r)
+        self.feed_off(p)
+        self.units_off(p)
+
+    def archive(self, r):
+        run, p = self.run, r.p
+        j, ref = run.journal(p), "refs/archive/" + p.project
+        if run.plan:
+            run.say("PLAN %s: the unfinished branches of %s become %s" % (p.project, r.path, ref))
+            return
+        here = r.locals()
+        mine = {
+            k.split("|", 1)[1]: v for k, v in j["branches"].items() if k.startswith(r.path + "|")
+        }
+        busy = {t[1] for t in r.trees()} | {r.own()}
+        rows = {
+            b: v for b, v in mine.items() if b in here and b not in busy and here[b] == v["sha"]
+        }
+        for b, v in mine.items():
+            if b not in here and v.get("within") and not v.get("archived"):
+                rows[b] = v
+        for b in sorted(set(mine) & set(here) - set(rows)):
+            run.keeps(p, "%s %s" % (r.path, b), "its folder stays, so it is not archived")
+        if not rows:
+            return
+        old = tip(r.path, ref) or (r.heads.get(r.remote) or {}).get(ref, "")
+        if r.remote == "-" or r.heads.get(r.remote) is None:
+            run.keeps(p, r.path, "no remote answers: the unfinished branches stay as they are")
+            return
+        lines = gitq(r.path, "show", old + ":INDEX.tsv")[1].splitlines()[1:] if old else []
+        known = {tuple(x.split("\t")[:2]) for x in lines}
+        if any((b, v["sha"]) not in known for b, v in rows.items()):
+            for b, v in sorted(rows.items()):
+                how = "git branch %s %s, or bin/main-ops/work start %s" % (b, v["sha"], p.project)
+                if (b, v["sha"]) not in known:
+                    lines.append("\t".join([b, v["sha"], v["why"], how, p.since[:10], p.reason]))
+            index = "\n".join(
+                ["branch\tsha\twhat it was\thow to go on\tparked\treason", *lines, ""]
+            )
+            tips = [x for x in [old, *sorted({v["sha"] for v in rows.values()})] if x]
+            if run.act("%s: archive %d branches in %s" % (p.project, len(rows), ref)):
+                rc, blob, _ = sh(["git", "-C", r.path, "hash-object", "-w", "--stdin"], stdin=index)
+                rc2, tree, _ = sh(
+                    ["git", "-C", r.path, "mktree"], stdin="100644 blob %s\tINDEX.tsv\n" % blob
+                )
+                args = [x for s in tips for x in ("-p", s)]
+                msg = "Parked work of %s, %s: %s" % (p.project, p.since, p.reason)
+                rc3, new, _ = git(r.path, *ME, "commit-tree", tree, *args, "-m", msg)
+                if rc or rc2 or rc3 or git(r.path, "update-ref", ref, new)[0]:
+                    run.keeps(p, r.path, "the archive could not be written")
+                    return
+        new = tip(r.path, ref) or old
+        if r.on(r.remote, ref) != new:
+            if run.act("%s: push %s" % (p.project, ref)):
+                rc, out, err = git(r.path, "push", "-q", r.remote, "%s:%s" % (new, ref), t=7200)
+        if r.on(r.remote, ref) != new:
+            run.keeps(p, r.path, "push of the archive refused: the branches stay")
+            return
+        j["branches"].update(
+            {"%s|%s" % (r.path, b): {**v, "archived": ref} for b, v in rows.items()}
+        )
+        run.save(p, j)
+        for b, v in sorted(rows.items()):
+            if not inside(r.path, v["sha"], new):
+                run.keeps(p, "%s %s" % (r.path, b), "it is not in the archive")
+                continue
+            there = r.on(r.remote, "refs/heads/" + b)
+            if there and inside(r.path, there, new):
+                self.drop_remote(
+                    r, r.remote, "refs/heads/" + b, there, "in %s on %s" % (ref, r.remote)
+                )
+            if b in here:
+                self.drop_branch(r, b, v["sha"], "in %s on %s" % (ref, r.remote))
+
+    def feed_off(self, p):
+        run, j = self.run, self.run.journal(p)
+        for path in feeds(run):
+            done = {x.split("\t")[0] for x in run.read(str(path.parent / "feed.done")).splitlines()}
+            lines = path.read_text(errors="replace").split("\n")
+            mark, n = "#PARKED %s " % p.project, 0
+            for i, line in enumerate(lines):
+                c = (line.split("\t") + ["-"] * 5)[:5]
+                if line[:1] in ("", "#") or c[0] in done or feed_project(self.tab, c) is not p:
+                    continue
+                lines[i], n = mark + line, n + 1
+            if n and run.act("%s: %d waiting rows of %s off" % (p.project, n, path)):
+                j["feed"][str(path)] = mark
+                run.save(p, j)
+                run.put(path, "\n".join(lines))
+
+    def units_off(self, p):
+        run, j = self.run, self.run.journal(p)
+        for u in unit_names(p.units):
+            was = [
+                sh(["systemctl", "--user", x, u])[1].strip() for x in ("is-enabled", "is-active")
+            ]
+            if was[1] in ("inactive", "failed") and was[0] != "enabled":
+                continue
+            j["units"].setdefault(u, was)
+            run.save(p, j)
+            if run.act("%s: switch %s off" % (p.project, u)):
+                sh(["systemctl", "--user", "stop", u])
+                if was[0] == "enabled":
+                    sh(["systemctl", "--user", "disable", u])
+
+
+def slug(path):
+    parts = [x for x in str(path).split("/") if x]
+    at = max([i for i, x in enumerate(parts) if CARD.match(x)][-1:] or [len(parts) - 1])
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", "-".join(parts[at:]))[:60].strip("-.")
+
+
+def dirty_any(trees):
+    return any(dirty(t[0]) for t in trees if Path(t[0]).is_dir())
+
+
+def branch_names(j, r):
+    return {k.split("|", 1)[1] for k in j["branches"] if k.startswith(r.path + "|")}
+
+
+def feeds(run):
+    return sorted((run.root / "state/out").glob("*/feed.tsv"))
+
+
+def feed_project(tab, cells):
+    if cells[3] not in ("-", ""):
+        return project_of(tab, cells[3])
+    if "|" in cells[4] and not cells[4].startswith("/"):
+        return tab.get("samplert") or tab.get(OTHER)
+    return tab.get(OTHER)
+
+
+def unit_names(globs):
+    if not globs:
+        return []
+    out = sh(["systemctl", "--user", "list-unit-files", "--plain", "--no-legend", "--no-pager"])[1]
+    names = [x.split()[0] for x in out.splitlines() if x.strip()]
+    return [n for n in names if any(fnmatch.fnmatchcase(n, g) for g in globs)]
+
+
+def inventory(run, p, repos):
+    out = []
+    for line in run.read("state/fleet/WORKTREES.tsv").splitlines()[1:]:
+        c = line.split("\t")
+        if len(c) < 9 or c[0] == "host-main" or c[5] in ("KEPT", "UNKNOWN") or c[3] == "stash":
+            continue
+        if not card_folder(c[2], c[3]):
+            continue
+        if any(re.fullmatch("[0-9a-f]{7,40}", c[4]) and tip(r.path, c[4]) for r in repos):
+            out.append("%s:%s %s" % (c[0], c[2], c[3]))
+    return out
+
+
+
+
+def start(run, tab, p, order):
+    j = run.journal(p)
+    has = (run.dir / (p.project + ".json")).exists()
+    if p.state == "running" and not has:
+        run.say("%s runs already" % p.project)
+        return
+    if p.state != "running":
+        for key, v in sorted(j["branches"].items()):
+            path, b = key.split("|", 1)
+            spec = next((s for s in p.repos if s[0] == path), None)
+            if spec:
+                bring_back(run, Repo(run, p, spec), b, v)
+        if any(k.startswith("KEPT") for k in run.kept):
+            run.say("NOTE %s: something could not be put back, it stays %s" % (p.project, p.state))
+            return
+        for spec in p.repos:
+            drop_archive(run, Repo(run, p, spec), j)
+        path = run.root / "state/main/AUTOLAND-HOLD-CARDS"
+        old = path.read_text().splitlines() if path.exists() else []
+        new = [x for x in old if x not in j["holds"]]
+        if new != old and run.act("%s: %d holds off" % (p.project, len(old) - len(new))):
+            run.put(path, "".join(x + "\n" for x in new))
+        for f, mark in sorted(j["feed"].items()):
+            f = Path(f)
+            old = f.read_text(errors="replace").split("\n") if f.exists() else []
+            new = [x.removeprefix(mark) for x in old]
+            if new != old and run.act("%s: waiting rows of %s on" % (p.project, f)):
+                run.put(f, "\n".join(new))
+        for u, (enabled, active) in sorted(j["units"].items()):
+            if run.act("%s: switch %s on again" % (p.project, u)):
+                if enabled == "enabled":
+                    sh(["systemctl", "--user", "enable", u])
+                if active in ("active", "activating"):
+                    sh(["systemctl", "--user", "start", u])
+        if run.act("%s: state %s -> running" % (p.project, p.state)):
+            run.set_state(p, "running", order, "-")
+    for cid in sorted(j["workers"]):
+        run.say("WAS-RUNNING %s %s: start its next round" % (p.project, cid))
+    if has and run.act("%s: close the journal" % p.project):
+        old = run.dir / "done"
+        old.mkdir(parents=True, exist_ok=True)
+        name = "%s-%s.json" % (p.project, time.strftime("%Y%m%d-%H%M%S"))
+        os.replace(run.dir / (p.project + ".json"), old / name)
+
+
+def bring_back(run, r, b, v):
+    p, ref, sha = r.p, "refs/heads/" + b, v["sha"]
+    where = "%s %s" % (r.path, b)
+    if not r.ok:
+        return run.keeps(p, r.path, "no git repo with branch %s" % r.base)
+    if gitq(r.path, "cat-file", "-e", sha + "^{commit}")[0]:
+        if not run.plan:
+            git(r.path, "fetch", "-q", r.remote, v.get("archived") or ref)
+        if gitq(r.path, "cat-file", "-e", sha + "^{commit}")[0]:
+            return run.keeps(p, where, "commit %s is not here and not on %s" % (sha[:9], r.remote))
+    now = tip(r.path, ref)
+    if not now:
+        if run.act("%s: branch %s %s again" % (p.project, b, sha[:9])):
+            git(r.path, "update-ref", ref, sha, "0" * 40)
+    elif not inside(r.path, sha, now):
+        return run.keeps(
+            p, where, "the branch was changed meanwhile, the stopped commit is %s" % sha
+        )
+    taken = v.get("archived") or (v.get("within") and v.get("pushed"))
+    if taken and r.remote != "-" and not r.on(r.remote, ref):
+        if run.act("%s: push %s again" % (p.project, b)):
+            rc, out, err = git(r.path, "push", "-q", r.remote, "%s:%s" % (sha, ref), t=7200)
+            if r.on(r.remote, ref) != sha:
+                return run.keeps(p, where, "push refused: " + last(err or out))
+    path = v.get("path")
+    if path and not any(t[0] == path and t[1] == b for t in r.trees()):
+        if Path(path).exists() and (not Path(path).is_dir() or os.listdir(path)):
+            return run.keeps(p, path, "something else stands there, the folder was not made")
+        if run.act("%s: folder %s from %s" % (p.project, path, b)):
+            git(r.path, "worktree", "prune")
+            rc, out, err = git(r.path, "worktree", "add", "-q", path, b, t=3600)
+            if rc:
+                run.keeps(p, path, last(err or out))
+
+
+def drop_archive(run, r, j):
+    ref = "refs/archive/" + r.p.project
+    mine = {k.split("|", 1)[1]: v for k, v in j["branches"].items() if k.startswith(r.path + "|")}
+    if not r.ok or not any(v.get("archived") for v in mine.values()):
+        return
+    sha = tip(r.path, ref) or r.on(r.remote, ref)
+    if not sha:
+        return
+    for line in gitq(r.path, "show", sha + ":INDEX.tsv")[1].splitlines()[1:]:
+        b, was = line.split("\t")[:2]
+        if not run.plan and not inside(r.path, was, r.on(r.remote, "refs/heads/" + b)):
+            run.say("NOTE %s: %s stays, %s is only there" % (r.p.project, ref, b))
+            return
+    if run.act("%s: %s is not needed any more (%s)" % (r.p.project, ref, sha[:9])):
+        run.deleted(
+            r.p, r.path, "archive", ref, sha, "every branch of its index is on %s" % r.remote
+        )
+        there = r.on(r.remote, ref)
+        if there:
+            lease = "--force-with-lease=%s:%s" % (ref, there)
+            git(r.path, "push", "-q", lease, r.remote, ":" + ref, t=7200)
+        if not r.on(r.remote, ref):
+            git(r.path, "update-ref", "-d", ref)
+
+
+
+
+def doctor(run, tab):
+    out = []
+    cards = Cards(run, tab)
+    active = sh(
+        [
+            "systemctl",
+            "--user",
+            "list-units",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+            "--state=active",
+        ]
+    )
+    names = [x.split()[0] for x in active[1].splitlines() if x.strip()]
+    for p in tab.values():
+        try:
+            since = time.mktime(time.strptime(p.since, "%Y-%m-%d %H:%M"))
+        except ValueError:
+            since = 0
+        if p.state == "running" or run.now() - since < GRACE:
+            continue
+        verb = "park" if p.state == "parked" else "stop"
+        left = []
+        busy = cards.busy(p)
+        left += ["worker " + c for c in busy] if busy is not None else ["systemd gave no answer"]
+        if p.state == "parked":
+            left += [
+                "helper " + n for n in names if any(fnmatch.fnmatchcase(n, g) for g in p.units)
+            ]
+        j = run.journal(p)
+        for path, base, _ in p.repos:
+            if not Path(path, ".git").exists():
+                continue
+            r = Repo.__new__(Repo)
+            r.path = path
+            kept = lambda name, sha: name in run.keep and sha.startswith(run.keep[name][0])
+            for t, b, head, _ in r.trees():
+                if autolands(t, b):
+                    continue
+                if not kept(b or "", head) and not kept("host-main:" + t, head):
+                    left.append("folder " + t)
+            ref = "--merged=refs/heads/" + base
+            got = gitq(
+                path, "for-each-ref", ref, "--format=%(refname:short) %(objectname)", "refs/heads"
+            )
+            mine = branch_names(j, r)
+            for b, sha in (x.split() for x in got[1].splitlines()):
+                if b == base or PROTECTED.match(b) or b in mine or b.startswith("batch/"):
+                    continue
+                if not kept(b, sha):
+                    left.append("merged branch " + b)
+            left += ["folder " + x for x in inventory(run, p, [r])]
+        if left:
+            more = " and %d more" % (len(left) - 4) if len(left) > 4 else ""
+            fix = "bin/main-ops/work %s %s --order %s" % (verb, p.project, p.order)
+            fix += " --reason %s" % shlex.quote(p.reason) if verb == "park" else ""
+            what = "; ".join(left[:4]) + more
+            out.append(
+                "%s is %s since %s and still has %s -> %s"
+                % (p.project, p.state, p.since, what, fix)
+            )
+    return out
+
+
+
+
+def refuse(text):
+    print("work: %s (work --help)" % text, file=sys.stderr)
+    return 2
+
+
+def usage(text):
+    print("work: %s" % text, file=sys.stderr)
+    for line in (__doc__ or "").splitlines():
+        if line.startswith("  work "):
+            print(line, file=sys.stderr)
+    return 2
+
+
+def main(argv):
+    sys.path.insert(0, str(HERE / "lib"))
+    import argguard
+
+    argguard.check(
+        "1-2 --plan --order= --reason= --limit= --merge-limit=", argv, str(Path(__file__))
+    )
+    opts, words, i = {}, [], 0
+    while i < len(argv):
+        name, eq, val = argv[i].partition("=")
+        if name == "--plan":
+            opts["plan"] = "1"
+        elif name.startswith("--"):
+            if not eq:
+                i += 1
+                val = argv[i]
+            opts[name[2:]] = " ".join(val.split())
+        else:
+            words.append(argv[i])
+        i += 1
+    root = Path(os.environ.get("WORK_ROOT") or os.environ.get("MDAAI_ROOT") or "/opt/mdaai/hq")
+    if not words:
+        return usage("command missing")
+    verb, plan = words[0], "plan" in opts
+    if verb not in ("stop", "park", "start", "status", "gate", "doctor"):
+        return usage("unknown command %r" % verb)
+    try:
+        tab = table(root)
+        if not tab and plan:
+            tab = table(HERE.parents[1])
+    except ValueError as e:
+        print("WHY:STOPPED %s: repair it first" % e)
+        return 75 if verb == "gate" else 2
+    if verb == "gate":
+        why = stopped(tab, words[1] if len(words) > 1 else "-")
+        print(why or "OK")
+        return 75 if why else 0
+    run = Run(root, plan)
+    if verb == "status":
+        for p in tab.values():
+            print(
+                "%-14s %-8s since %s  order %s  %s"
+                % (p.project, p.state, p.since, p.order, p.reason)
+            )
+        return 0
+    if verb == "doctor":
+        left = doctor(run, tab)
+        print("\n".join(left) or "nothing is left of a stopped or parked project")
+        return 1 if left else 0
+    if len(words) != 2 or (words[1] != "all" and words[1] not in tab):
+        return refuse("name a project (%s) or all" % " ".join(tab))
+    order, reason = opts.get("order", ""), opts.get("reason", "-")
+    if not plan:
+        if not order:
+            return refuse("--order <the owner's order file> is missing")
+        if verb == "park" and reason == "-":
+            return refuse("--reason is missing: a parked project has a date and a reason")
+    projects = [p for p in tab.values() if words[1] in ("all", p.project)]
+    if verb == "stop":
+        parked = [p.project for p in projects if p.state == "parked"]
+        if parked and words[1] != "all":
+            return refuse("%s is parked, that is more than stopped" % parked[0])
+        projects = [p for p in projects if p.state != "parked"]
+    try:
+        nums = [float(opts.get(k, d)) for k, d in (("limit", "10"), ("merge-limit", "90"))]
+    except ValueError:
+        return refuse("--limit and --merge-limit are minutes")
+    if not plan:
+        run.dir.mkdir(parents=True, exist_ok=True)
+        lock = open(run.dir / ".lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("work: another stop, park or start is running")
+            return 75
+    if verb == "start":
+        for p in projects:
+            run.kept, before = [], run.kept
+            start(run, tab, p, order)
+            run.kept = before + run.kept
+    else:
+        more = {"verb": verb, "order": order, "reason": reason}
+        poll = float(os.environ.get("WORK_POLL") or 20)
+        Stop(
+            run, tab, projects, {**more, "limit": nums[0], "merge_limit": nums[1], "poll": poll}
+        ).go()
+    if plan:
+        print("PLAN ends: nothing was changed")
+        return 0
+    end = 75 if run.open else 3 if run.kept else 0
+    text = {0: "nothing is left behind", 3: "kept and named: %d" % len(run.kept)}
+    print(
+        "WORK %s %s: %s"
+        % (verb, words[1], text.get(end, "%d still open, run it again" % len(run.open)))
+    )
+    return end
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,8 @@
+[Unit]
+Description=mdaai start cards whose dependencies have landed
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/mdaai/hq
+ExecStart=/usr/bin/python3 -B /opt/mdaai/hq/bin/main-ops/dep-launch
+Nice=10

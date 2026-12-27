@@ -1,0 +1,48 @@
+#!/bin/bash
+# hotstd-block: prints the app development rules that apply to the files named in a task brief.
+# Called by worker-prompt, and by autoland and a hook to ask if a task touches Apple app code.
+# Without it, a worker could miss those rules, or carry rules that do not concern its task.
+BRIEF=$1; shift
+CHECK=0 RF=${HOTSTD_RULES_FILE:-/opt/mdaai/hq/state/rules/APP-DEV-STANDARD.md}
+while [ $# -gt 0 ]; do
+  case "$1" in --check) CHECK=1 ;; --rules-file)
+    RF=$2; shift
+    ;;
+  esac; shift
+done
+[ -f "$BRIEF" ] || exit 1
+ALL=$(grep -E '^[[:space:]]*FILES:' "$BRIEF" | sed -E 's/^[[:space:]]*FILES:[[:space:]]*//' | tr -s ' \t,' '\n' | tr -d "\`'\"" |
+  sed -E 's#^/opt/mdaai/work/(worktrees/[^/]+|shopapp)(/|$)##; s#^(\./)+##; s#^\.?$#**#' | grep .)
+[ -n "$(grep -E '^[[:space:]]*FILES:[[:space:]]*[^[:space:]]' "$BRIEF")" ] || ALL=
+PATHS=$(grep -Ev '(^|/)([A-Za-z0-9_.-]*Tests|tests?|__tests__|androidTest|e2e|goldens?)(/|$)|\.(test|spec|e2e)\.[a-z]+$|_test\.[a-z]+$' <<<"$ALL" |
+  grep -Ev '(^|/)docs(/|$)|(^|/)state/out(/|$)|\.mdx?$')
+has() { grep -Eq "$1" <<<"$PATHS"; }
+repo() {
+  local r g
+  r=$(sed -nE 's/^[[:space:]]*REPO:[[:space:]]*[`"]?([^][:space:];,()`"]+).*/\1/p' "$BRIEF" | head -1)
+  [ -n "$r" ] || r=$(grep -E '^[[:space:]]*WORKTREE:' "$BRIEF" | grep -oE '/[^][:space:];,()`]*' | head -1)
+  g=$([ -d "$r" ] && git -C "$r" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  echo "$r $g"
+}
+REPO=$(repo) SHOPAPP=0
+case "$REPO" in
+*shopapp*) SHOPAPP=1 ;;
+' ')
+  has '(^|/)(apps/(backend|frontend|mobile)|packages/(backend|frontend|contract|shared))(/|$)|(^|/)apps(/\*+|/)?$' && SHOPAPP=1
+  ;;
+esac
+swift() {
+  has '\.swift$' && return 0
+  local dirs
+  dirs=$(grep -Ev '\.(xcodeproj|xcworkspace|xcassets|lproj)(/|$)' <<<"$PATHS" | grep -E '(^|/)[^/.]*$')
+  grep -Eq '^ios(/|$)|(^|/)(iOS|Watch|watchOS)(/|$)|(^|/)apps/(\*+$|mobile/?$|mobile/\*|mobile/apple)|(^|/)apps/?$' <<<"$dirs" && return 0
+  [ $SHOPAPP = 1 ] && grep -Eq '^\*+$|^(ios-app|Features|Shared)(/|$)' <<<"$dirs"
+}
+shopapp() { [ $SHOPAPP = 1 ] && { [ -z "$ALL" ] || [ -n "$PATHS" ]; }; }
+S1=0 S8=0
+swift && S1=1
+[ "$CHECK" = 1 ] && exit $((1 - S1))
+shopapp && S8=1
+[ "$S1$S8" = 00 ] && exit 1
+[ -f "$RF" ] || exit 0
+awk -v s1=$S1 -v s8=$S8 '/^## [0-9]+\./{f=(s1&&/^## 1\./)||(s8&&/^## 8\./)} f' "$RF"

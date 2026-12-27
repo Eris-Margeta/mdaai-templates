@@ -1,0 +1,12 @@
+# How much unfinished work a repository may hold. Exactly 8 columns; keep the TABs of empty ones. No row = no limit.
+# road     strict = every card waits for its judge; fast = only the paths of FLOW-STRICT-PATHS do
+# Q        finished cards that are not merged yet: at this number no new card starts
+# builders cards at work at once
+# group    cards in one check run; empty = the default of bin/main-ops/autoland
+# check    empty = each card is checked alone. `tests` = the TEST lines of several finished cards run together and the cards
+#          land together; any other text = this command does it, in their merged tree
+# judge    `after` = on the fast road with a check, the judge reads after the landing
+# daily    the long checks as one command: bin/main-ops/flow-daily runs it once a day on the last green tree (timer flow-daily)
+# repo	road	Q	builders	group	check	judge	daily
+/opt/mdaai/hq	strict	4	3				
+# /opt/mdaai/work/my-app	fast	4	3	4	npm test		

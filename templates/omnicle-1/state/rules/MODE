@@ -1,1 +1,7 @@
-EFFICIENCY until={{MODE_END}}
+# The mode the setup works in. Exactly one line begins with MODE=; `bin/mode` changes it, state/rules/MODES.json has the names.
+MODE=NORMAL
+# NORMAL     a well-cut queue, few workers
+# CRUNCH     a deadline rules: shorter alarms, more context for the main session, the crunch rows of CI-CAPACITY
+# PRECISION  the quality of one piece of work rules
+# Give each time of CRUNCH an end. Write it on a comment line that holds the two words END and condition side by side:
+# bin/main-ops/entry-doc then shows that line at every start.

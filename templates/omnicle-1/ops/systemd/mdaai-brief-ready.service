@@ -1,0 +1,13 @@
+[Unit]
+Description=mdaai every waiting brief is checked when it is written
+[Service]
+WorkingDirectory=/opt/mdaai/hq
+# the dry start needs the tools a real start finds
+Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+# the lists are the LIST= lines of state/rules/CRUNCH
+ExecStart=/opt/mdaai/hq/bin/main-ops/brief-ready --watch 60
+Restart=always
+RestartSec=60
+Nice=10
+[Install]
+WantedBy=default.target

@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# switched-on: Checks after a landing that what was built is also switched on.
+import ast
+import io
+import os
+import re
+import subprocess
+import sys
+import tokenize
+
+UNIT = re.compile(r"\.(service|timer|path|socket)(\.[\w-]+)?$")
+TEST = re.compile(r"(^|/)(tests/|test-[^/]*$)")
+SH_TOKEN = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<!\S)#.*|.""")
+JS_TOKEN = re.compile(
+    r"""\\.|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|//.*|/\*.*?(?:\*/|$)|.""", re.S
+)
+
+
+class Unanswered(Exception):
+    pass
+
+
+def git(repo, *args, ok=(0,), data=None):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+    }
+    try:
+        p = subprocess.run(["git", "-C", repo, *args], input=data, capture_output=True, env=env)
+    except OSError as e:
+        raise Unanswered(f"git cannot answer: {e}")
+    if p.returncode not in ok:
+        err = " ".join(p.stderr.decode(errors="replace").split())[:300]
+        raise Unanswered(f"git cannot answer: git {args[0]} rc={p.returncode} {err}")
+    return p.stdout
+
+
+def names(raw):
+    return [os.fsdecode(x) for x in raw.split(b"\0") if x]
+
+
+def blobs(repo, tip, paths):
+    out = io.BytesIO(
+        git(repo, "cat-file", "--batch", data=b"".join(os.fsencode(f"{tip}:{p}\n") for p in paths))
+    )
+    texts = {}
+    for p in paths:
+        head = out.readline().split()
+        if len(head) != 3 or head[1] != b"blob":
+            raise Unanswered(f"git cannot answer: no blob for {p}")
+        texts[p] = out.read(int(head[2])).decode(errors="replace")
+        out.read(1)
+    return texts
+
+
+def python_code(text):
+    try:
+        tree = ast.parse(text)
+        comments = [
+            t.start
+            for t in tokenize.generate_tokens(io.StringIO(text).readline)
+            if t.type == tokenize.COMMENT
+        ]
+    except (SyntaxError, ValueError, tokenize.TokenError):
+        return None
+    lines = text.split("\n")
+    for row, col in comments:
+        lines[row - 1] = lines[row - 1][:col]
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if isinstance(body, list):
+            for s in body:
+                if (
+                    isinstance(s, ast.Expr)
+                    and isinstance(s.value, ast.Constant)
+                    and isinstance(s.value.value, str)
+                ):
+                    for i in range(s.lineno - 1, s.end_lineno):
+                        lines[i] = ""
+    return "\n".join(lines)
+
+
+def is_python(path, text):
+    return path.endswith(".py") or (text.startswith("#!") and "python" in text.split("\n", 1)[0])
+
+
+def code(path, text):
+    if is_python(path, text):
+        stripped = python_code(text)
+        if stripped is not None:
+            return stripped
+    if path.endswith((".js", ".mjs", ".cjs", ".ts")):
+        return "".join(t for t in JS_TOKEN.findall(text) if not t.startswith(("//", "/*")))
+    if path.endswith(".json"):
+        return text
+    unit = bool(UNIT.search(path))
+    out = []
+    for line in text.split("\n"):
+        if unit and line.lstrip().startswith((";", "#")):
+            continue
+        out.append("".join(t for t in SH_TOKEN.findall(line) if not t.startswith("#")))
+    return "\n".join(out)
+
+
+def can_call(path, mode, text):
+    base = os.path.basename(path)
+    if TEST.search(path) or ".bak" in base or base.endswith(".md"):
+        return False
+    if path.startswith("bin/"):
+        return (
+            mode == "100755"
+            or text.startswith("#!")
+            or path.endswith((".py", ".sh", ".mjs", ".js"))
+        )
+    if (
+        path.startswith("ops/git-hooks/")
+        or path.startswith(".claude/hooks/")
+        or path == ".claude/settings.json"
+    ):
+        return True
+    return path.startswith("ops/") and bool(UNIT.search(base))
+
+
+def calls(path, text, name):
+    if re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", text):
+        return True
+    stem, ext = os.path.splitext(name)
+    return ext == ".py" and bool(
+        re.search(
+            rf"^\s*(from\s+{re.escape(stem)}\s+import|import\s+([\w.]+\s*,\s*)*{re.escape(stem)}\b)",
+            text,
+            re.M,
+        )
+    )
+
+
+def manual(text):
+    quote = None
+    for line in text.split("\n")[:60]:
+        s = line.strip()
+        if quote is None and s[:3] in ('"""', "'''"):
+            quote, s = s[:3], s[3:]
+        elif quote is None and s and not s.startswith(("#", "//", "/*", "*")):
+            return None
+        m = re.match(r"(?:#+|//|/\*|\*)?\s*MANUAL:\s*(.*)", s)
+        if m:
+            return m.group(1).split('"""')[0].split("*/")[0].strip() or "(no reason given)"
+        if quote and quote in s:
+            quote = None
+    return None
+
+
+def installed(unit):
+    env = dict(os.environ)
+    env.setdefault(
+        "XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"
+    )
+    cmd = os.environ.get("SWITCHED_ON_SYSTEMCTL", "systemctl")
+    try:
+        p = subprocess.run([cmd, "--user", "cat", unit], capture_output=True, env=env, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unanswered(f"systemctl cannot answer: {e}")
+    if p.returncode and b"No files found" not in p.stderr:
+        raise Unanswered(
+            f"systemctl cannot answer: {' '.join(p.stderr.decode(errors='replace').split())[:300]}"
+        )
+    return p.returncode == 0
+
+
+def findings(repo, base, tip):
+    base, tip = (
+        git(repo, "rev-parse", "--verify", "--end-of-options", r + "^{commit}").decode().strip()
+        for r in (base, tip)
+    )
+    added = names(
+        git(
+            repo,
+            "diff",
+            "--name-only",
+            "--diff-filter=A",
+            "--no-renames",
+            "-z",
+            base,
+            tip,
+            "--",
+            "bin/main-ops",
+        )
+    )
+    if not added:
+        return []
+    modes = {}
+    for entry in names(
+        git(repo, "ls-tree", "-r", "-z", "--full-tree", tip, "--", "bin", "ops", ".claude")
+    ):
+        meta, path = entry.split("\t", 1)
+        if meta.startswith("100"):
+            modes[path] = meta.split()[0]
+    added = [
+        p for p in added if p in modes and not TEST.search(p) and ".bak" not in os.path.basename(p)
+    ]
+    own = blobs(repo, tip, added)
+    tools = [p for p in added if modes[p] == "100755" or own[p].startswith("#!")]
+    if not tools:
+        return []
+    patterns = []
+    for p in tools:
+        name = os.path.basename(p)
+        patterns += ["-e", name]
+        if name.endswith(".py"):
+            patterns += ["-e", name[:-3]]
+    hits = names(
+        git(
+            repo,
+            "grep",
+            "-z",
+            "-l",
+            "--full-name",
+            "-F",
+            *patterns,
+            tip,
+            "--",
+            "bin",
+            "ops",
+            ".claude",
+            ok=(0, 1),
+        )
+    )
+    hits = [h[len(tip) + 1 :] for h in hits]
+    texts = blobs(repo, tip, [h for h in hits if h in modes])
+    callers = {p: code(p, t) for p, t in texts.items() if can_call(p, modes[p], t)}
+    out = []
+    for tool in tools:
+        reason = manual(own[tool])
+        if reason is not None:
+            out.append(f"BY HAND {tool} {reason}")
+            continue
+        name = os.path.basename(tool)
+        by = sorted(p for p, t in callers.items() if p != tool and calls(p, t, name))
+        units = [p for p in by if p.startswith("ops/") and not p.startswith("ops/git-hooks/")]
+        if not by:
+            out.append(f"NOT SWITCHED ON {tool}")
+        elif len(units) == len(by) and not any(installed(os.path.basename(u)) for u in units):
+            out.append(f"NOT SWITCHED ON {tool} unit {os.path.basename(units[0])} not installed")
+    return out
+
+
+def main(argv):
+    if len(argv) != 3:
+        print("usage: switched-on <repo> <base> <tip>", file=sys.stderr)
+        return 2
+    try:
+        out = findings(*argv)
+    except Unanswered as e:
+        print(f"switched-on: {e}")
+        return 3
+    for line in out:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

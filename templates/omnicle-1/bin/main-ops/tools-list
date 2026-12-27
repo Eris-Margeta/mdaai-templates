@@ -1,0 +1,783 @@
+#!/usr/bin/env python3
+# tools-list: makes one list of all tools, timers, hooks and guards from the code.
+# Run by hand or once a day by a timer; it names what nothing calls and what no test covers.
+# Without it, dead tools pile up unseen.
+import os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)) + "/lib")
+import argguard
+
+argguard.check("0-3 --baseline")
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+from multiprocessing import Pool
+from pathlib import Path
+import re
+import stat
+import subprocess
+import time
+import warnings
+
+warnings.simplefilter("ignore")
+HERE = Path(os.path.realpath(__file__)).parent
+ROOT = Path(os.environ.get("TOOLS_LIST_ROOT") or HERE.parents[1]).resolve()
+LIVE = Path(os.environ.get("TOOLS_LIST_LIVE") or os.environ.get("MDAAI_ROOT") or "/opt/mdaai/hq")
+UNITS = Path(os.environ.get("TOOLS_LIST_UNITS") or Path.home() / ".config/systemd/user")
+NOW = float(os.environ.get("TOOLS_LIST_NOW") or time.time())
+HOST = os.environ.get("TOOLS_LIST_HOST") or os.uname().nodename
+MACHINE = re.compile(r"^[#;]\s*MACHINE:\s*(.+?)\s*$", re.M)
+LIST = ROOT / "state/rules/TOOLS.tsv"
+OUT = LIVE / "state/out/tools-list"
+TOOL_DIRS = ("bin/main-ops", "bin/gate")
+CALLER_DIRS = ("bin", "ops", ".claude")
+RULE_TEXTS = ("state/rules/METHOD-HEADER.md", "state/rules/STANDING.md", "CLAUDE.md", "AGENTS.md")
+SETTINGS = (".claude/settings.json", ".claude/htim-worker-settings.json")
+SKIP_DIRS = {"__pycache__", "node_modules", "fixtures", ".git"}
+PROGRAM_EXT = (".py", ".sh", ".mjs", ".js")
+TESTFILE = re.compile(r"(^|/)(tests/|test[-_][^/]*$)")
+WORD = re.compile(r"[\w.-]+")
+IMPORT = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w., \t]+))", re.M)
+GUARD = re.compile(r"argguard\.sh\"? *&& *argguard |argguard\.check\(")
+CASE = re.compile(r"^\W*CASE:\s*(\S.*?)\s*$", re.M)
+HOOK_PATH = re.compile(r"((?:bin|\.claude|ops)/[\w./-]+)")
+COLS = ("kind", "name", "purpose", "callers", "test", "on", "args", "findings", "debt")
+CASE_DAYS = 7
+HEAD = (
+    "# TOOLS.tsv: all internal tools, timers, hooks and guards. Made by `bin/main-ops/tools-list write` from the code;\n"
+    "# never edit by hand. The debt column only shrinks: a finding that stands there is old and known, every other\n"
+    "# finding is RED in `tools-list check` (enforce-doctor, daily run). Last green test and last use: `tools-list`.\n"
+)
+TEXT = """\
+## One list of all tools (bin/main-ops/tools-list)
+Every program, timer, hook and guard of this setup stands in ONE list that a program makes from the code:
+`tools-list` prints it (purpose, who calls it, its test, last green test, last real use), `tools-list write` stores
+the part that follows from the code in state/rules/TOOLS.tsv.
+`tools-list check` is RED for a tool that nothing calls, that has no test, that landed but was never switched on
+(its unit or timer is not installed), or whose case came up while it stayed unused (header line `CASE: <regex>`).
+The doctor and the daily run call the check, so a forgotten tool stops the next handover instead of costing a week.
+Rules for whoever adds a tool: give it a caller (a program, a hook, an installed unit, or `MANUAL: <reason>` in
+its header), a test file that names it, an argument guard, and say in a `CASE:` line what is done by hand when it
+is forgotten. Old faults stand as debt in TOOLS.tsv; the debt only shrinks and a new tool never gets any.
+A hold never outlives its reason: `hold-check set <ID> --until=<date | card | file:path | nofile:path> <reason>`
+sets it, `hold-check` opens every hold whose date is over or whose condition is met and tells MAIN.
+"""
+
+
+def load_switched_on():
+    path = str(HERE / "switched-on")
+    loader = importlib.machinery.SourceFileLoader("switched_on", path)
+    spec = importlib.util.spec_from_loader("switched_on", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+SO = load_switched_on()
+
+
+def read(path, limit=None):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read() if limit is None else f.read(limit)
+    except OSError:
+        return ""
+
+
+def one_line(text, n=110):
+    return " ".join(text.replace("\t", " ").split())[:n]
+
+
+def walk(top):
+    out = []
+    for folder, dirs, files in os.walk(ROOT / top):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(files):
+            full = os.path.join(folder, name)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                out.append(
+                    (
+                        os.path.relpath(full, ROOT),
+                        bool(st.st_mode & 0o111),
+                        st.st_size,
+                        st.st_mtime_ns,
+                    )
+                )
+    return out
+
+
+def is_program(rel, exe, text):
+    base = os.path.basename(rel)
+    if ".bak" in base or base.endswith((".pyc", ".md", ".orig", ".rej")):
+        return False
+    return exe or text.startswith("#!") or base.endswith(PROGRAM_EXT)
+
+
+def words(text):
+    return {w.rstrip(".") for w in WORD.findall(text)}
+
+
+def scan_file(job):
+    rel, exe = job
+    text = read(ROOT / rel)
+    if TESTFILE.search(rel):
+        role, body = "test", text
+    elif rel in RULE_TEXTS:
+        role, body = "rule", text
+    elif rel in SETTINGS or SO.can_call(rel, "100755" if exe else "100644", text):
+        role = "caller"
+        try:
+            body = SO.code(rel, text)
+        except Exception:
+            body = text
+    else:
+        return rel, "", set(), set()
+    found = words(body) & NAMES
+    stems = set()
+    for a, b in IMPORT.findall(body):
+        for part in (a or b).split(","):
+            stems.add(part.strip().split(".")[-1].split(" ")[0])
+    return rel, role, found, {s + ".py" for s in stems if s + ".py" in NAMES}
+
+
+NAMES = frozenset()
+
+
+def purpose_of(text):
+    head = argguard.head_text(text) if hasattr(argguard, "head_text") else ""
+    if not head:
+        lines = text.splitlines()[:80]
+        if lines and lines[0].startswith("#!"):
+            lines = lines[1:]
+        block = []
+        quote = None
+        for ln in lines:
+            s = ln.strip()
+            if quote:
+                if quote in s:
+                    block.append(s.split(quote)[0])
+                    break
+                block.append(s)
+            elif s.startswith("#"):
+                block.append(s.lstrip("#").strip())
+            elif re.match(r"[rRuU]?(\"\"\"|''')", s):
+                quote = '"""' if '"""' in s else "'''"
+                rest = s.split(quote, 1)[1]
+                if quote in rest:
+                    block.append(rest.split(quote)[0])
+                    break
+                block.append(rest)
+            elif s.startswith(("//", "/*", "*")):
+                block.append(s.lstrip("/*").strip())
+            elif s:
+                break
+            if len([b for b in block if b]) >= 2:
+                break
+        head = " ".join(
+            b for b in block if b and not b.startswith(("shellcheck", "-*-", "noqa", "!"))
+        )
+    return one_line(head) or "-"
+
+
+def unit_state():
+    installed, enabled = set(), set()
+    try:
+        for e in os.scandir(UNITS):
+            if e.name.endswith(".wants") and e.is_dir():
+                enabled.update(os.listdir(e.path))
+            elif SO.UNIT.search(e.name):
+                installed.add(e.name)
+    except OSError:
+        pass
+    judged = any(n.startswith("mdaai-") and n.endswith(".timer") for n in installed)
+    return judged, installed, enabled
+
+
+def timer_runs():
+    cmd = os.environ.get("TOOLS_LIST_SYSTEMCTL", "systemctl")
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    try:
+        p = subprocess.run(
+            [cmd, "--user", "list-timers", "--all", "--no-pager", "--output=json"],
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+        rows = json.loads(p.stdout or b"[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    out = {}
+    for r in rows if isinstance(rows, list) else []:
+        last = r.get("last") or 0
+        if r.get("unit") and last:
+            out[r["unit"]] = time.strftime("%Y-%m-%d", time.localtime(last / 1e6))
+    return out
+
+
+def build():
+    global NAMES
+    notes = []
+    rows = {}
+    texts = {}
+    for top in TOOL_DIRS:
+        for rel, exe, _size, _mt in walk(top):
+            text = read(ROOT / rel, 65536)
+            if not is_program(rel, exe, text):
+                continue
+            base = os.path.basename(rel)
+            in_gate = rel.startswith("bin/gate/")
+            if TESTFILE.search(rel):
+                kind = "test"
+            elif "/lib/" in rel or not (exe or text.startswith("#!")):
+                kind = "lib"
+            else:
+                kind = "guard" if in_gate else "tool"
+            texts[rel] = text
+            rows[rel] = {
+                "kind": kind,
+                "name": rel,
+                "base": base,
+                "purpose": purpose_of(text),
+                "callers": [],
+                "tests": [],
+                "on": "",
+                "args": ("guard" if GUARD.search(text) else "open")
+                if kind in ("tool", "guard")
+                else "-",
+                "findings": [],
+                "manual": SO.manual(text),
+                "case": (CASE.search(text[:6000]) or [None, None])[1] if kind != "test" else None,
+            }
+    by_base = {}
+    for r in rows.values():
+        by_base.setdefault(r["base"], []).append(r)
+    NAMES = frozenset(by_base)
+
+    jobs, seen = [], set()
+    for top in CALLER_DIRS:
+        for rel, exe, _size, _mt in walk(top):
+            base = os.path.basename(rel)
+            if (
+                rel not in seen
+                and ".bak" not in base
+                and not base.endswith((".pyc", ".log", ".tsv"))
+            ):
+                seen.add(rel)
+                jobs.append((rel, exe))
+    jobs += [(rel, False) for rel in RULE_TEXTS if (ROOT / rel).is_file()]
+    workers = max(1, min(16, (os.cpu_count() or 2) // 2))
+    if len(jobs) < 40 or workers == 1:
+        scanned = [scan_file(j) for j in jobs]
+    else:
+        with Pool(workers) as pool:
+            scanned = pool.map(scan_file, jobs, chunksize=16)
+
+    judged, installed, enabled = unit_state()
+    if not judged:
+        notes.append("units not judged: no mdaai-*.timer in %s" % UNITS)
+    rule_callers = {}
+    for rel, role, found, imports in scanned:
+        for name in found | imports:
+            for r in by_base.get(name, ()):
+                if r["name"] == rel:
+                    continue
+                if role == "test":
+                    r["tests"].append(rel)
+                elif role == "rule":
+                    rule_callers.setdefault(r["name"], []).append("rule:" + os.path.basename(rel))
+                elif role == "caller":
+                    r["callers"].append(rel)
+    for r in rows.values():
+        stem = re.sub(r"\.(py|sh|mjs|js)$", "", r["base"])
+        named = [
+            t
+            for t in r["tests"]
+            if re.search(r"test[-_]%s(\.|$)" % re.escape(stem), os.path.basename(t))
+        ]
+        r["tests"] = named + [t for t in sorted(r["tests"]) if t not in named]
+        if r["kind"] == "test":
+            r["on"], r["callers"] = "-", sorted(r["callers"])
+            continue
+        progs = sorted(c for c in r["callers"] if not SO.UNIT.search(c))
+        units = sorted(c for c in r["callers"] if SO.UNIT.search(c))
+        if progs:
+            r["on"] = "on"
+        elif units:
+            if not judged or any(os.path.basename(u) in installed for u in units):
+                r["on"] = "on"
+            else:
+                r["on"] = "unit-off"
+        elif r["manual"] is not None:
+            r["on"] = "hand"
+        elif rule_callers.get(r["name"]):
+            r["on"] = "rule"
+        else:
+            r["on"] = "none"
+            r["findings"].append("no-caller")
+        r["callers"] = (
+            progs + units
+            or rule_callers.get(r["name"], [])
+            or (["by hand"] if r["on"] == "hand" else [])
+        )
+        if r["kind"] in ("tool", "guard") and not r["tests"]:
+            r["findings"].append("no-test")
+
+    for sfile in SETTINGS:
+        try:
+            cfg = json.loads(read(ROOT / sfile) or "{}")
+        except ValueError:
+            notes.append("%s cannot be read as JSON" % sfile)
+            continue
+        for event, groups in sorted((cfg.get("hooks") or {}).items()):
+            for g in groups if isinstance(groups, list) else []:
+                for h in g.get("hooks", []) if isinstance(g, dict) else []:
+                    cmd = h.get("command", "") if isinstance(h, dict) else ""
+                    paths = [p for p in HOOK_PATH.findall(cmd) if not p.endswith("/")]
+                    prog = next(
+                        (p for p in paths if (ROOT / p).is_file()), paths[0] if paths else ""
+                    )
+                    label = os.path.basename(prog) if prog else one_line(cmd, 40)
+                    name = "hook:%s:%s:%s" % (
+                        os.path.basename(sfile).replace(".json", ""),
+                        event,
+                        label,
+                    )
+                    target = rows.get(prog)
+                    row = {
+                        "kind": "hook",
+                        "name": name,
+                        "base": os.path.basename(prog),
+                        "purpose": target["purpose"]
+                        if target
+                        else purpose_of(read(ROOT / prog, 65536))
+                        if prog
+                        else "-",
+                        "callers": [
+                            "Claude Code "
+                            + event
+                            + (" " + g.get("matcher", "") if g.get("matcher") else "")
+                        ],
+                        "tests": target["tests"] if target else [],
+                        "on": "on",
+                        "args": "-",
+                        "findings": [],
+                        "case": None,
+                    }
+                    if prog and not (ROOT / prog).is_file():
+                        row["on"] = "none"
+                        row["findings"].append("no-file")
+                    rows.setdefault(name, row)
+
+    repo_units = {}
+    for rel, _exe, _size, _mt in walk("ops"):
+        if SO.UNIT.search(rel):
+            repo_units.setdefault(os.path.basename(rel), rel)
+    timers = {n for n in repo_units if n.endswith(".timer")}
+    if judged:
+        timers |= {n for n in installed if n.endswith(".timer")}
+    for name in sorted(timers):
+        rel = repo_units.get(name)
+        service = name[: -len(".timer")] + ".service"
+        text = read(ROOT / rel) if rel else read(UNITS / name)
+        stext = read(ROOT / repo_units[service]) if service in repo_units else read(UNITS / service)
+        desc = re.search(r"^Description=(.*)$", text, re.M) or re.search(
+            r"^Description=(.*)$", stext, re.M
+        )
+        when = re.search(r"^On(?:Calendar|UnitActiveSec|BootSec|ActiveSec)=(.*)$", text, re.M)
+        row = {
+            "kind": "timer",
+            "name": "timer:" + name,
+            "base": name,
+            "purpose": one_line(
+                (desc.group(1) if desc else "-") + (" [%s]" % when.group(1).strip() if when else "")
+            ),
+            "callers": ["systemd --user"],
+            "tests": [],
+            "on": "on",
+            "args": "-",
+            "findings": [],
+            "case": None,
+        }
+        calls = sorted({w for w in words(stext) if w in by_base})
+        row["runs"] = calls
+        if calls:
+            row["callers"] = ["systemd --user -> " + " ".join(calls[:3])]
+            row["tests"] = [t for c in calls for r in by_base[c] for t in r["tests"]][:3]
+        machine = MACHINE.search(text)
+        on_here = name in enabled or (
+            name.endswith("@.timer") and any(e.startswith(name[:-6]) for e in enabled)
+        )
+        if not judged:
+            row["on"] = "unit?"
+        elif machine and HOST not in machine.group(1).replace(",", " ").split():
+            row["on"] = "elsewhere"
+        elif name not in installed:
+            row["on"] = "unit-off"
+        elif not on_here:
+            row["on"] = "off"
+            row["findings"].append("off")
+        made = "\n%s\t" % name[len("mdaai-") : -len(".timer")] in read(ROOT / "setup/timers.tsv")
+        if judged and not rel and not made and name.startswith("mdaai-"):
+            row["findings"].append("no-source")
+        rows[row["name"]] = row
+    return rows, notes
+
+
+def day(ts):
+    return ts[:10] if len(ts) >= 10 and ts[4] == "-" else ""
+
+
+def usage(rows):
+    by_base = {}
+    for r in rows.values():
+        if r["base"]:
+            by_base.setdefault(r["base"], []).append(r)
+            r.setdefault("green", "")
+            r.setdefault("used", "")
+    for r in rows.values():
+        r.setdefault("green", "")
+        r.setdefault("used", "")
+    since = time.strftime("%Y-%m-%d", time.localtime(NOW - CASE_DAYS * 86400))
+    cases = []
+    for r in rows.values():
+        if r.get("case"):
+            try:
+                cases.append((r, re.compile(r["case"]), [0, ""], [0]))
+            except re.error:
+                r["findings"].append("unused")
+                r["case_note"] = "CASE is no regex"
+    try:
+        with open(LIVE / ".htim/steps.tsv", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                c = ln.rstrip("\n").split("\t")
+                if len(c) < 7 or ln.startswith("#"):
+                    continue
+                d = day(c[0])
+                hit = {w.rstrip(".") for w in WORD.findall(c[3])} & by_base.keys()
+                for b in hit:
+                    for r in by_base[b]:
+                        if d > r["used"]:
+                            r["used"] = d
+                        if r["kind"] == "test" and c[6] == "ok" and d > r["green"]:
+                            r["green"] = d
+                if cases and d >= since:
+                    for r, rx, came, use in cases:
+                        if r["base"] in hit:
+                            use[0] += 1
+                        elif rx.search(c[3]):
+                            came[0] += 1
+                            came[1] = max(came[1], d)
+    except OSError:
+        pass
+    try:
+        with open(LIVE / "state/gates/events.tsv", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                c = ln.split("\t", 3)
+                if len(c) < 3:
+                    continue
+                for b in (c[2], c[2] + ".py", c[2] + ".sh"):
+                    for r in by_base.get(b, ()):
+                        d = day(c[1])
+                        if d > r["used"]:
+                            r["used"] = d
+    except OSError:
+        pass
+    try:
+        with open(OUT / "green.tsv", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                c = ln.rstrip("\n").split("\t")
+                if len(c) >= 3 and c[2] == "0":
+                    for r in by_base.get(os.path.basename(c[1]), ()):
+                        if day(c[0]) > r["green"]:
+                            r["green"] = day(c[0])
+    except OSError:
+        pass
+    runs = timer_runs()
+    tests = {r["name"]: r for r in rows.values() if r["kind"] == "test"}
+    for r in list(rows.values()):
+        if r["kind"] != "timer" or not runs.get(r["base"]):
+            continue
+        ran = runs[r["base"]]
+        r["used"] = max(r["used"], ran)
+        for b in r.get("runs", ()):
+            for t in by_base.get(b, ()):
+                t["used"] = max(t["used"], ran)
+                for cr, _rx, _came, use in cases:
+                    if cr is t and ran >= since:
+                        use[0] += 1
+    for r, _rx, came, use in cases:
+        if came[0] and not use[0]:
+            r["findings"].append("unused")
+            r["case_note"] = "its case came up %d times in %d days (last %s), used 0 times" % (
+                came[0],
+                CASE_DAYS,
+                came[1],
+            )
+    for r in rows.values():
+        if r["kind"] != "test":
+            r["green"] = max([tests[t]["green"] for t in r["tests"] if t in tests] or [""])
+
+
+def old_debt():
+    if not LIST.is_file():
+        return None
+    debt = {}
+    for ln in read(LIST).splitlines():
+        c = ln.split("\t")
+        if ln.startswith("#") or len(c) < len(COLS) or c[0] == "kind":
+            continue
+        debt[c[1]] = set(c[8].split(",")) - {"", "-"}
+    return debt
+
+
+def cell(row, col, debt=()):
+    if col == "callers":
+        v = row["callers"]
+        return ", ".join(v[:3]) + (" +%d" % (len(v) - 3) if len(v) > 3 else "") or "-"
+    if col == "test":
+        v = row["tests"]
+        return ", ".join(v[:2]) + (" +%d" % (len(v) - 2) if len(v) > 2 else "") or "-"
+    if col == "findings":
+        return ",".join(row["findings"]) or "-"
+    if col == "debt":
+        return ",".join(sorted(debt)) or "-"
+    return str(row.get(col) or "-")
+
+
+def table(rows, debt_of, extra=()):
+    lines = ["\t".join(COLS + tuple(extra))]
+    for name in sorted(rows, key=lambda n: (rows[n]["kind"], n)):
+        r = rows[name]
+        lines.append(
+            "\t".join([cell(r, c, debt_of(r)) for c in COLS] + [r.get(e) or "-" for e in extra])
+        )
+    return "\n".join(lines) + "\n"
+
+
+def stored_part(rows):
+    out = {}
+    for n, r in rows.items():
+        out[n] = dict(r, findings=[f for f in r["findings"] if f != "unused"])
+    return out
+
+
+def complete():
+    return (ROOT / "ops").is_dir() and (ROOT / "bin/main-ops").is_dir()
+
+
+def fingerprint():
+    h = hashlib.sha256()
+    for top in CALLER_DIRS:
+        for rel, exe, size, mt in walk(top):
+            h.update(("%s %d %d %d\n" % (rel, exe, size, mt)).encode())
+    for rel in RULE_TEXTS + ("state/rules/TOOLS.tsv",):
+        try:
+            st = os.stat(ROOT / rel)
+            h.update(("%s %d %d\n" % (rel, st.st_size, st.st_mtime_ns)).encode())
+        except OSError:
+            pass
+    judged, installed, enabled = unit_state()
+    h.update(repr((judged, sorted(installed), sorted(enabled))).encode())
+    h.update(time.strftime("%Y-%m-%d %H", time.localtime(NOW)).encode())
+    h.update(str(ROOT).encode())
+    return h.hexdigest()
+
+
+def check_lines():
+    if not complete():
+        return 0, ["tools-list: NOT JUDGED %s is no whole tree (no ops/ or bin/main-ops)" % ROOT]
+    key = fingerprint()
+    cache = OUT / "check.cache"
+    try:
+        c = json.loads(read(cache) or "{}")
+        if c.get("key") == key and not c.get(
+            "live"
+        ):
+            return c["rc"], c["lines"] + ["tools-list: same tree as the last check, answer reused"]
+    except (ValueError, KeyError):
+        pass
+    t0 = time.time()
+    rows, notes = build()
+    usage(rows)
+    debt = old_debt()
+    lines, red, owed = [], 0, 0
+    if debt is None:
+        notes.append(
+            "no state/rules/TOOLS.tsv: nothing counts as debt (tools-list write --baseline)"
+        )
+        debt = {}
+    for name in sorted(rows, key=lambda n: (rows[n]["kind"], n)):
+        r = rows[name]
+        new = [f for f in r["findings"] if f not in debt.get(name, ())]
+        owed += len(r["findings"]) - len(new)
+        if new:
+            red += 1
+            why = r.get("case_note") or "callers: %s; test: %s" % (
+                cell(r, "callers"),
+                cell(r, "test"),
+            )
+            lines.append("RED %s %s %s (%s)" % (r["kind"], name, ",".join(new), why))
+    missing = sorted(set(debt) - set(rows))
+    lines += ["NOTE " + n for n in notes]
+    kinds = {}
+    for r in rows.values():
+        kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
+    lines.append(
+        "tools-list: %s %d rows (%s), %d RED, %d old findings as debt, %d stored rows gone (%.1fs)"
+        % (
+            "RED" if red else "GREEN",
+            len(rows),
+            ", ".join("%d %s" % (kinds[k], k) for k in sorted(kinds)),
+            red,
+            owed,
+            len(missing),
+            time.time() - t0,
+        )
+    )
+    rc = 1 if red else 0
+    try:
+        OUT.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(".tmp%d" % os.getpid())
+        tmp.write_text(
+            json.dumps(
+                {
+                    "key": key,
+                    "rc": rc,
+                    "lines": lines,
+                    "live": any("unused" in r["findings"] for r in rows.values()),
+                }
+            )
+        )
+        os.replace(tmp, cache)
+    except OSError:
+        pass
+    return rc, lines
+
+
+def write_list(baseline):
+    if baseline and LIST.is_file():
+        print(
+            "tools-list: REFUSED --baseline: state/rules/TOOLS.tsv is there, its debt only shrinks",
+            file=sys.stderr,
+        )
+        return 2
+    rows, notes = build()
+    rows = stored_part(rows)
+    debt = old_debt() or {}
+
+    def debt_of(r):
+        return set(r["findings"]) if baseline else set(r["findings"]) & debt.get(r["name"], set())
+
+    LIST.parent.mkdir(parents=True, exist_ok=True)
+    tmp = LIST.with_suffix(".tmp%d" % os.getpid())
+    tmp.write_text(HEAD + table(rows, debt_of))
+    os.replace(tmp, LIST)
+    owed = sum(len(debt_of(r)) for r in rows.values())
+    print("tools-list: wrote %s, %d rows, %d findings as debt" % (LIST, len(rows), owed))
+    for n in notes:
+        print("NOTE " + n)
+    return 0
+
+
+def live_copy(rows):
+    debt = old_debt() or {}
+    try:
+        OUT.mkdir(parents=True, exist_ok=True)
+        tmp = OUT / ("TOOLS-live.tsv.tmp%d" % os.getpid())
+        tmp.write_text(
+            table(
+                rows, lambda r: set(r["findings"]) & debt.get(r["name"], set()), ("green", "used")
+            )
+        )
+        os.replace(tmp, OUT / "TOOLS-live.tsv")
+    except OSError as e:
+        print("tools-list: live copy not written: %s" % e, file=sys.stderr)
+
+
+def tell_main(text):
+    line = [
+        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW)),
+        "tools-list",
+        "-",
+        "NOTE",
+        "WHY:TOOLS",
+    ]
+    line += [" ".join(text.split())[:300], "state/out/tools-list/TOOLS-live.tsv"]
+    try:
+        with open(LIVE / "state/inbox/inbox.tsv", "a") as f:
+            f.write("\t".join(line) + "\n")
+    except OSError as e:
+        print("tools-list: inbox not written: %s" % e, file=sys.stderr)
+
+
+def main(argv):
+    args = [a for a in argv if not a.startswith("--")]
+    cmd = args[0] if args else "list"
+    if cmd == "text":
+        sys.stdout.write(TEXT)
+        return 0
+    if cmd == "green":
+        if len(args) < 2 or (len(args) > 2 and not re.fullmatch(r"\d+", args[2])):
+            print("tools-list: green <test file> [rc]", file=sys.stderr)
+            return 2
+        OUT.mkdir(parents=True, exist_ok=True)
+        with open(OUT / "green.tsv", "a") as f:
+            f.write(
+                "%s\t%s\t%s\n"
+                % (
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW)),
+                    os.path.basename(args[1]),
+                    args[2] if len(args) > 2 else "0",
+                )
+            )
+        return 0
+    if len(args) > 1:
+        print("tools-list: one word too many: %s" % args[1], file=sys.stderr)
+        return 2
+    if cmd == "write":
+        return write_list("--baseline" in argv)
+    if cmd == "check":
+        rc, lines = check_lines()
+        print("\n".join(lines))
+        return rc
+    if cmd == "daily":
+        rows, _notes = build()
+        usage(rows)
+        live_copy(rows)
+        rc, lines = check_lines()
+        print("\n".join(lines))
+        if rc:
+            reds = [ln for ln in lines if ln.startswith("RED ")]
+            tell_main(
+                "tools-list RED: %d tool(s) forgotten: %s"
+                % (len(reds), "; ".join(r[4:90] for r in reds[:3]))
+            )
+        return rc
+    if cmd == "list":
+        rows, notes = build()
+        usage(rows)
+        debt = old_debt() or {}
+        sys.stdout.write(
+            table(
+                rows, lambda r: set(r["findings"]) & debt.get(r["name"], set()), ("green", "used")
+            )
+        )
+        for n in notes:
+            print("NOTE " + n, file=sys.stderr)
+        return 0
+    print(
+        "tools-list: unknown word %s (list, check, write, daily, green, text)" % cmd,
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

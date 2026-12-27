@@ -1,0 +1,5 @@
+# The branches finished work must reach: <path of the main checkout> <branch> [<branch> ...]
+# bin/main-ops/wt-inventory looks at the repositories listed here and reports work that is in none of their branches.
+# Add a line for every repository the sessions work on.
+/opt/mdaai/hq main
+# /opt/mdaai/work/my-app develop main

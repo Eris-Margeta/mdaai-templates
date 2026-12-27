@@ -1,0 +1,3 @@
+#!/bin/bash
+# ci-local-card: asks the card tools service to run the local check for a worktree (ci-local).
+exec python3 -I "$(dirname "$(readlink -f "$0")")/cardtools-client.py" ci-local "$@"

@@ -1,0 +1,16 @@
+#!/bin/sh
+# job-prolog: gives each job a limit for the disk.
+# Slurm runs it as root before a job starts; it never fails a job.
+# Without it, one job can take the whole disk from the others.
+scope=/sys/fs/cgroup/system.slice/${SLURMD_NODENAME:-$(hostname -s)}_slurmstepd.scope
+[ -r /etc/slurm/disk-limit ] && . /etc/slurm/disk-limit
+MBPS=${DISK_MBPS:-150}
+dev=$(lsblk -ndo MAJ:MIN "/dev/$(lsblk -ndo PKNAME "$(findmnt -no SOURCE /)" 2>/dev/null)" 2>/dev/null | tr -d ' ')
+[ -n "$dev" ] || exit 0
+[ -d "$scope" ] || exit 0
+echo +io >"$scope/cgroup.subtree_control" 2>/dev/null
+mkdir "$scope/job_$SLURM_JOB_ID" 2>/dev/null
+b=$((MBPS * 1000000))
+echo "$dev rbps=$b wbps=$b" >"$scope/job_$SLURM_JOB_ID/io.max" 2>/dev/null ||
+  logger -t slurm-job-prolog "job $SLURM_JOB_ID: no disk limit set"
+exit 0

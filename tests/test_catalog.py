@@ -157,5 +157,16 @@ class CatalogTests(unittest.TestCase):
     def test_link_baseline_not_silent(self):
         self.mutate(lambda r: (r / 'tests/known-source-link-gaps.json').write_text('[]'))
 
+
+class PrivateText(unittest.TestCase):
+    def test_a_real_home_folder_or_key_is_found(self):
+        for text in (b'/home/jane/x', b'/Users/alice/Library/x', b'/home/username/x', b'gh' + b'p_' + b'a' * 24, b'-----BEGIN RSA ' + b'PRIVATE KEY'):
+            self.assertTrue(catalog.PRIVATE.search(text), text)
+
+    def test_a_placeholder_names_nobody(self):
+        for text in (b'/home/user/.cargo/bin', b'/Users/user/Library/x', b'/home/me/shop:main', b'/home/$USR/.ssh', b'/home/%s/.cache/', b'/Users/*/x', b'/Users/[^/]+/x', b'/Users/\\*(/.*)'):
+            self.assertFalse(catalog.PRIVATE.search(text), text)
+
+
 if __name__ == '__main__':
     unittest.main()

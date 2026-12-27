@@ -55,6 +55,13 @@ def link_inventory(root, manifest):
                         missing.append({'path': f['path'], 'line': number, 'target': target})
     return sorted(missing, key=lambda e: (e['path'], e['line'], e['target']))
 
+# A real home folder, a token or a private key never goes into the catalog. The placeholder users `user` and `me`, a
+# variable and a pattern (/home/$USR/, /home/%s/, /Users/*/, /Users/[^/]+/) name nobody.
+PRIVATE = re.compile(
+    rb'/(?:Users|home)/(?!(?:user|me)/|[$%*<{\[\\])[^\s/]+/|gh[pousr]_[A-Za-z0-9]{20,}|-----BEGIN [^-]*PRIVATE KEY'
+)
+
+
 def check_release(root, template):
     """The index entry repeats the template's own identity, version and install command."""
     base = root / 'templates' / template['id']
@@ -108,7 +115,7 @@ def validate(root=ROOT):
             assert e['sourceSha256'] == e['sha256']
             assert e['transformation'] == 'none'
             assert isinstance(e['upstreamProvenance'], dict)
-            assert not re.search(rb'/(?:Users|home)/[^\s/]+/|gh[pousr]_[A-Za-z0-9]{20,}|-----BEGIN [^-]*PRIVATE KEY', b)
+            assert not PRIVATE.search(b), name
     actual = set()
     for p in (root / 'templates').rglob('*'):
         assert not p.is_symlink()

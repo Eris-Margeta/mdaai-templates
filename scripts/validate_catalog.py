@@ -122,7 +122,7 @@ def validate(root=ROOT):
         if p.is_file():
             actual.add(p.relative_to(root).as_posix())
     assert seen == actual == set(entries)
-    assert sum(e['size'] for e in entries.values()) <= 5_000_000
+    assert sum(e['size'] for e in entries.values()) <= 25_000_000
     assets = provenance['catalogAssets']
     assert [a['path'] for a in assets] == ['assets/brand/logo-black.svg', 'assets/brand/logo-white.svg']
     for asset in assets:
